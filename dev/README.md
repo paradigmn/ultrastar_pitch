@@ -141,6 +141,13 @@ context step alone +2.12 [+1.82 .. +2.42] / +1.66 [+1.37 .. +1.95]; against the 
     python dev/context_gru_2026.py combine ultrastar_pitch/binaries/context_gru_ensemble_2026_11_13.onnx \
         models/context_gru_2026_11_13.onnx dev/results/gru2026_ch64t_gru96_s1.onnx \
         dev/results/gru2026_both_gru96.onnx dev/results/gru2026_both_gru96_s1.onnx
+Recurrent architecture (2026-11-26; `train --arch lstm`, `--forward-only`; same recipe as the packaged single
+network, mix only, 20 epochs, epoch chosen on val; `dev/results/rnn2026_*.txt`, paired with `ensemble` in
+`rnn2026_compare_val.txt`, validation mix / mix + vocals against the bidirectional GRU 96, seed 0): LSTM 96
+(129,548 parameters) -0.24 [-0.37 .. -0.10] / -0.12, seed 1 -0.26 / -0.18; GRU 96 reading forwards only (50,636
+parameters) -0.61 [-0.76 .. -0.46] / -0.50, seed 1 -0.58 / -0.47; forward-only GRU 144 with as many parameters as
+the bidirectional one (95,276) -0.62 / -0.53. Seed noise of the bidirectional GRU: -0.10 / -0.00. So the GRU is
+slightly better than the LSTM, and reading in both directions is worth about 0.6 points (most below 60 ms).
 ### remaining_errors_val.py
 What is left in the errors of the default pipeline (validation songs, cached scores, only the context network
 runs): every wrong note sorted by the six single votes (2020 pitchnet, RMVPE, pitchnet_2026_11_13; mix and

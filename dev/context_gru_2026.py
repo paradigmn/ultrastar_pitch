@@ -261,6 +261,7 @@ def train(args) -> int:
     if args.load:     # a saved network: no training, its configuration replaces --arch / --hidden / --layers / --text
         ck = torch.load(args.load, map_location="cpu")
         args.arch, args.hidden, args.layers, args.text = ck["arch"], ck["hidden"], ck["layers"], ck.get("text", False)
+        args.forward_only = ck.get("forward_only", False)
     tr, va = ([] if args.load else load(args.train)), load(args.val)
     te = load(args.test) if args.test else None
     if args.limit_train:
@@ -297,9 +298,11 @@ def train(args) -> int:
             super().__init__()
             self.inp = torch.nn.Linear(n_circ + n_other, 64)
             self.emb = torch.nn.Embedding(TEXT_BUCKETS + 1, 64, padding_idx=0) if args.text else None
-            self.gru = torch.nn.GRU(64, hidden, num_layers=layers, batch_first=True, bidirectional=True,
-                                    dropout=0.1 if layers > 1 else 0.0)
-            self.out = torch.nn.Linear(2 * hidden, 12)
+            rnn = torch.nn.LSTM if args.arch == "lstm" else torch.nn.GRU
+            bidir = not args.forward_only
+            self.gru = rnn(64, hidden, num_layers=layers, batch_first=True, bidirectional=bidir,
+                           dropout=0.1 if layers > 1 else 0.0)
+            self.out = torch.nn.Linear((2 if bidir else 1) * hidden, 12)
 
         def forward(self, circ, other, base, text=None, lengths=None):
             h = self.inp(torch.cat([circ, other], dim=-1))
@@ -389,7 +392,7 @@ def train(args) -> int:
         by_length([s["base"].argmax(axis=1) for s in va], va), by_length(pred_va, va)))
     if args.export:
         # inputs per song: circ [1, n, 36], other [1, n, 7], base [1, n, 12] -> corrected scores [1, n, 12]
-        assert not args.text and args.arch == "gru", "the export covers the GRU without text"
+        assert not args.text and args.arch in ("gru", "lstm"), "the export covers the GRU / LSTM without text"
         cpu_net = (TNet(args.hidden, args.layers) if args.arch == "transformer" else Net(args.hidden, args.layers)).eval()
         cpu_net.load_state_dict({k: v.cpu() for k, v in best[1].items()})
         s0 = va[0]
@@ -400,6 +403,7 @@ def train(args) -> int:
         print("exported", args.export)
     if args.save and ck is None:
         torch.save({"state_dict": best[1], "arch": args.arch, "hidden": args.hidden, "layers": args.layers, "text": args.text,
+                    "forward_only": args.forward_only,
                     "epoch": best[2]}, args.save)
     for label, songs in [(Path(p).name, load(p)) for p in args.eval] + ([("test", te)] if te is not None else []):
         base_te = song_acc([s["base"].argmax(axis=1) for s in songs], songs)
@@ -521,7 +525,9 @@ def main(argv=None) -> int:
     b.add_argument("val")
     b.add_argument("--test")
     b.add_argument("--epochs", type=int, default=15)
-    b.add_argument("--arch", default="gru", choices=["gru", "transformer"])
+    b.add_argument("--arch", default="gru", choices=["gru", "lstm", "transformer"])
+    b.add_argument("--forward-only", action="store_true", help="GRU / LSTM reading the notes in one direction only "
+                   "(default: bidirectional)")
     b.add_argument("--hidden", type=int, default=48, help="GRU hidden size per direction / transformer width")
     b.add_argument("--layers", type=int, default=1)
     b.add_argument("--lr", type=float, default=2e-3)
@@ -532,7 +538,7 @@ def main(argv=None) -> int:
     b.add_argument("--text", action="store_true", help="the hashed syllable of every note as an embedding")
     b.add_argument("--device", default="cpu")
     b.add_argument("--load", help="evaluate a network saved with --save instead of training (train file unused)")
-    b.add_argument("--export", help="write the chosen network as onnx (GRU without text)")
+    b.add_argument("--export", help="write the chosen network as onnx (GRU or LSTM without text)")
     b.add_argument("--eval", action="append", default=[], help="further prepared arrays to report (repeatable)")
     b.add_argument("--save")
     e = sub.add_parser("ensemble", help="exported networks and their averages on prepared arrays (onnxruntime)")
