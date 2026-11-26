@@ -11,3 +11,5 @@ models/
 dev/results/
 dev/testdata/
 dev/lists/
+# local Claude context (not part of the repository)
+.claude/
