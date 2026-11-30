@@ -27,7 +27,8 @@ Fixes (fix_lines, opt-in, applied to the written file only, in this order):
                 missing E is added. Notes out of order and notes without length or text are only
                 reported;
   "linebreaks"  every line break between two notes is put where barbeque's fix-linebreaks puts it
-                (optimal_linebreak);
+                (optimal_linebreak); in files with beats under 30.4 ms the time based position is
+                accepted as well (linebreak_positions, for the automatic timing with beats of ~25 ms);
   "whitespace"  barbeque's fix-whitespace: a space at the end of a syllable is moved to the start of
                 the next syllable, spaces at the end of a line are removed.
 
@@ -235,29 +236,57 @@ def _scan(lines: Sequence[str], body_start: int) -> Tuple[List[_Block], Optional
 # --------------------------------------------------------------------------- #
 # line breaks
 # --------------------------------------------------------------------------- #
-def optimal_linebreak(prev_end: int, start: int, ms_per_beat: float) -> int:
+# the beat counts of the line break rules are meant for beats of about this length (median of the barbeque and
+# My Little Karaoke files 42 - 43 ms); see rule_unit
+RULE_BEAT_MS = 43.0
+
+
+def rule_unit(ms_per_beat: float) -> int:
+    """ beats per rule beat for the time based variant of the line break rules: 1 for beats of 30.4 ms and more (all
+        but 1.5 % of the community files), 2 below that (a file with twice the usual #BPM), 4 below 15.2 ms, ... """
+    if ms_per_beat <= 0:
+        return 1
+    return 2 ** max(0, int(round(math.log2(RULE_BEAT_MS / ms_per_beat))))
+
+
+def optimal_linebreak(prev_end: int, start: int, ms_per_beat: float, time_based: bool = False) -> int:
     """ beat of the line break in the pause from prev_end (end of the last note of a line) to start
         (first note of the next line).
         Adapted from ultrastar-scripts (barbeque-squared, MIT), fix_linebreaks.py _optimal_linebreak.
         Changes: the seconds come from the beat duration, so the rules hold for every #VERSION (the
         original reads #BPM in the meaning of version 1); a pause of one beat gets the line break at
         its start (the original puts it on the start beat of the next note, which its own check
-        reports) """
+        reports); time_based=True (2026-11-28): the beat counts are counted in units of
+        rule_unit(ms_per_beat) beats, so a file with very short beats (the automatic timing, beats of
+        about 25 ms) gets its line breaks at the same times as a file with the usual beats (the same
+        result for beats of 30.4 ms and more). The default counts single beats like the original: the
+        community files with short beats follow it (scaled, 9.7 -> 12.8 % of the checked line breaks
+        of barbeque + My Little Karaoke would deviate) """
+    u = rule_unit(ms_per_beat) if time_based else 1
     pause = start - prev_end
+    pu = pause // u         # whole rule beats, so the line break never lands before prev_end
     seconds = pause * ms_per_beat / 1000.0
-    if 2 <= pause <= 8:
-        return start - 2
-    if 9 <= pause <= 12:
-        return start - 3
-    if 13 <= pause <= 16:
-        return start - 4
+    if 2 <= pu <= 8:
+        return start - 2 * u
+    if 9 <= pu <= 12:
+        return start - 3 * u
+    if 13 <= pu <= 16:
+        return start - 4 * u
     if seconds > 3.96:      # more than four seconds (0.066 minutes): two seconds after the end
         return prev_end + round(2000.0 / ms_per_beat)
     if seconds > 1.98:      # more than two seconds (0.033 minutes): one second after the end
         return prev_end + math.floor(1000.0 / ms_per_beat)
-    if pause > 16:          # more than 16 beats, but less than two seconds
-        return prev_end + 10
-    return prev_end         # pause of 0 or 1 beat
+    if pu > 16:             # more than 16 rule beats, but less than two seconds
+        return prev_end + 10 * u
+    return prev_end         # pause of 0 or 1 rule beat
+
+
+def linebreak_positions(prev_end: int, start: int, ms_per_beat: float) -> Tuple[int, ...]:
+    """ line break positions that the style check accepts: barbeque's rules in beats and, for beats under
+        30.4 ms, also the time based variant (optimal_linebreak with time_based=True) """
+    first = optimal_linebreak(prev_end, start, ms_per_beat)
+    second = optimal_linebreak(prev_end, start, ms_per_beat, time_based=True)
+    return (first,) if second == first else (first, second)
 
 
 # --------------------------------------------------------------------------- #
@@ -313,7 +342,7 @@ def check_lines(lines: Sequence[str], body_start: int, ms_per_beat: float, style
                     elif style and pause >= 0 and brk.beat >= prev.end:
                         # adapted from ultrastar-scripts (check.py): position of the line break; a note on
                         # the beat of its line break is only reported if the pause leaves room for it
-                        if pause >= 2 and brk.beat != optimal_linebreak(prev.end, el.start, ms_per_beat):
+                        if pause >= 2 and brk.beat not in linebreak_positions(prev.end, el.start, ms_per_beat):
                             issues.append(_issue("break_position", brk.idx, "linebreaks"))
                         if pause >= 1 and el.start == brk.beat:
                             issues.append(_issue("note_at_break", el.idx, "linebreaks"))
@@ -483,7 +512,7 @@ def fix_lines(lines: Sequence[str], body_start: int, ms_per_beat: float,
                     continue
                 if prev is not None and brk is not None and el.start >= prev.end:
                     beat = optimal_linebreak(prev.end, el.start, ms_per_beat)
-                    if beat != brk.beat:
+                    if brk.beat not in linebreak_positions(prev.end, el.start, ms_per_beat):
                         brk.beat = beat
                         done["line breaks moved (barbeque's rules)"] += 1
                 prev = el
@@ -581,6 +610,18 @@ def _selftest():
     assert optimal_linebreak(100, 130, 50.0) == 110       # > 16 beats, < 2 s: 10 after
     assert optimal_linebreak(100, 150, 50.0) == 120       # > 2 s: 1 s after
     assert optimal_linebreak(100, 200, 50.0) == 140       # > 4 s: 2 s after
+    # very short beats (25 ms, twice the usual #BPM): the beat counts double, the times stay the same
+    assert rule_unit(50.0) == 1 and rule_unit(30.5) == 1 and rule_unit(25.0) == 2 and rule_unit(12.0) == 4
+    tb = dict(time_based=True)
+    assert optimal_linebreak(200, 210, 25.0, **tb) == 206  # 10 beats = 5 rule beats: 2 rule beats (100 ms) before
+    assert optimal_linebreak(200, 224, 25.0, **tb) == 218  # 12 rule beats: 3 rule beats before
+    assert optimal_linebreak(200, 260, 25.0, **tb) == 220  # > 16 rule beats, < 2 s: 10 rule beats (500 ms) after
+    assert optimal_linebreak(200, 202, 25.0, **tb) == 200  # 1 rule beat: at the end of the note
+    assert optimal_linebreak(200, 205, 25.0, **tb) == 201  # 5 beats = 2 whole rule beats: 2 rule beats before
+    assert optimal_linebreak(200, 203, 25.0, **tb) == 200  # 3 beats = 1 whole rule beat: at the end of the note
+    assert optimal_linebreak(200, 210, 25.0) == 207        # default: single beats as in the original (9-12: 3 before)
+    assert optimal_linebreak(100, 105, 50.0, **tb) == 103  # usual beats: both variants agree
+    assert linebreak_positions(200, 210, 25.0) == (207, 206) and linebreak_positions(100, 105, 50.0) == (103,)
     # a missing E is added
     fixed, done = fix_lines(lines[:-2], 4, 50.0, ("structure",))
     assert fixed[-1] == "E\n" and done["end marker E added"] == 1
