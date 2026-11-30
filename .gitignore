@@ -13,3 +13,5 @@ dev/testdata/
 dev/lists/
 # local Claude context (not part of the repository)
 .claude/
+# local editor settings (not part of the repository)
+.vscode/
