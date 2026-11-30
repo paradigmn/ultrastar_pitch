@@ -30,3 +30,20 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
+
+## FFmpeg (Windows binary only)
+
+Source: https://ffmpeg.org
+
+The Windows binary (`ultrastar_pitch.exe`, built with `setup.spec`) contains an unmodified `ffmpeg.exe`, which decodes
+the audio files. The Python package does not contain FFmpeg; it calls the `ffmpeg` installed on the system.
+
+- Release 2.0.0: FFmpeg 9.0.2, "release essentials" build by gyan.dev (https://www.gyan.dev/ffmpeg/builds/).
+- License: FFmpeg itself is licensed under the GNU LGPL v2.1 or later; the gyan.dev builds enable GPL parts and are
+  licensed under the GNU GPL v3 (https://www.gnu.org/licenses/gpl-3.0.html). The license text and the build
+  configuration come with the build archive.
+- Source code of FFmpeg 9.0.2: https://ffmpeg.org/releases/ffmpeg-9.0.2.tar.xz (all releases:
+  https://ffmpeg.org/download.html); the configuration of the build is listed by `ffmpeg -version`.
+
+FFmpeg is a trademark of Fabrice Bellard, originator of the FFmpeg project. The GPL applies to `ffmpeg.exe` only;
+ultrastar_pitch runs it as a separate program and stays under the MIT license.
