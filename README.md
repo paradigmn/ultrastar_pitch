@@ -177,4 +177,21 @@ Each modules can be used in your own project. Just import them like this:
 The line break rules, the whitespace fix and the style checks of `note_hygiene` are adapted from [ultrastar-scripts](https://github.com/barbeque-squared/ultrastar-scripts) by barbeque-squared, used under the MIT license (see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)). Thanks for sharing them!
 
 ### todo
-* evaluate approaches for partial automate timing detection  
+* evaluate approaches for partial automate timing detection
+
+### citation
+The pitch detection of version 2.0 is described in a technical report. If you use ultrastar_pitch or its results in your work, please cite:
+
+R. Prokscha, "Note-Level Pitch Classification for Community-Annotated Karaoke Files," technical report, 2026, doi: [10.13140/RG.2.2.15537.83040](https://doi.org/10.13140/RG.2.2.15537.83040).
+
+```bibtex
+@techreport{prokscha2026pitch,
+  author      = {Prokscha, Ruben},
+  title       = {Note-Level Pitch Classification for Community-Annotated Karaoke Files},
+  institution = {ultrastar\_pitch project},
+  type        = {Technical Report},
+  year        = {2026},
+  doi         = {10.13140/RG.2.2.15537.83040},
+  url         = {https://doi.org/10.13140/RG.2.2.15537.83040}
+}
+```  
