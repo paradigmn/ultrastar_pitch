@@ -15,3 +15,5 @@ dev/lists/
 .claude/
 # local editor settings (not part of the repository)
 .vscode/
+# technical reports (published on ResearchGate, not part of the repository)
+academic/
