@@ -16,7 +16,7 @@ Paket 1 of the timing plan (dev/timing_eval.py is the evaluation). For every son
      cached per song; forced alignment of all characters of the song (torchaudio.functional.forced_align)
   4. one note per syllable from its first character; the note ends one beat before the next syllable
      of the line, or TAIL_S after its last character when the next syllable is far away
-  5. a fixed grid (--beat-ms, default 42 ms = median of the MLK / barbeque files), #GAP = first note,
+  5. a fixed grid (--beat-ms, default 42 ms = median beat of the style reference files), #GAP = first note,
      pitch 0 (the pitch pipeline is not part of this baseline)
 
     python dev/timing_baseline_ctc.py --model auto --audio vocals --syllables hyph [--limit 5] [--device cuda]
@@ -40,9 +40,15 @@ lyrics become words (expand_numbers), so they get characters for the alignment a
 --syllables dict (2026-11-29): syllables from the dictionary of the train note files (dev/syllable_dict.py), pyphen
 for unknown words. --pitch-split MS (2026-11-29, opt-in): also split notes at stable pitch changes (pitch_split);
 no gain against the files.
+--rap-song 0.7 (default since 2026-12-01, user decision "rap notes instead of freestyle in rap songs"): a song whose
+freestyle notes take at least 70 % of the note time gets 'R' instead of 'F' (no val song reaches it).
 --line-gap-max-move 1 (default since 2026-11-29; 0: as before): close_line_gaps only moves a side of at most one
 syllable (web lyrics often hold two phrases in one line; better on file text and web text).
     python dev/timing_eval.py evaluate dev/results/timing_eval/val/pred/ctc_auto_vocals_hyph
+
+--model / --model-map (2026-12-01, package 4.1): any CTC model of dev/ctc_models.py (registry name, hf:<repo>[@rev],
+hf:<folder> or onnx:<file>); the emission cache is emission_<model>_<audio> with a meta.json of the model, the frame
+hop comes from the model (no fixed 20 ms). --model-map de=cv9_de replaces the model of a language in --model auto.
 
 Model licences (only for evaluation, nothing of this goes into the package):
   MMS_FA: CC-BY-NC 4.0 (Meta), WAV2VEC2_ASR_BASE_960H: MIT (fairseq) / LibriSpeech CC BY 4.0,
@@ -69,14 +75,14 @@ sys.path.insert(0, str(ROOT / "dev"))
 
 from timing_eval import OUT_DIR, Song, read_manifest, write_note_file  # noqa: E402
 from ultrastar_pitch.project_parser import ProjectParser  # noqa: E402
+import ctc_models  # noqa: E402
+from ctc_models import CHUNK_S, PAD_S, SR, CTCModel, ModelInfo, model_info  # noqa: E402,F401
 
-SR = 16000
-HOP = 320                       # wav2vec2 frame: 20 ms
-CHUNK_S = 30.0                  # emissions in chunks (attention is quadratic in time)
-PAD_S = 2.0                     # context on both sides of a chunk
+HOP = 320                       # frame of the torchaudio models (20 ms); the alignment uses the hop of each model
 TAIL_S = 0.3                    # note length after the last character when the next syllable is far
 FAR_S = 1.0                     # "far": more than this between the last character and the next syllable
-MODELS = {"mms": "MMS_FA", "w2v_en": "WAV2VEC2_ASR_BASE_960H", "vox_de": "VOXPOPULI_ASR_BASE_10K_DE"}
+MODELS = ctc_models.REGISTRY     # registry names of dev/ctc_models.py (plus hf:..., onnx:... specs)
+AUTO_MODELS = {"en": "w2v_en", "de": "vox_de"}      # --model auto; other languages: mms
 PYPHEN_LANG = {"en": "en_US", "de": "de_DE"}
 
 
@@ -245,19 +251,9 @@ def read_syllables(path: Path, mode: str, language: str, numbers: bool = True) -
     return out
 
 
-def normalise(text: str, model: str) -> str:
-    """ the characters of a syllable the model knows """
-    t = text.replace("ß", "ss") if model != "vox_de" else text
-    t = t.replace("’", "'").replace("`", "'")
-    if model == "vox_de":
-        t = t.lower()
-        keep = set("abcdefghijklmnopqrstuvwxyzäöüß'")
-        t = "".join(c for c in unicodedata.normalize("NFC", t) if c in keep)
-        return t
-    t = "".join(c for c in unicodedata.normalize("NFKD", t) if not unicodedata.combining(c))
-    t = t.lower() if model == "mms" else t.upper()
-    keep = set("abcdefghijklmnopqrstuvwxyz'") if model == "mms" else set("ABCDEFGHIJKLMNOPQRSTUVWXYZ'")
-    return "".join(c for c in t if c in keep)
+def normalise(text: str, model) -> str:
+    """ the characters of a syllable the model (name or ModelInfo) knows (ModelInfo.normalise) """
+    return model_info(model).normalise(text)
 
 
 # ------------------------------------------------------------------------------------------------ audio
@@ -289,52 +285,18 @@ def frame_db(audio: np.ndarray, hop: int = 160) -> np.ndarray:
 
 
 # ------------------------------------------------------------------------------------------------ model
-class CTCModel:
-    def __init__(self, name: str, device: str):
-        import torch
-        import torchaudio
-        self.torch = torch
-        self.name = name
-        bundle = getattr(torchaudio.pipelines, MODELS[name])
-        if name == "mms":
-            self.model = bundle.get_model(with_star=True)
-            self.labels = list(bundle.get_dict(star="*").keys())
-        else:
-            self.model = bundle.get_model()
-            self.labels = list(bundle.get_labels())
-        self.model = self.model.to(device).eval()
-        self.device = device
-        self.index = {c: i for i, c in enumerate(self.labels)}
-
-    def emission(self, audio: np.ndarray) -> np.ndarray:
-        """ log posteriors [frames, labels] of the whole song, computed in padded chunks """
-        torch = self.torch
-        n_frames = len(audio) // HOP
-        out = np.zeros((n_frames, len(self.labels)), dtype=np.float32)
-        chunk, pad = int(CHUNK_S * SR), int(PAD_S * SR)
-        with torch.inference_mode():
-            for start in range(0, len(audio), chunk):
-                a = max(0, start - pad)
-                b = min(len(audio), start + chunk + pad)
-                x = torch.from_numpy(audio[a:b]).to(self.device)[None]
-                em, _ = self.model(x)
-                em = torch.log_softmax(em[0].float(), dim=-1).cpu().numpy()
-                f0 = (start - a) // HOP                    # first frame of the chunk itself
-                n = min(chunk // HOP, n_frames - start // HOP, em.shape[0] - f0)
-                if n > 0:
-                    out[start // HOP: start // HOP + n] = em[f0: f0 + n]
-        return out
+# CTCModel (emission of a whole song in padded chunks) and the model registry live in dev/ctc_models.py
 
 
 def ctc_viterbi(emission: np.ndarray, targets: List[int], entry_mask: Optional[np.ndarray] = None,
-                entry_bonus: Optional[np.ndarray] = None) -> List[Tuple[int, int]]:
+                entry_bonus: Optional[np.ndarray] = None, blank: int = 0) -> List[Tuple[int, int]]:
     """ CTC forced alignment (Viterbi over blank, t1, blank, t2, ..., blank; the same topology as
         torchaudio.functional.forced_align): [start, end) frames of every target; entry_mask [n_targets] marks the
         targets whose first frame gets entry_bonus[frame] added (e.g. the first character of a syllable and the
-        cuenet onset probability) """
+        cuenet onset probability); blank: the emission column of the CTC blank """
     T, S = emission.shape[0], len(targets)
     n = 2 * S + 1
-    ext = np.zeros(n, dtype=np.int64)
+    ext = np.full(n, blank, dtype=np.int64)
     ext[1::2] = targets
     skip = np.zeros(n, dtype=bool)                      # s - 2 -> s allowed: a token different from the one before
     skip[3::2] = np.asarray(targets[1:]) != np.asarray(targets[:-1])
@@ -370,7 +332,8 @@ def ctc_viterbi(emission: np.ndarray, targets: List[int], entry_mask: Optional[n
     return spans
 
 
-def align(emission: np.ndarray, sylls: List[dict], model: str, index: Dict[str, int], act: Optional[np.ndarray] = None,
+def align(emission: np.ndarray, sylls: List[dict], model, index: Optional[Dict[str, int]] = None,
+          act: Optional[np.ndarray] = None,
           act_weight: float = 0.0, act_floor: float = 0.05, act_dilate_s: float = 0.1, onset: Optional[np.ndarray] = None,
           onset_weight: float = 0.0, onset_floor: float = 0.02, onset_dilate_s: float = 0.04,
           onset_shift_s: float = 0.0, loud: Optional[np.ndarray] = None, loud_weight: float = 0.0,
@@ -384,20 +347,24 @@ def align(emission: np.ndarray, sylls: List[dict], model: str, index: Dict[str, 
         ctc_viterbi instead of torchaudio's forced_align); loud: the vocal loudness in dB (10 ms frames, frame_db):
         relative to the median of the frames with activity >= 0.5 (the lead level) and after a maximum filter of
         +-loud_dilate_s, the letter tokens get loud_weight * log(sigmoid((rel - loud_mid_db) / loud_scale_db)), so
-        letters avoid quiet singing (backing vocals, which the files usually leave out) """
+        letters avoid quiet singing (backing vocals, which the files usually leave out); model: name or ModelInfo
+        (blank, word separator, star, frame hop; index is ignored, it comes from the model) """
     import torch
     import torchaudio.functional as F
+    info = model_info(model)
+    index = info.index
+    step = info.hop / SR / 0.01                     # cuenet frames per CTC frame
+    special = [info.blank, info.sep, info.star]
     if act is not None and act_weight > 0:
         d = int(round(act_dilate_s / 0.01))
         a = act.astype(np.float64)
         if d > 0:
             pad = np.pad(a, d, mode="edge")
             a = np.max(np.lib.stride_tricks.sliding_window_view(pad, 2 * d + 1), axis=1)
-        step = HOP / SR / 0.01                      # cuenet frames per CTC frame
         idx = np.minimum((np.arange(emission.shape[0]) * step).astype(int), len(a) - 1)
         pen = act_weight * np.log(np.maximum(a[idx], act_floor))
         letters = np.ones(emission.shape[1], bool)
-        for k in [0, index.get("|"), index.get("*")]:
+        for k in special:
             if k is not None:
                 letters[k] = False
         emission = emission.copy()
@@ -411,19 +378,18 @@ def align(emission: np.ndarray, sylls: List[dict], model: str, index: Dict[str, 
         if d > 0:
             pad = np.pad(rel, d, mode="edge")
             rel = np.max(np.lib.stride_tricks.sliding_window_view(pad, 2 * d + 1), axis=1)
-        step = HOP / SR / 0.01
         idx = np.minimum((np.arange(emission.shape[0]) * step).astype(int), len(rel) - 1)
         z = (rel[idx] - loud_mid_db) / loud_scale_db
         pen = loud_weight * -np.logaddexp(0.0, -z)          # log(sigmoid(z))
         letters = np.ones(emission.shape[1], bool)
-        for k in [0, index.get("|"), index.get("*")]:
+        for k in special:
             if k is not None:
                 letters[k] = False
         emission = emission.copy()
         emission[:, letters] += pen[:, None].astype(emission.dtype)
     targets, owner = [], []
-    sep = index.get("|")
-    star = index.get("*")
+    sep = info.sep
+    star = info.star
     prev_line = None
     for si, s in enumerate(sylls):
         if s["line"] != prev_line:
@@ -434,7 +400,7 @@ def align(emission: np.ndarray, sylls: List[dict], model: str, index: Dict[str, 
         elif s["word_start"] and sep is not None and targets and owner[-1] != -1:
             targets.append(sep)
             owner.append(-1)
-        for c in normalise(s["text"], model):
+        for c in info.normalise(s["text"]):
             if c in index:
                 targets.append(index[c])
                 owner.append(si)
@@ -447,7 +413,6 @@ def align(emission: np.ndarray, sylls: List[dict], model: str, index: Dict[str, 
         if d > 0:
             pad = np.pad(o, d, mode="edge")
             o = np.max(np.lib.stride_tricks.sliding_window_view(pad, 2 * d + 1), axis=1)
-        step = HOP / SR / 0.01
         idx = np.clip((np.arange(emission.shape[0]) * step).astype(int) + int(round(onset_shift_s / 0.01)), 0, len(o) - 1)
         bonus = onset_weight * np.log(np.maximum(o[idx], onset_floor))
         first = np.zeros(len(targets), dtype=bool)
@@ -456,12 +421,12 @@ def align(emission: np.ndarray, sylls: List[dict], model: str, index: Dict[str, 
             if si >= 0 and si not in seen:
                 first[j] = True
                 seen.add(si)
-        frames = ctc_viterbi(emission, targets, first, bonus)
+        frames = ctc_viterbi(emission, targets, first, bonus, blank=info.blank)
     else:
         em = torch.from_numpy(emission)[None]
         tg = torch.tensor([targets], dtype=torch.int32)
-        labels, scores = F.forced_align(em, tg, blank=0)
-        spans = F.merge_tokens(labels[0], scores[0].exp())
+        labels, scores = F.forced_align(em, tg, blank=info.blank)
+        spans = F.merge_tokens(labels[0], scores[0].exp(), blank=info.blank)
         if len(spans) != len(targets):
             raise RuntimeError("alignment returned {0} spans for {1} targets".format(len(spans), len(targets)))
         frames = [(sp.start, sp.end) for sp in spans]
@@ -469,7 +434,7 @@ def align(emission: np.ndarray, sylls: List[dict], model: str, index: Dict[str, 
     for (f0, f1), si in zip(frames, owner):
         if si < 0:
             continue
-        t0, t1 = f0 * HOP / SR, f1 * HOP / SR
+        t0, t1 = f0 * info.hop / SR, f1 * info.hop / SR
         if times[si] is None:
             times[si] = (t0, t1)
         else:
@@ -1029,7 +994,7 @@ def estimate_grid(on: np.ndarray, beat_target_ms: float = 50.0, prior_ms: float 
 
 # gap (ms) between a note and the next note of the same line, percentiles 10 / 25 / 50 / 75 / 90 per inter-onset
 # interval (upper bin edge in s), from the 4783 training files (pitchnet split, 1.7 M in-line pairs, 2026-11-28);
-# STYLE: only the MLK and barbeque folders (325 k pairs), the style reference of the user
+# STYLE: only the files of the style reference (a subset of the training files chosen by the user, 325 k pairs)
 PAUSE_PCTS = (10, 25, 50, 75, 90)
 PAUSE_TABLE_ALL = [(0.1, (0, 38, 44, 48, 49)), (0.15, (37, 48, 60, 68, 73)), (0.2, (40, 48, 76, 88, 97)),
                    (0.25, (52, 59, 100, 117, 122)), (0.3, (53, 68, 109, 135, 150)), (0.4, (48, 79, 122, 164, 194)),
@@ -1083,7 +1048,7 @@ def pause_convention(sylls: List[dict], segments: List[List[Tuple[float, float, 
     return out
 
 
-LINEBREAK_REF_BEAT_MS = 43.0    # median beat of the MLK / barbeque files, for --linebreak rules-time
+LINEBREAK_REF_BEAT_MS = 43.0    # median beat of the style reference files, for --linebreak rules-time
 
 
 def linebreak_rule(kind: str, beat_ms: float):
@@ -1163,6 +1128,17 @@ def note_kinds(segments: List[List[Tuple[float, float, int]]], probs: np.ndarray
     return kinds
 
 
+def rap_song(segments: List[List[Tuple[float, float, int]]], kinds: List[List[str]], share: float) -> List[List[str]]:
+    """ a song whose freestyle notes take at least share of the note time is a rap song: its freestyle notes become
+        rap notes ('R'; user decision 2026-12-01). In the 5032 selection files, songs with at least 70 % unpitched
+        note time are mostly written with 'R' (5 of 6), songs with 50 % half and half """
+    total = sum(t1 - t0 for segs in segments for t0, t1, _p in segs)
+    free = sum(t1 - t0 for segs, ks in zip(segments, kinds) for (t0, t1, _p), k in zip(segs, ks) if k == "F")
+    if share <= 0 or total <= 0 or free / total < share:
+        return kinds
+    return [["R" if k == "F" else k for k in ks] for ks in kinds]
+
+
 def make_notes(sylls: List[dict], segments: List[List[Tuple[float, float, int]]], beat_ms: float,
                gap_ms: Optional[float] = None, kinds: Optional[List[List[str]]] = None) -> Tuple[float, List[dict]]:
     """ (gap_ms, notes) on a fixed grid; the notes after the first one of a syllable are "~"; gap_ms None: the
@@ -1195,30 +1171,33 @@ def make_notes(sylls: List[dict], segments: List[List[Tuple[float, float, int]]]
     return gap_ms, notes
 
 
-_LABELS: Dict[str, Dict[str, int]] = {}
+def label_index(name) -> Dict[str, int]:
+    """ label -> emission column of a model, without loading the weights """
+    return model_info(name).index
 
 
-def label_index(name: str) -> Dict[str, int]:
-    """ label -> index of a bundle, without loading the weights """
-    if name not in _LABELS:
-        import torchaudio
-        bundle = getattr(torchaudio.pipelines, MODELS[name])
-        labels = list(bundle.get_dict(star="*").keys()) if name == "mms" else list(bundle.get_labels())
-        _LABELS[name] = {c: i for i, c in enumerate(labels)}
-    return _LABELS[name]
-
-
-def model_for(language: str, choice: str) -> str:
+def model_for(language: str, choice: str, mapping: Optional[Dict[str, str]] = None) -> str:
+    """ the CTC model of a song: choice, or with choice auto the model of its language (AUTO_MODELS, updated by
+        mapping, e.g. {"de": "cv9_de"}; key "other" for all other languages; default mms) """
     if choice != "auto":
         return choice
-    return {"en": "w2v_en", "de": "vox_de"}.get(language, "mms")
+    table = dict(AUTO_MODELS)
+    table.update(mapping or {})
+    return table.get(language, table.get("other", "mms"))
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[1])
     ap.add_argument("--out", default=str(OUT_DIR))
     ap.add_argument("--split", default="val")
-    ap.add_argument("--model", default="auto", choices=["auto"] + sorted(MODELS))
+    ap.add_argument("--model", default="auto",
+                    help="auto (default: by #LANGUAGE, en w2v_en, de vox_de, others mms), a registry name of "
+                         "dev/ctc_models.py ({0}), hf:<repo>[@rev], hf:<folder> or onnx:<file>".format(
+                             ", ".join(sorted(MODELS))))
+    ap.add_argument("--model-map", default="",
+                    help="with --model auto: LANG=MODEL,... replaces the model of a language (other = all languages "
+                         "but en / de), e.g. de=cv9_de")
+    ap.add_argument("--fp16", action="store_true", help="CTC emission in float16 (GPU only)")
     ap.add_argument("--audio", default="vocals", choices=["vocals", "mix"])
     ap.add_argument("--syllables", default="hyph", choices=["hyph", "pyphen", "dict", "words"])
     ap.add_argument("--beat-ms", type=float, default=42.0)
@@ -1285,7 +1264,7 @@ def main():
                     help="with --cuenet: WINDOW_S,BONUS,COST_PER_S[,MIN_SHIFT_S] of the shift of whole lines onto cuenet phrases (anchor_lines)")
     ap.add_argument("--pause", default="style", choices=["off", "style", "all"],
                     help="with --cuenet: pause convention between the notes of a line from the percentiles of the files "
-                         "(default style: MLK + barbeque, the style reference; all: all training files; off)")
+                         "(default style: the files of the style reference; all: all training files; off)")
     ap.add_argument("--pause-lo", type=int, default=10, choices=[0, 10, 25, 50],
                     help="with --pause: smallest gap = this percentile of the files (0: no lower limit)")
     ap.add_argument("--pause-hi", type=int, default=90, choices=[0, 50, 75, 90],
@@ -1303,13 +1282,42 @@ def main():
                     help="note kinds from a cuenet run with note kind outputs: RAP_THR,FREE_THR,GOLD (thresholds or off; "
                          "GOLD = share:S, band:P, pitch:S, thr:P or off; note_kinds); default with --cuenet: "
                          "off,0.5,band:0.3 (no rap, freestyle >= 0.5, golden band:0.3); off: all notes normal")
+    ap.add_argument("--rap-song", type=float, default=0.7,
+                    help="with --kinds: a song whose freestyle notes take at least this share of the note time gets rap "
+                         "notes 'R' instead (rap_song; user decision 2026-12-01, threshold from the selection files; "
+                         "0: off)")
     ap.add_argument("--device", default="cuda")
     ap.add_argument("--separator", default=str(ROOT / "models" / "htdemucs_vocals.onnx"))
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--name")
     args = ap.parse_args()
     split_dir = Path(args.out) / args.split
-    name = args.name or "ctc_{0}_{1}_{2}{3}{4}".format(args.model, args.audio, args.syllables,
+    model_map = dict(kv.split("=", 1) for kv in args.model_map.split(",") if kv)
+    for m in set(model_map.values()) | ({args.model} - {"auto"}):
+        for part in ctc_models.mix_parts(m):
+            model_info(part)                            # unknown names fail here, before any work
+    def short(spec: str) -> str:
+        """ run name part of a model: registry names as they are, onnx:<dir>/<x>.onnx -> onnx-<x>, hf:<repo>[@rev] ->
+            hf-<last part> (a local folder: hf-<parent>-<folder>), mix:<a>+<b> -> mix-<a>+<b> (2026-12-02: the full
+            specs made names longer than 255) """
+        if spec.startswith("mix:"):
+            return "mix-" + "+".join(short(x) for x in ctc_models.mix_parts(spec))
+        if spec.startswith("hf:") and spec.endswith(ctc_models.FP16W):   # hf-<run>-<folder>+fp16w for local folders
+            return short(spec[: -len(ctc_models.FP16W)]) + ctc_models.FP16W
+        if spec.startswith("onnx:"):
+            return "onnx-" + Path(spec[5:]).name[: -len(".onnx")] if spec.endswith(".onnx") else "onnx-" + Path(spec[5:]).name
+        if spec.startswith("hf:"):
+            parts = spec[3:].split("@")[0].rstrip("/").split("/")
+            if Path(spec[3:]).is_dir():             # local folder (ctc_finetune.py runs/<name>/best): two parts
+                return "hf-" + "-".join(parts[-2:])
+            return "hf-" + parts[-1]
+        return spec
+
+    model_tag = re.sub(r"[^A-Za-z0-9.+_-]+", "_", short(args.model)) + "".join(
+        "_{0}-{1}".format(k, re.sub(r"[^A-Za-z0-9.+_-]+", "_", short(v))) for k, v in sorted(model_map.items()))
+    if args.fp16:
+        model_tag += "_fp16"
+    name = args.name or "ctc_{0}_{1}_{2}{3}{4}".format(model_tag, args.audio, args.syllables,
                                                         "" if args.refine == "none" else "_" + args.refine.replace("+", "_"),
                                                         "_cuenet_" + args.cuenet if args.cuenet else "")
     if args.cuenet and args.pitch_split > 0 and not args.name:
@@ -1348,6 +1356,8 @@ def main():
         name += "_kinds" + args.kinds.replace(",", "_").replace(":", "")
         if args.kinds_net:
             name += "_from_" + args.kinds_net
+    if args.cuenet and args.kinds != "off" and args.rap_song != 0.7 and not args.name:
+        name += "_rapsong{0:g}".format(args.rap_song)
     if args.line_gap > 0 and not args.name:
         name += "_linegap{0:g}".format(args.line_gap)
         if args.line_gap_max_move > 0:
@@ -1370,6 +1380,9 @@ def main():
     if args.joint:
         vals = [float(v) for v in args.joint.split(",")]
         joint = (vals[0] / 1000.0, vals[1] / 1000.0) + tuple(vals[2:3])
+    if len(name) > 200:                             # file names (and eval_<name>.csv) must stay below 255 characters
+        import hashlib
+        name = name[:180] + "_" + hashlib.md5(name.encode("utf-8")).hexdigest()[:8]
     dest = split_dir / "pred" / name
     rows = read_manifest(split_dir)[: args.limit or None]
     models: Dict[str, CTCModel] = {}
@@ -1378,21 +1391,33 @@ def main():
         if not row.get("audio"):                         # no audio file next to the note file
             print("[{0}/{1}] {2} skipped: no audio".format(k + 1, len(rows), row["id"]), flush=True)
             continue
-        mname = model_for(row["language"], args.model)
-        ecache = split_dir / "cache" / "emission_{0}_{1}".format(mname, args.audio)
-        ecache.mkdir(parents=True, exist_ok=True)
-        epath = ecache / (row["id"] + ".npy")
+        mname = model_for(row["language"], args.model, model_map)
+        info = model_info(mname)
         t_em = 0.0
-        if epath.exists():
-            emission = np.load(epath).astype(np.float32)
+
+        def get_emission(part: str) -> np.ndarray:
+            pinfo = model_info(part)
+            ecache = split_dir / "cache" / "emission_{0}{1}_{2}".format(pinfo.cache_name, "_fp16" if args.fp16 else "",
+                                                                        args.audio)
+
+            def compute():
+                nonlocal t_em
+                if part not in models:
+                    models[part] = CTCModel(part, args.device, fp16=args.fp16)
+                audio = load_audio(row, args.audio, split_dir / "cache" / "audio", args.separator)
+                t = time.time()
+                em = models[part].emission(audio)
+                t_em += time.time() - t
+                return em
+
+            return ctc_models.cached_emission(pinfo, ecache, row["id"], compute)
+
+        if mname.startswith("mix:"):                    # log-linear mixture of several models (ctc_models.mix_emission)
+            parts = ctc_models.mix_parts(mname)
+            emission = ctc_models.mix_emission(info, [(info if k == 0 else model_info(pt), get_emission(pt))
+                                                      for k, pt in enumerate(parts)])
         else:
-            if mname not in models:
-                models[mname] = CTCModel(mname, args.device)
-            audio = load_audio(row, args.audio, split_dir / "cache" / "audio", args.separator)
-            t = time.time()
-            emission = models[mname].emission(audio)
-            t_em = time.time() - t
-            np.save(epath, emission.astype(np.float16))
+            emission = get_emission(mname)
         lyr = split_dir / ("hyph" if args.syllables == "hyph" else "lyrics") / (row["id"] + ".txt")
         sylls = read_syllables(lyr, args.syllables, row["language"], args.numbers == "expand")
         onset = None
@@ -1409,7 +1434,7 @@ def main():
             kind_probs = np.load(split_dir / "cache" / "cuenet_{0}".format(args.kinds_net) /
                                  (row["id"] + ".npy")).astype(np.float32)
         t = time.time()
-        times = align(emission, sylls, mname, label_index(mname),
+        times = align(emission, sylls, info,
                       act=onset[0] if onset is not None and args.align_act > 0 else None,
                       act_weight=args.align_act, act_dilate_s=args.align_dilate_ms / 1000.0,
                       onset=onset[1] if onset is not None else None, onset_weight=args.align_onset,
@@ -1465,6 +1490,7 @@ def main():
             rap_thr, free_thr, gold = args.kinds.split(",")
             thr = lambda x: float("inf") if x == "off" else float(x)
             kinds = note_kinds(segments, kind_probs, thr(rap_thr), thr(free_thr), gold)
+            kinds = rap_song(segments, kinds, args.rap_song)
         gap_ms, notes = make_notes(sylls, segments, beat_ms, gap_ms, kinds)
         write_note_file(dest / (row["id"] + ".txt"), ref.header_lines, 15000.0 / beat_ms, gap_ms, notes,
                         linebreak=linebreak_rule(args.linebreak, beat_ms))

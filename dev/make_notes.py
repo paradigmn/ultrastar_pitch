@@ -18,7 +18,8 @@ timing_baseline_ctc.py, as evaluated on val):
      the cuenet onsets, melisma notes, pauses, #BPM / #GAP from the tempo, line breaks, golden / freestyle notes;
      the pitch of every note is the RMVPE median
   4. (default, --pitch tool) the pitches again with the pitch detection of ultrastar_pitch (pitchnet + RMVPE +
-     context network, with the separated vocals); --pitch rmvpe keeps the RMVPE medians
+     context network, with the separated vocals; freestyle / rap notes get a pitch too); --pitch rmvpe keeps the
+     RMVPE medians
 The note file gets #TITLE, #ARTIST, #LANGUAGE, #MP3 (the name of the audio file, so it belongs next to it), #BPM and
 #GAP. An existing output file is never overwritten (--force to allow it). Licences: the German CTC model (VoxPopuli)
 and the MMS model are CC BY-NC 4.0 (non-commercial).
@@ -91,9 +92,9 @@ def main() -> None:
         (split / "lyrics").mkdir(exist_ok=True)
         shutil.copyfile(args.lyrics, split / "lyrics" / "0000.txt")
         with (split / "manifest.csv").open("w", newline="", encoding="utf-8") as f:
-            w = csv.DictWriter(f, fieldnames=["id", "path", "audio", "group", "language"])
+            w = csv.DictWriter(f, fieldnames=["id", "path", "audio", "language"])
             w.writeheader()
-            w.writerow({"id": "0000", "path": str(stub), "audio": str(link), "group": "other", "language": args.language})
+            w.writerow({"id": "0000", "path": str(stub), "audio": str(link), "language": args.language})
 
         # 2. audio, vocals, cuenet, RMVPE
         from ultrastar_pitch.project_parser import ProjectParser

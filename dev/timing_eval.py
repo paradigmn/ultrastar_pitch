@@ -12,7 +12,7 @@ community note files of the evaluation songs are the reference: their text (with
 the input, their timing the target.
 
 prepare   reads the songs of a split (default: dev/lists/pitchnet/val.txt) and writes
-          <out>/<split>/manifest.csv     id, path, mix audio, folder group, language, bpm, counts, timing scores
+          <out>/<split>/manifest.csv     id, path, mix audio, language, bpm, counts, timing scores
           <out>/<split>/lyrics/<id>.txt  plain lyrics, one line per phrase of the note file
           <out>/<split>/hyph/<id>.txt    the same with the syllables of the note file ("Lie-be")
           Duets and files that can't be read are skipped (listed in skipped.csv).
@@ -47,7 +47,9 @@ Metrics per song (errors = predicted - reference start time):
               centre is less sensitive to a shortened note (room for the next pitch, see the README)
   line_*      start of every reference line (first word)
   *_aae       mean absolute error [s], *_med median absolute error [s]
-  *_p50 / p100 / p200 / pbeat   share within 50 / 100 / 200 ms / one beat of the reference
+  *_p50 / p100 / p200 / p300 / pbeat   share within 50 / 100 / 200 / 300 ms / one beat of the reference (p300 of
+              the words = PCO of the lyrics alignment literature, word_aae = its AAE; both means over songs)
+  *_gt500 / gt1000   share more than 0.5 / 1 s off (gross misplacements, 2026-12-01)
   *_shift     median signed error [s] (a global offset of the song, e.g. #GAP), *_rel_* the same
               metrics after removing it (relative timing)
   on50_f, on100_f   note onset F1 (all notes incl. freestyle/rap) with 50 / 100 ms tolerance; the
@@ -62,7 +64,7 @@ Metrics per song (errors = predicted - reference start time):
   kind_gold_f, kind_free_f, kind_rap_f   F1 of the note kinds golden ('*' 'G'), freestyle ('F') and rap ('R' 'G'):
               a hit is an onset pair (50 ms) with the kind on both sides; songs without the kind on either side
               are left out (NaN)
-  gold_share  share of the predicted note time that is golden (the barbeque convention: about 1/17)
+  gold_share  share of the predicted note time that is golden (barbeque's rule: about 1/17)
   note_ratio  number of predicted / reference notes
   frame_iou   intersection over union of the note on/off masks (10 ms)
   bpm_err_pct relative difference of the beat lengths after folding by powers of two
@@ -94,7 +96,8 @@ NOTE_LINE_RE = re.compile(r"^\s*(?P<kind>[:*FRG])\s+(?P<start>-?\d+)\s+(?P<lengt
 BREAK_RE = re.compile(r"^\s*-\s*(?P<beat>-?\d+)?")
 VOICE_RE = re.compile(r"^\s*P\s*\d\s*$")
 HEADER_SKIP = ("#BPM", "#GAP", "#VERSION", "#RELATIVE", "#ENCODING", "#START", "#END")
-TOLS = (0.05, 0.1, 0.2)
+TOLS = (0.05, 0.1, 0.2, 0.3)
+GROSS = (0.5, 1.0)              # *_gt500 / *_gt1000: share of errors larger than this
 N_BOOT = 4000
 
 
@@ -108,21 +111,12 @@ def language_code(value: str) -> str:
     return "other" if v else "unknown"
 
 
-def folder_group(path: str) -> str:
-    parts = Path(path).parts
-    if "songs" in parts:
-        sub = parts[parts.index("songs") + 1] if parts.index("songs") + 1 < len(parts) else ""
-        if sub in ("MLK", "barbeque"):
-            return sub
-    return "other"
-
-
 class Song:
     """ all notes of a single voice note file with times, syllables, words and lines """
 
     def __init__(self, path: str):
         parser = ProjectParser()
-        parser.load_note_file(path)
+        parser.load_note_file(path)                 # also files with only freestyle / rap notes (since 2026-12-02)
         self.path = path
         self.parser = parser
         self.meta = dict(parser.meta)
@@ -275,6 +269,8 @@ def load_scores() -> Dict[str, dict]:
 
 def cmd_prepare(args):
     out = Path(args.out) / args.split
+    if not args.list and args.split not in SPLIT_LISTS:
+        raise SystemExit("prepare --split {0}: no list of this split, give --list".format(args.split))
     paths = read_list(Path(args.list) if args.list else SPLIT_LISTS[args.split])
     if args.limit:
         paths = paths[: args.limit]
@@ -296,7 +292,7 @@ def cmd_prepare(args):
             p.write_text("\n".join(song.lyrics(hyph)) + "\n", encoding="utf-8")
         sc = scores.get(path, {})
         rows.append({
-            "id": sid, "path": path, "audio": song.mix_audio(), "group": folder_group(path),
+            "id": sid, "path": path, "audio": song.mix_audio(),
             "language": language_code(str(song.meta.get("#LANGUAGE", ""))),
             "bpm": song.bpm, "ms_per_beat": round(song.ms_per_beat, 3),
             "n_notes": len(song.notes), "n_syllables": len(song.syllables),
@@ -315,10 +311,9 @@ def cmd_prepare(args):
         w = csv.DictWriter(f, fieldnames=["path", "reason"])
         w.writeheader()
         w.writerows(skipped)
-    groups = {g: sum(r["group"] == g for r in rows) for g in ("MLK", "barbeque", "other")}
     langs = {g: sum(r["language"] == g for r in rows) for g in ("en", "de", "other", "unknown")}
     print("{0}: {1} songs ({2} skipped) -> {3}".format(args.split, len(rows), len(skipped), out))
-    print("  groups", groups, " languages", langs, " no audio", sum(not r["audio"] for r in rows))
+    print("  languages", langs, " no audio", sum(not r["audio"] for r in rows))
 
 
 def read_manifest(split_dir: Path) -> List[dict]:
@@ -370,9 +365,17 @@ def cmd_baseline(args):
 
 # ------------------------------------------------------------------------------------------------ metrics
 def position_map(ref: str, pred: str) -> Dict[int, int]:
-    """ character position in the reference stream -> position in the predicted stream """
+    """ character position in the reference stream -> position in the predicted stream. Literal hyphens of the
+        reference ("A-i ya-i") are lost when the lyrics go through the hyphenated input (where "-" separates
+        syllables); if the prediction has no hyphen, they are dropped before the matching and stay unmatched (as a
+        deleted character of difflib), so difflib cannot pair a repeated chorus with the wrong repetition (2026-12-04:
+        val song 0046, 83 words more than 0.5 s off with the plain matching, 7 with this one) """
     if ref == pred:
         return {i: i for i in range(len(ref))}
+    if "-" in ref and "-" not in pred:
+        keep = [i for i, c in enumerate(ref) if c != "-"]
+        inner = position_map("".join(ref[i] for i in keep), pred)
+        return {i: inner[k] for k, i in enumerate(keep) if k in inner}
     mapping = {}
     for a, b, size in difflib.SequenceMatcher(None, ref, pred, autojunk=False).get_matching_blocks():
         for k in range(size):
@@ -392,6 +395,8 @@ def err_stats(prefix: str, err: np.ndarray, beat_s: float) -> Dict[str, float]:
         for tol in TOLS:
             out[prefix + tag + "p{0}".format(int(tol * 1000))] = float((a <= tol + 1e-9).mean())
         out[prefix + tag + "pbeat"] = float((a <= beat_s + 1e-9).mean())
+        for tol in GROSS:
+            out[prefix + tag + "gt{0}".format(int(tol * 1000))] = float((a > tol + 1e-9).mean())
     out[prefix + "shift"] = shift
     return out
 
@@ -523,8 +528,9 @@ def evaluate_song(ref: Song, pred: Song) -> Dict[str, float]:
     return m
 
 
-SUMMARY_KEYS = ["word_aae", "word_med", "word_p50", "word_p100", "word_pbeat", "word_rel_aae", "word_rel_p50",
-                "word_rel_p100", "word_shift", "syl_recall", "syl_precision", "syl_aae", "syl_p50", "syl_p100",
+SUMMARY_KEYS = ["word_aae", "word_med", "word_p50", "word_p100", "word_p300", "word_pbeat", "word_gt500",
+                "word_gt1000", "word_rel_aae", "word_rel_p50", "word_rel_p100", "word_rel_gt500", "word_shift",
+                "syl_rel_gt500", "syl_rel_gt1000", "line_gt500", "syl_recall", "syl_precision", "syl_aae", "syl_p50", "syl_p100",
                 "syl_rel_p50", "syl_end_p100", "syl_end_shift", "syl_cen_p50", "syl_cen_p100", "syl_cen_rel_p50",
                 "line_aae", "line_p100", "on50_f", "on100_f", "cen50_f", "cen100_f", "onoff_f", "onp_f", "melisma_acc",
                 "note_ratio", "frame_iou", "bpm_err_pct", "on50_r_sing", "on50_r_fr", "kind_gold_f", "kind_free_f",
@@ -543,8 +549,6 @@ def boot_mean(values: np.ndarray, n: int = N_BOOT, seed: int = 0) -> Tuple[float
 
 def subsets(rows: List[dict]) -> List[Tuple[str, List[dict]]]:
     out = [("all", rows)]
-    for g in ("MLK", "barbeque", "other"):
-        out.append(("group=" + g, [r for r in rows if r["group"] == g]))
     for lang in ("en", "de"):
         out.append(("lang=" + lang, [r for r in rows if r["language"] == lang]))
     clean = [r for r in rows if r.get("timing_score") not in ("", None) and float(r["timing_score"]) >= 0.8]
@@ -559,6 +563,9 @@ def cmd_evaluate(args):
     split_dir = Path(args.out) / args.split
     pred_dir = Path(args.pred)
     name = args.name or pred_dir.name
+    if len(name) > 200:                             # eval_<name>.csv must stay below 255 characters
+        import hashlib
+        name = name[:180] + "_" + hashlib.md5(name.encode("utf-8")).hexdigest()[:8]
     manifest = read_manifest(split_dir)
     rows, failed = [], []
     for row in manifest:
@@ -570,14 +577,14 @@ def cmd_evaluate(args):
             failed.append((row["id"], "{0}: {1}".format(type(exc).__name__, exc)))
             continue
         metrics = evaluate_song(ref, pred)
-        rows.append({**{k: row[k] for k in ("id", "group", "language", "timing_score")}, **metrics})
+        rows.append({**{k: row[k] for k in ("id", "language", "timing_score")}, **metrics})
     write_report(rows, failed, name, args.split, split_dir, args.verbose)
 
 
 def write_report(rows: List[dict], failed: list, name: str, title: str, out_dir: Path, verbose: bool):
     """ per song csv and summary text (mean over songs with bootstrap intervals, per subset) """
     keys = sorted({k for r in rows for k in r})
-    head = [k for k in ("id", "group", "language", "timing_score", "pair_kind", "ref", "pred") if k in keys]
+    head = [k for k in ("id", "language", "timing_score", "pair_kind", "ref", "pred") if k in keys]
     out_csv = out_dir / "eval_{0}.csv".format(name)
     with out_csv.open("w", newline="", encoding="utf-8") as f:
         w = csv.DictWriter(f, fieldnames=head + [k for k in keys if k not in head])
@@ -651,7 +658,7 @@ def cmd_agreement(args):
             n_text += 1
             continue
         same = abs(ref.bpm - pred.bpm) < 1e-6 and abs(ref.gap_ms - pred.gap_ms) < 1e-6
-        rows.append({"id": "{0:04d}".format(len(rows)), "group": folder_group(ref.path),
+        rows.append({"id": "{0:04d}".format(len(rows)),
                      "language": language_code(str(ref.meta.get("#LANGUAGE", ""))),
                      "timing_score": scores.get(ref.path, {}).get("timing_score", ""),
                      "pair_kind": "same_grid" if same else "other_grid",
@@ -669,6 +676,8 @@ def cmd_compare(args):
             return {r["id"]: r for r in csv.DictReader(f)}
     a, b = load(args.a), load(args.b)
     ids = sorted(set(a) & set(b))
+    if args.lang:
+        ids = [i for i in ids if a[i].get("language") == args.lang]
     print("paired songs:", len(ids), " (B - A, mean over songs [95 % bootstrap])")
     for k in args.keys.split(","):
         d = np.array([float(b[i][k]) - float(a[i][k]) for i in ids if a[i].get(k) not in ("", None) and b[i].get(k) not in ("", None)])
@@ -680,7 +689,8 @@ def cmd_compare(args):
 def main():
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--out", default=str(OUT_DIR))
-    common.add_argument("--split", default="val", choices=sorted(SPLIT_LISTS))
+    common.add_argument("--split", default="val",
+                        help="train, val, test or another prepared split (e.g. jamendo; prepare then needs --list)")
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[1], formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("prepare", parents=[common])
@@ -696,6 +706,7 @@ def main():
     p.add_argument("a")
     p.add_argument("b")
     p.add_argument("--keys", default="word_p100,word_rel_p50,syl_p100,on50_f,frame_iou")
+    p.add_argument("--lang", default="", help="only the songs of this language (en, de, other)")
     p = sub.add_parser("agreement", parents=[common])
     p.add_argument("--songs", default=str(ROOT / "songs"), help="song folder with index.txt")
     p.add_argument("--workers", type=int, default=8)
