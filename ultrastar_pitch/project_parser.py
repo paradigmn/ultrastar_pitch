@@ -83,7 +83,7 @@ class NoteSyntaxError(ProjectParserError):
 
 
 class EmptySongError(ProjectParserError):
-    """ the file contains no notes with pitch information (or none is loaded) """
+    """ the file contains no notes (or none is loaded) """
 
 
 class PitchUpdateError(ProjectParserError):
@@ -129,6 +129,13 @@ _NOTE_RE = re.compile(
     r"\s+(?P<duration>\d{1,10})"
     r"\s+(?P<pitch>[+-]?\d{1,9})(?=\s|$)"
 )
+# freestyle (F), rap (R) and golden rap (G) notes: the pitch column is not scored by the game, but written
+_UNPITCHED_RE = re.compile(
+    r"^\s*(?P<type>[FRG])"
+    r"\s+(?P<start>\d{1,10})"
+    r"\s+(?P<duration>\d{1,10})"
+    r"\s+(?P<pitch>[+-]?\d{1,9})(?=\s|$)"
+)
 _VOICE_RE = re.compile(r"^\s*P\s*(?P<voice>\d)\s*$")
 # legacy bpm change: "B <beat> <bpm>"
 _BPM_CHANGE_RE = re.compile(r"^\s*B\s+\d+(?:[.,]\d+)?\s+\d+(?:[.,]\d+)?\s*$")
@@ -147,8 +154,11 @@ class ProjectParser:
         # header of the note file; keys are upper case incl. hash, e.g. "#BPM"
         # (#BPM and #GAP are converted to float)
         self.meta = {}  # type: Dict[str, object]
-        # list of dictionarys with singable notes
+        # list of dictionarys with singable notes (':' and '*')
         self.singable = []  # type: List[dict]
+        # freestyle / rap / golden rap notes ('F', 'R', 'G'), same keys plus "kind"; their pitch is estimated
+        # separately (it carries no score in the game, but a sensible value helps editors and singers)
+        self.unpitched = []  # type: List[dict]
         # buffer for note_file content (one entry per line, incl. line break)
         self.file_buffer = []  # type: List[str]
         # absolute project path derived from note file
@@ -180,6 +190,7 @@ class ProjectParser:
         """ discard everything from a previously loaded file """
         self.meta.clear()
         self.singable.clear()
+        self.unpitched.clear()
         self.file_buffer.clear()
         self.proj_dir = ""
         self.version = None
@@ -212,15 +223,16 @@ class ProjectParser:
             )
         # v1 and unversioned files implicitly quadruple the bpm value
         ms_per_beat = (15000.0 if version is None or version[0] < 2 else 60000.0) / bpm
-        singable, voices = self._parse_body(lines, body_start, legacy, gap, ms_per_beat)
-        if not singable:
-            raise EmptySongError("the file contains no notes with pitch (':' or '*')")
+        singable, unpitched, voices = self._parse_body(lines, body_start, legacy, gap, ms_per_beat)
+        if not singable and not unpitched:
+            raise EmptySongError("the file contains no notes")
         # everything went fine -> commit state
         meta["#BPM"] = bpm
         if "#GAP" in meta:
             meta["#GAP"] = gap
         self.meta.update(meta)
         self.singable.extend(singable)
+        self.unpitched.extend(unpitched)
         self.file_buffer.extend(lines)
         self.proj_dir = os.path.dirname(os.path.abspath(note_file))
         self.version = version
@@ -347,9 +359,11 @@ class ProjectParser:
     @staticmethod
     def _parse_body(
         lines: List[str], body_start: int, legacy: bool, gap: float, ms_per_beat: float
-    ) -> Tuple[List[dict], set]:
-        """ collect all notes with pitch information and the numbers of all voices with notes """
+    ) -> Tuple[List[dict], List[dict], set]:
+        """ collect all notes with pitch information (':' and '*'), the freestyle / rap notes ('F', 'R', 'G')
+            and the numbers of all voices with notes """
         singable = []
+        unpitched = []
         voices = set()
         voice = 1  # without a voice change the notes belong to the first voice
         # phrase number: counts "-" lines and voice changes, used to find repeated phrases
@@ -398,8 +412,32 @@ class ProjectParser:
                     }
                 )
             elif kind in "FRG":
-                # freestyle, rap and golden rap carry no usable pitch, but they belong to a voice
+                # freestyle, rap and golden rap: the game does not score their pitch, they are kept apart from
+                # the singable notes (a malformed one is ignored as before, it only counts for the voice)
                 voices.add(voice)
+                match = _UNPITCHED_RE.match(line)
+                if match is None:
+                    logger.warning("line %d: unreadable %s note ignored: %r", idx + 1, kind, stripped[:40])
+                    continue
+                start = int(match.group("start"))
+                duration = int(match.group("duration"))
+                unpitched.append(
+                    {
+                        "t_start": gap + start * ms_per_beat,
+                        "t_end": gap + (start + duration) * ms_per_beat,
+                        "pitch": int(match.group("pitch")) % 12,
+                        "pitch_file": int(match.group("pitch")),
+                        "pitch_out": int(match.group("pitch")),
+                        "voice": voice,
+                        "line": idx,
+                        "span": match.span("pitch"),
+                        "beat": start,
+                        "length": duration,
+                        "phrase": phrase,
+                        "text": line[match.end("pitch"):][1:],
+                        "kind": kind,
+                    }
+                )
             elif kind == "-":
                 phrase += 1  # end of phrase
             elif kind == "P" and _VOICE_RE.match(line):
@@ -413,40 +451,42 @@ class ProjectParser:
                 logger.warning("line %d: header inside the song body ignored", idx + 1)
             else:
                 logger.warning("line %d: ignoring unknown line %r", idx + 1, stripped[:40])
-        return singable, voices
+        return singable, unpitched, voices
 
     # ----------------------------------------------------------------------- #
     # pitches
     # ----------------------------------------------------------------------- #
     def _require_loaded(self):
-        if not self.singable:
+        if not self.singable and not self.unpitched:
             raise EmptySongError("no note file loaded")
 
-    def dump_pitches(self) -> list:
-        """ returns singable pitches """
-        return [singable["pitch"] for singable in self.singable]
+    def dump_pitches(self, unpitched: bool = False) -> list:
+        """ returns singable pitches (unpitched: those of the freestyle / rap notes) """
+        return [singable["pitch"] for singable in (self.unpitched if unpitched else self.singable)]
 
     @staticmethod
     def nearest_octave(pitch: int, reference: int) -> int:
         """ the pitch with the pitch class of pitch that is closest to reference (6 semitones: below) """
         return reference + (pitch - reference + 6) % 12 - 6
 
-    def update_pitches(self, new_pitches: list, keep_octave: bool = True):
+    def update_pitches(self, new_pitches: list, keep_octave: bool = True, unpitched: bool = False):
         """ replace old singable pitches by newly calculated ones. keep_octave: only the pitch class
             of a new pitch counts, it is written in the octave closest to the pitch of the note in the
             file (an unchanged pitch class leaves the note as it is, the melody keeps its contour);
-            False writes the new pitches as they are (the pitch detection gives 0 .. 11) """
-        if len(new_pitches) != len(self.singable):
+            False writes the new pitches as they are (the pitch detection gives 0 .. 11).
+            unpitched: the pitches of the freestyle / rap notes instead (self.unpitched) """
+        notes = self.unpitched if unpitched else self.singable
+        if len(new_pitches) != len(notes):
             raise PitchUpdateError(
                 "pitches can't be updated, array size doesn't match ({0} != {1})".format(
-                    len(new_pitches), len(self.singable)
+                    len(new_pitches), len(notes)
                 )
             )
         try:
             converted = [int(pitch) for pitch in new_pitches]
         except (TypeError, ValueError) as err:
             raise PitchUpdateError("new pitches have to be integers: {0}".format(err)) from err
-        for singable, new_pitch in zip(self.singable, converted):
+        for singable, new_pitch in zip(notes, converted):
             singable["pitch"] = new_pitch
             singable["pitch_out"] = (
                 self.nearest_octave(new_pitch, singable["pitch_file"]) if keep_octave else new_pitch
@@ -462,7 +502,7 @@ class ProjectParser:
             pitches is replaced, everything else stays untouched) """
         self._require_loaded()
         lines = list(self.file_buffer)
-        for singable in self.singable:
+        for singable in self.singable + self.unpitched:
             if singable["pitch_out"] == singable["pitch_file"]:
                 continue
             idx = singable["line"]
@@ -805,10 +845,11 @@ class ProjectParser:
             self.audio_source = key
         return samples
 
-    def note_segments(self) -> List[Tuple[float, float]]:
-        """ (start, end) of every singable note in seconds """
+    def note_segments(self, unpitched: bool = False) -> List[Tuple[float, float]]:
+        """ (start, end) of every singable note in seconds (unpitched: of the freestyle / rap notes) """
         self._require_loaded()
-        return [(segment["t_start"] / 1000.0, segment["t_end"] / 1000.0) for segment in self.singable]
+        notes = self.unpitched if unpitched else self.singable
+        return [(segment["t_start"] / 1000.0, segment["t_end"] / 1000.0) for segment in notes]
 
     def note_context(self) -> Dict[str, list]:
         """ lists with one entry per singable note: "phrases" (phrase number, unique over all
@@ -817,12 +858,13 @@ class ProjectParser:
         self._require_loaded()
         return {key + "s": [segment[key] for segment in self.singable] for key in ("phrase", "beat", "length", "text")}
 
-    def note_bounds(self, sample_rate: int, offset_s: float = 0.0) -> List[Tuple[int, int]]:
+    def note_bounds(self, sample_rate: int, offset_s: float = 0.0, unpitched: bool = False) -> List[Tuple[int, int]]:
         """ (start, end) of every singable note in samples, shifted by offset_s (negative values
-            would index from the end of the array, so the bounds are clipped at 0) """
+            would index from the end of the array, so the bounds are clipped at 0); unpitched: of the
+            freestyle / rap notes """
         self._require_loaded()
         bounds = []
-        for segment in self.singable:
+        for segment in (self.unpitched if unpitched else self.singable):
             start = max(0, int(round((segment["t_start"] / 1000.0 + offset_s) * sample_rate)))
             end = max(start, int(round((segment["t_end"] / 1000.0 + offset_s) * sample_rate)))
             bounds.append((start, end))

@@ -48,6 +48,7 @@ Besides the pitches the tool checks the structure of the note file and reports p
 
 `ultrastar-pitch --fix all` applies all three, `--fix structure,linebreaks` a selection; without `--fix` only the pitches change. `--lint` (gui: "Style hints") also lists style hints: line break positions, spaces, the share of golden notes, missing `#YEAR`, `#LANGUAGE`, `#GENRE` or `#VERSION`, missing cover, background or video files.
 A new pitch is written in the octave closest to the old note, so a note whose pitch class is right stays as it is and the melody keeps its contour (until 1.x every note was written as 0 .. 11).
+Freestyle, rap and golden rap notes (`F`, `R`, `G`) get a pitch as well, although the game does not score it: the same note scores and the key of the song decide, each note on its own, so the pitches of the regular notes are exactly the same as without them. A file may consist of freestyle / rap notes only (a rap song).
 
 The checks also run alone, without the pitch detection (no audio, no models, a fraction of a second per file): `ultrastar-pitch --check-only notes.txt` checks one file, `ultrastar-pitch --check-only songs/` all note files of a folder and its subfolders (13,000 files in about 30 s) and lists only the files with findings. With `--fix` a fixed copy `<name>_fixed.txt` is written next to every file a fix changes, the originals stay as they are; `--lint` adds the style hints. In the gui the "Check" button does the same for the chosen file.
 
@@ -129,7 +130,7 @@ The software consists of various modules:
   
 | module                  | description                                                |
 |-------------------------|------------------------------------------------------------|
-| ProjectParser           | parse note.txt project file for singable audio segments    |
+| ProjectParser           | parse note.txt project file for singable and freestyle / rap audio segments |
 | AudioPreprocessor       | transform audio segments into features for pitch detection |
 | PitchClassifier         | predict pitches from features                              |
 | StochasticPostprocessor | increase prediction accuracy by applying stochastics       |

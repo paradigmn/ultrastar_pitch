@@ -290,5 +290,7 @@ def main():
         print("fixed: " + ", ".join(
             "{0} {1}".format(count, what) for what, count in detection_pipeline.last_fixes.items()))
     # output confusion matrix with prediction score
-    if args.accuracy:
+    if args.accuracy and len(pitches_old):
         prediction_score(np.array(pitches_old), np.array(pitches_new))
+    elif args.accuracy:
+        print("accuracy: the file has no notes with pitch (':' or '*')")

@@ -409,7 +409,11 @@ class DetectionPipeline:
             notes. use_vocals: None = a #VOCALS header or an existing vocals.wav is used when present
             (free), True = like None but separate if there is none (same as separate_vocals), False =
             never. With vocals the models run on the mix and on the vocals and both votes are
-            combined. progress(done, total) reports the separation """
+            combined. progress(done, total) reports the separation. Freestyle / rap notes (F, R, G) get a
+            pitch too, in a second pass with the same note scores and the key of the song, but without the
+            repetition pooling and the context network (both work on the sequence of the singable notes, which
+            stays exactly as without them); a file may consist of freestyle / rap notes only. Returns the
+            old and new pitches of the singable notes """
         parser = self.project_parser
         parser.load_note_file(notes_org)
         # structure of the note file (and style rules on request), reported before the analysis
@@ -421,14 +425,17 @@ class DetectionPipeline:
             logger.info("style: %s", message)
         pitches_org = parser.dump_pitches()
         segments = parser.note_segments()
+        free_segments = parser.note_segments(unpitched=True)
         sample_rate = rmvpe_mod.SR
         bounds = parser.note_bounds(sample_rate)
-        n_empty = sum(1 for start, end in bounds if end <= start)
+        free_bounds = parser.note_bounds(sample_rate, unpitched=True)
+        n_empty = sum(1 for start, end in bounds + free_bounds if end <= start)
         if n_empty:
-            logger.warning("%d of %d notes have zero length, check #BPM and #VERSION!", n_empty, len(bounds))
+            logger.warning("%d of %d notes have zero length, check #BPM and #VERSION!", n_empty,
+                           len(bounds) + len(free_bounds))
         # the mix (never the saved vocals)
         mix = parser.load_main_audio(sample_rate)
-        if any(start >= len(mix) for start, end in bounds):
+        if any(start >= len(mix) for start, end in bounds + free_bounds):
             logger.warning("some notes lie beyond the end of the audio file, check #GAP and the audio file!")
         # timing check on the RMVPE voicing of the mix; a clear offset is used for the analysis
         self.last_timing = None
@@ -436,7 +443,9 @@ class DetectionPipeline:
         rmvpe = self._get_rmvpe()
         if rmvpe is not None:
             salience = self.salience(rmvpe, mix)
-            check = timing_check.check_timing(salience.max(axis=1), segments, correct=self.correct_timing)
+            # the singable notes, or the freestyle / rap notes of a song without singable notes
+            check = timing_check.check_timing(salience.max(axis=1), segments or free_segments,
+                                              correct=self.correct_timing)
             self.last_timing = check
             logger.info("timing: offset %+.0f ms (peak %.2f), applied %+.0f ms, tempo %+.2f %%",
                         1000 * check.offset_s, check.height, 1000 * check.applied_s, 100 * check.tempo)
@@ -445,7 +454,10 @@ class DetectionPipeline:
             if check.applied_s:
                 segments = [(start + check.applied_s, end + check.applied_s) for start, end in segments]
                 bounds = parser.note_bounds(sample_rate, check.applied_s)
-        scores = self.note_scores(mix, bounds, segments, salience)
+                free_segments = [(start + check.applied_s, end + check.applied_s) for start, end in free_segments]
+                free_bounds = parser.note_bounds(sample_rate, check.applied_s, unpitched=True)
+        scores = self.note_scores(mix, bounds, segments, salience) if segments else np.zeros((0, 12))
+        free_scores = self.note_scores(mix, free_bounds, free_segments, salience) if free_segments else None
         self.last_sources = "mix"
         # vocals: a #VOCALS header or a saved vocals.wav are used whenever present (free), the
         # separation only on request
@@ -457,9 +469,13 @@ class DetectionPipeline:
             if parser.audio_source in ("#VOCALS", "vocals.wav", "separated"):
                 logger.info("vocals from %s", parser.audio_source)
                 v = self.ensemble_weights()[1]
-                scores = (1 - v) * scores + v * self.note_scores(vocals, bounds, segments)
+                if segments:
+                    scores = (1 - v) * scores + v * self.note_scores(vocals, bounds, segments)
+                if free_scores is not None:
+                    free_scores = (1 - v) * free_scores + v * self.note_scores(vocals, free_bounds, free_segments)
                 self.last_sources = "mix+vocals"
-        if postproc:
+        key = None
+        if postproc and segments:
             context = parser.note_context()
             pooled = scores
             if self.REPETITION_WEIGHT > 0:
@@ -485,6 +501,18 @@ class DetectionPipeline:
             pitches_new = scores.argmax(axis=1)
         pitches_new = [int(p) for p in pitches_new]
         parser.update_pitches(pitches_new, keep_octave=self.keep_octave)
+        if free_scores is not None:
+            # freestyle / rap notes: the same scores with the key prior of the song, each note on its own
+            if postproc:
+                if key is None:                             # no singable notes: the key of these notes
+                    key = self.stochastic_postprocessor.detect_key(free_scores.argmax(axis=1).tolist())
+                    logger.info("Song was written in key: %d", key)
+                prior = self.ensemble_weights()[2] * np.log(self.stochastic_postprocessor.key_prior(key))
+                free_new = (free_scores + prior[None]).argmax(axis=1)
+            else:
+                free_new = free_scores.argmax(axis=1)
+            parser.update_pitches([int(p) for p in free_new], keep_octave=self.keep_octave, unpitched=True)
+            logger.info("freestyle / rap notes: %d estimated", len(free_new))
         lines = parser.render_lines()
         if self.fixes:
             lines, self.last_fixes = note_hygiene.fix_lines(lines, parser.body_start, parser.ms_per_beat, self.fixes)
