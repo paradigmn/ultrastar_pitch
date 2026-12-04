@@ -32,17 +32,17 @@ Fixes (fix_lines, opt-in, applied to the written file only, in this order):
   "whitespace"  barbeque's fix-whitespace: a space at the end of a syllable is moved to the start of
                 the next syllable, spaces at the end of a line are removed.
 
-Measured on 13,422 readable note files (dev/note_hygiene_eval.py, results/note_hygiene_eval.txt;
-songs/: 2,395 by barbeque and My Little Karaoke / 10,482 from usdb / 545 others), share of the files:
-  - structure: 0.0 to 3.3 % per check and group, e.g. overlapping notes 0.8 / 0.0 / 1.1 %, line
-    break before the end of the previous note 3.3 / 0.0 / 1.1 %;
-  - style: line breaks not at barbeque's position: 9.7 / 5.0 / 70.9 % of the checked line breaks
-    (usdb follows the same rules); spaces at the end of syllables in 2.7 / 100 / 2.6 % of the files
-    (usdb writes them that way, the format specification leaves it open); golden notes outside
-    1/34 .. 2/17 of the beats or none at all in 31 / 39 / 27 %; #GENRE missing in 17 / 43 / 45 %;
+Measured on 13,422 readable community note files (dev/note_hygiene_eval.py), share of the files,
+as a range over groups of files by different authors:
+  - structure: 0.0 to 3.3 % per check, e.g. overlapping notes up to 1.1 %, line break before the
+    end of the previous note up to 3.3 %;
+  - style: line breaks not at barbeque's position: 5.0 to 70.9 % of the checked line
+    breaks; spaces at the end of syllables in 2.6 to 100 % of the files (the format specification
+    leaves it open); golden notes outside 1/34 .. 2/17 of the beats or none at all in 27 to 39 %;
+    #GENRE missing in 17 to 45 %;
   - fixes: afterwards no fixable issue is left, a second run changes nothing, every fixed file is
-    read again with the same notes, pitches and start times. The structure fix changes 5.0 / 0.0 /
-    3.5 % of the files, linebreaks 44 / 42 / 91 %, whitespace 2.9 / 100 / 2.8 %.
+    read again with the same notes, pitches and start times. The structure fix changes up to 5.0 %
+    of the files, linebreaks 42 to 91 %, whitespace 2.8 to 100 %.
 
 Credits and license: the line break rules (optimal_linebreak), the whitespace fix and the style
 checks are adapted from ultrastar-scripts by barbeque-squared
@@ -236,8 +236,8 @@ def _scan(lines: Sequence[str], body_start: int) -> Tuple[List[_Block], Optional
 # --------------------------------------------------------------------------- #
 # line breaks
 # --------------------------------------------------------------------------- #
-# the beat counts of the line break rules are meant for beats of about this length (median of the barbeque and
-# My Little Karaoke files 42 - 43 ms); see rule_unit
+# the beat counts of the line break rules are meant for beats of about this length (median beat of the community
+# files that follow these rules, 42 - 43 ms); see rule_unit
 RULE_BEAT_MS = 43.0
 
 
@@ -261,7 +261,7 @@ def optimal_linebreak(prev_end: int, start: int, ms_per_beat: float, time_based:
         about 25 ms) gets its line breaks at the same times as a file with the usual beats (the same
         result for beats of 30.4 ms and more). The default counts single beats like the original: the
         community files with short beats follow it (scaled, 9.7 -> 12.8 % of the checked line breaks
-        of barbeque + My Little Karaoke would deviate) """
+        of the files that follow these rules would deviate) """
     u = rule_unit(ms_per_beat) if time_based else 1
     pause = start - prev_end
     pu = pause // u         # whole rule beats, so the line break never lands before prev_end

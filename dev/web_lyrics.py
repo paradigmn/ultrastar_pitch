@@ -250,7 +250,7 @@ def cmd_evaluate(args) -> None:
                 res[name][row["id"]] = song_metrics(Song(row["path"]), Song(str(p)))
     ids = [r["id"] for r in rows if all(r["id"] in res[n] for n, _ in runs)]
     groups = {"all": ids}
-    for key, vals in (("language", ("en", "de")), ("group", ("MLK", "barbeque"))):
+    for key, vals in (("language", ("en", "de")),):
         for v in vals:
             sel = [r["id"] for r in rows if r.get(key) == v and r["id"] in ids]
             if sel:
