@@ -16,8 +16,9 @@ character posteriors ("emission") of a CTC model. This module hides where the mo
   w2vbert_lyr, hf_w2v_en
   hf:<repo>[@<revision>]       any Hugging Face CTC model (AutoModelForCTC + its feature extractor), also a local
   hf:<folder>                  folder written by save_pretrained (e.g. a fine-tuned model of step 4.3)
-  onnx:<file.onnx>             an ONNX export with its sidecar <file.onnx>.json (labels, blank, hop, ...); written by
-                               "ctc_models.py export"
+  onnx:<file.onnx>             an ONNX export with its sidecar <file.onnx>.json (labels, blank, hop, licence, ...);
+                               written by "ctc_models.py export" (its emission cache is tied to the file name only:
+                               delete the cache after a new export under the same name)
 
 Every model is described by a ModelInfo, available without loading the weights: the emission columns (labels), the
 blank and word separator columns, the MMS star token, the frame hop in samples at 16 kHz (no fixed 20 ms any more),
@@ -28,7 +29,9 @@ stays small.
 
     python dev/ctc_models.py info cv9_de                     # labels, blank, separator, hop, licence
     python dev/ctc_models.py export cv9_de models/ctc/cv9_de.onnx [--device cuda] [--normalize auto|on|off]
+                                     [--licence TEXT]          # licence for the sidecar (default: the source model's)
     python dev/ctc_models.py quantize models/ctc/cv9_de.onnx models/ctc/cv9_de.int8.onnx     # int8 MatMul weights
+    python dev/ctc_models.py fp16 models/ctc/cv9_de.onnx models/ctc/cv9_de.fp16s.onnx  # float16 storage, float32 compute
     <name>+fp16w                 any model with its weights rounded to float16 (half the download), run in float32
     mix:<a>+<b>                  log-linear mixture of the emissions of two models (mix_emission; timing_baseline_ctc.py
                                  computes the parts from their own caches)
@@ -461,10 +464,12 @@ def mix_emission(target: ModelInfo, parts: List[tuple]) -> np.ndarray:
 
 
 # ------------------------------------------------------------------------------------------------ ONNX export
-def export_onnx(name: str, out: Path, device: str = "cpu", opset: int = 17, normalize: str = "auto") -> None:
+def export_onnx(name: str, out: Path, device: str = "cpu", opset: int = 17, normalize: str = "auto",
+                licence: str = "") -> None:
     """ ONNX export of a Hugging Face CTC model with a raw waveform input (wav2vec2 / HuBERT / Omnilingual): input
         'audio' [1, samples] float32, output 'logits' [1, frames, V]; the sidecar <out>.json holds the ModelInfo and
-        whether the input is normalised to zero mean and unit variance (the feature extractor's do_normalize) """
+        whether the input is normalised to zero mean and unit variance (the feature extractor's do_normalize);
+        licence replaces the licence of the source model in the sidecar (a local folder has none) """
     import torch
     info = model_info(name)
     if not info.spec.startswith("hf:"):
@@ -494,6 +499,8 @@ def export_onnx(name: str, out: Path, device: str = "cpu", opset: int = 17, norm
     meta["normalize"] = (bool(getattr(m.fe, "do_normalize", False)) if normalize == "auto" else normalize == "on")
     meta["source"] = full.spec
     meta["input_rank"] = rank
+    if licence:
+        meta["licence"] = licence
     Path(str(out) + ".json").write_text(json.dumps(meta, ensure_ascii=False, indent=1), encoding="utf-8")
     print("wrote", out, "({0:.0f} MB)".format(out.stat().st_size / 1e6))
 
@@ -513,6 +520,37 @@ def quantize_onnx(src: Path, out: Path, per_channel: bool = False) -> None:
     print("wrote", out, "({0:.0f} MB)".format(out.stat().st_size / 1e6))
 
 
+def fp16_storage_onnx(src: Path, out: Path, min_size: int = 1024) -> None:
+    """ an ONNX export with float16 storage of its large weights (half the download) and float32 compute: every float32
+        initializer with at least min_size elements is stored as float16 and a Cast to float32 takes its old name
+        (onnxruntime folds the Casts of constants when the session is created); the sidecar json is copied with the
+        new spec """
+    import onnx
+    from onnx import TensorProto, helper, numpy_helper
+    out.parent.mkdir(parents=True, exist_ok=True)
+    m = onnx.load(str(src))
+    casts, n_kept = [], 0
+    for init in m.graph.initializer:
+        if init.data_type != TensorProto.FLOAT or int(np.prod(init.dims)) < min_size:
+            n_kept += 1
+            continue
+        name = init.name
+        init.CopyFrom(numpy_helper.from_array(numpy_helper.to_array(init).astype(np.float16), name + "_fp16"))
+        casts.append(helper.make_node("Cast", [name + "_fp16"], [name], to=TensorProto.FLOAT, name=name + "_cast"))
+    for c in reversed(casts):
+        m.graph.node.insert(0, c)
+    onnx.checker.check_model(m)
+    onnx.save(m, str(out))
+    meta = json.loads(Path(str(src) + ".json").read_text(encoding="utf-8"))
+    meta["spec"] = "onnx:" + str(out)
+    meta["name"] = out.stem
+    meta["storage"] = {"from": str(src), "weights": "float16 storage, float32 compute", "converted": len(casts),
+                       "kept": n_kept}
+    Path(str(out) + ".json").write_text(json.dumps(meta, ensure_ascii=False, indent=1), encoding="utf-8")
+    print("wrote", out, "({0:.0f} MB; {1} initializers float16, {2} kept)".format(
+        out.stat().st_size / 1e6, len(casts), n_kept))
+
+
 # ------------------------------------------------------------------------------------------------ CLI
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[1])
@@ -526,10 +564,16 @@ def main() -> None:
     p.add_argument("--opset", type=int, default=17)
     p.add_argument("--normalize", default="auto", choices=["auto", "on", "off"],
                    help="input normalisation of the export: auto = the feature extractor's do_normalize")
+    p.add_argument("--licence", default="", help="licence for the sidecar (default: the source model's)")
     p = sub.add_parser("quantize", help="dynamic int8 quantisation of an ONNX export")
     p.add_argument("src")
     p.add_argument("out")
-    p.add_argument("--per-channel", action="store_true")
+    p.add_argument("--per-channel", action="store_true",
+                   help="per output channel (broken for the wav2vec2-base exports with onnxruntime 1.31: same argmax "
+                        "as fp32 on 0.4-3 %% of the frames)")
+    p = sub.add_parser("fp16", help="float16 storage of the weights of an ONNX export, float32 compute")
+    p.add_argument("src")
+    p.add_argument("out")
     p = sub.add_parser("compare", help="emission difference of two models with the same labels on one cached song")
     p.add_argument("a")
     p.add_argument("b")
@@ -544,9 +588,11 @@ def main() -> None:
         print("labels ({0}):".format(len(info.labels)), " ".join(repr(c) for c in show))
         print("letters:", "".join(sorted(info.letters)))
     elif args.cmd == "export":
-        export_onnx(args.name, Path(args.out), args.device, args.opset, args.normalize)
+        export_onnx(args.name, Path(args.out), args.device, args.opset, args.normalize, args.licence)
     elif args.cmd == "quantize":
         quantize_onnx(Path(args.src), Path(args.out), args.per_channel)
+    elif args.cmd == "fp16":
+        fp16_storage_onnx(Path(args.src), Path(args.out))
     elif args.cmd == "compare":
         root = Path(__file__).resolve().parent.parent
         path = root / "dev" / "results" / "timing_eval" / args.split / "cache" / "audio" / (args.audio + "_vocals.npy")

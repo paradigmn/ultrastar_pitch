@@ -57,3 +57,23 @@ note files use most often for the word and the number of occurrences. It contain
 song titles, artists or author names and no timing or pitch information. The file is used by the development
 scripts for the automatic timing (`dev/timing_baseline_ctc.py --syllables dict`, `dev/make_notes.py`); the Python
 package and the Windows binary do not contain it.
+
+## CTC model for the lyrics alignment (models pre-release only)
+
+The CTC acoustic model of the automatic timing (an ONNX file with a JSON sidecar, published as an optional model in a
+models pre-release; the repository, the Python package and the Windows binary do not contain it) is an own
+fine-tuning, under the MIT license of ultrastar_pitch, of these models:
+
+- oliverguhr/wav2vec2-base-german-cv9 (https://huggingface.co/oliverguhr/wav2vec2-base-german-cv9, revision
+  e3c2cb317c771e7fbbdfbf20be6017b8e65b232d): MIT license as declared on its model page; a fine-tuned version of
+  facebook/wav2vec2-base on the German part of Mozilla Common Voice 9.0.
+- facebook/wav2vec2-base (https://huggingface.co/facebook/wav2vec2-base): wav2vec 2.0 (Baevski, Zhou, Mohamed and
+  Auli, NeurIPS 2020), pretrained on LibriSpeech audio; Apache License 2.0
+  (https://www.apache.org/licenses/LICENSE-2.0).
+
+Changes: all layers after the convolutional feature encoder were trained further for sung lyrics (the encoder
+stayed frozen), the output layer was resized to one set of characters for all languages (blank, word separator,
+apostrophe, a-z, ä ö ü ß; rows of known characters copied), and the model was exported to ONNX with its weights
+stored in 16 bits. The training used the separated vocals of the training songs of ultrastar_pitch and the lyrics of
+their UltraStar note files, written by members of the UltraStar community. The model file contains no audio, lyrics
+or note data.
