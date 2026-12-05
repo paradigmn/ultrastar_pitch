@@ -28,7 +28,8 @@ download  the audio of the candidates with yt-dlp (best audio stream, no re-enco
           #MP3; failures -> dev/results/dali/download_errors.csv (resumable); stops all requests as soon as YouTube
           answers with a bot check or a rate limit
 process   per downloaded song into dev/results/dali/cache/ (id dali_<dali id>): the vocals separated as the tool does it
-          (htdemucs_vocals.onnx, 16 kHz mono int16; --trt: TensorRT fp16), the mix (ffmpeg 16 kHz mono int16, for the bleed augmentation),
+          (htdemucs_vocals.onnx, 16 kHz mono int16; --trt: TensorRT fp16, NaN set to 0, see FiniteSeparator), the mix
+          (ffmpeg 16 kHz mono int16, for the bleed augmentation),
           labels.npz (offset 0) and the RMVPE track (as cuenet.py rmvpe); then a check of the DALI timing with a CTC
           model (--model, default the fine-tuned a0_cv9): forced alignment of the DALI syllables (timing_baseline_ctc
           .align, as "CTC alone"), compared with the DALI starts of words and lines -> one row per song in
@@ -513,6 +514,22 @@ def check_song(song, times) -> dict:
             "line_gt500": round(float(np.mean(np.abs(dl) > 0.5)), 4)}
 
 
+class FiniteSeparator:
+    """ The TensorRT fp16 engine of htdemucs_vocals.onnx returns NaN in exact digital silence (all-zero audio), which
+        ffmpeg turns into full-scale samples in the 16 kHz vocals (2026-12-05: 14 of the 1,544 DALI songs processed
+        before this fix, 1.7-10.8 s each, all in silent passages; CUDA fp32 gives finite values there). This wrapper
+        sets non-finite samples of the vocal stem to 0; everything else is passed to the separator unchanged. """
+
+    def __init__(self, separator):
+        self._separator = separator
+
+    def __getattr__(self, name):
+        return getattr(self._separator, name)
+
+    def separate(self, wav, progress=None):
+        return np.nan_to_num(self._separator.separate(wav, progress), nan=0.0, posinf=0.0, neginf=0.0)
+
+
 def cmd_process(args):
     import logging
     logging.disable(logging.WARNING)
@@ -539,6 +556,8 @@ def cmd_process(args):
     sep = VocalSeparator(str(ROOT / "models" / "htdemucs_vocals.onnx"), providers=providers)
     if args.trt and "TensorrtExecutionProvider" not in sep._session.get_providers():
         raise SystemExit("TensorRT requested but not active: {0}".format(sep._session.get_providers()))
+    if args.trt:
+        sep = FiniteSeparator(sep)
     rm = rmvpe.Rmvpe(gpu=True)
     model = ctc_models.CTCModel(args.model, "cuda" if torch.cuda.is_available() else "cpu")
     check = OUT / "check.csv"
@@ -677,7 +696,8 @@ def main():
     pc.add_argument("--ort-mem-gb", type=float, default=2.0, help="GPU memory limit of the separation (onnxruntime)")
     pc.add_argument("--torch-mem", type=float, default=0.12, help="GPU memory share of the CTC emission (torch)")
     pc.add_argument("--trt", action="store_true", help="separation with TensorRT fp16 (engine cached in "
-                    "dev/results/dali/trt_cache; ~4x faster on the RTX 5000, vocals within 50 dB SNR of fp32 CUDA)")
+                    "dev/results/dali/trt_cache; ~4x faster on the RTX 5000; vocals within 50 dB SNR of fp32 CUDA "
+                    "except in exact digital silence, where fp16 gives NaN, set to 0 here)")
     fl = sub.add_parser("filter")
     fl.add_argument("--max-gross", type=float, default=15.0, help="max. %% of words more than 0.5 s off")
     fl.add_argument("--max-shift", type=float, default=150.0, help="max. |median signed word error| in ms")
