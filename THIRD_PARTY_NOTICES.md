@@ -60,9 +60,10 @@ package and the Windows binary do not contain it.
 
 ## CTC model for the lyrics alignment (models pre-release only)
 
-The CTC acoustic model of the automatic timing (an ONNX file with a JSON sidecar, published as an optional model in a
-models pre-release; the repository, the Python package and the Windows binary do not contain it) is an own
-fine-tuning, under the MIT license of ultrastar_pitch, of these models:
+The CTC acoustic model of the automatic timing (`ctc_lyrics.onnx` with the sidecar `ctc_lyrics.onnx.json`, published
+as an optional model in the pre-release `models-v2` together with the text of the Apache License 2.0; the
+repository, the Python package and the Windows binary do not contain it) is an own fine-tuning, under the MIT
+license of ultrastar_pitch, of these models:
 
 - oliverguhr/wav2vec2-base-german-cv9 (https://huggingface.co/oliverguhr/wav2vec2-base-german-cv9, revision
   e3c2cb317c771e7fbbdfbf20be6017b8e65b232d): MIT license as declared on its model page; a fine-tuned version of
