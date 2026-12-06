@@ -9,7 +9,7 @@ The package itself lives in `ultrastar_pitch/`; everything here is for developme
 | `dev/lists/` | song lists (e.g. `exclude.txt`, the song selections of the evaluation runs) | no |
 | `dev/results/` | measurement results (`scores.csv` of `label_quality.py`, batch CSVs and logs) | no |
 | `dev/testdata/` | test audio and note files (`song.mp3`, `notes.txt`, ...) | no |
-| `models/` (repo root) | large ONNX models: `rmvpe.onnx` (Hugging Face `Scicom-intl/rmvpe-onnx`), `htdemucs_vocals.onnx` (exported with `export_demucs_vocals.py --vocals-only`) | no |
+| `models/` (repo root) | large ONNX models: `rmvpe.onnx` (Hugging Face `Scicom-intl/rmvpe-onnx`), `htdemucs_vocals.onnx` (the float16 storage version of the release, `onnx_fp16_storage.py --constants` of the `export_demucs_vocals.py --vocals-only` export, which is kept as `htdemucs_vocals.fp32.onnx`) | no |
 | `songs/` (repo root) | the karaoke song database | no |
 
 The vocal separation of the package looks for its model via the environment variable
