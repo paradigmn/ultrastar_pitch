@@ -10,6 +10,11 @@ The files are written to the user data folder (see model_files.user_model_dir), 
 pipeline finds them without any configuration. Every file is checked against its SHA-256
 checksum before it replaces an existing file; a file that is already present and correct is
 not downloaded again.
+
+The vocal model is the release asset htdemucs_vocals_fp16.onnx (float16 storage of the float32
+export, half the size, float32 compute, see dev/onnx_fp16_storage.py), saved as
+htdemucs_vocals.onnx; the float32 file of the same release stays for ultrastar_pitch 2.0.0, which
+checks its checksum.
 """
 
 import hashlib
@@ -32,6 +37,7 @@ class ModelFile(NamedTuple):
     sha256: str
     size: int
     description: str
+    asset: str = ""     # name of the file in the release, if it differs from file_name
 
 
 MODELS: Dict[str, ModelFile] = {
@@ -43,9 +49,10 @@ MODELS: Dict[str, ModelFile] = {
     ),
     "vocals": ModelFile(
         VOCAL_MODEL_FILE_NAME,
-        "d6f9ed0bb9e0e68b65ab3c1abe3a9cad94da43eb0a61255909742880bd44ee70",
-        304385595,
+        "d9b5eba5a3743262e836fca0b1039ce66c76851c0f4478a7234f338a07607388",
+        153553612,
         "Demucs vocal separation model (option -s)",
+        "htdemucs_vocals_fp16.onnx",
     ),
 }
 
@@ -89,7 +96,7 @@ def download_model(
         if progress:
             progress(model.file_name, model.size, model.size)
         return target
-    url = base_url + model.file_name
+    url = base_url + (model.asset or model.file_name)
     request = urllib.request.Request(url, headers={"User-Agent": "ultrastar_pitch/" + __version__})
     # load into a temporary file in the target folder, so the final rename is atomic
     fd, tmp_path = tempfile.mkstemp(prefix=model.file_name + ".", suffix=".part", dir=target_dir)

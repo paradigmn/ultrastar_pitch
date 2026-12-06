@@ -33,7 +33,9 @@ or chosen in the gui.
   against the singing. Measured on 197 songs the built-in classifier alone finds 75 % of the pitch
   classes (timing of the file, without postprocessing); with RMVPE, the timing check, the tuning
   correction and the postprocessing the tool finds 84 %. Without it the built-in classifier is used alone.
-* **htdemucs_vocals.onnx** (304 MB): the vocal separation model (export instructions in `dev/`). With `-s`
+* **htdemucs_vocals.onnx** (154 MB): the vocal separation model (export instructions in `dev/`; its weights are
+  stored in 16 bit, the release file is `htdemucs_vocals_fp16.onnx`, the 304 MB float32 file of the release is
+  the one of version 2.0.0 and gives practically the same result). With `-s`
   the vocals are isolated first (slow: about 20 s per minute of audio on a cpu, seconds on a gpu) and saved
   as `vocals.wav` next to the note file, so it is only done once. Both models then run on the mix and on
   the vocals and the votes are combined: another +0.8 points (83.8 % -> 84.6 %). An existing `vocals.wav` or a `#VOCALS`

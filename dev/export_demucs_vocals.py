@@ -11,6 +11,9 @@ Usage:
     (the tool expects the --vocals-only export: same output as the export with all four stems,
     but about 16 % faster)
 
+    The release file htdemucs_vocals_fp16.onnx (half the size, float32 compute) is made from it with
+    python dev/onnx_fp16_storage.py models/htdemucs_vocals.onnx htdemucs_vocals_fp16.onnx --constants
+
 The exported model is used by ultrastar_pitch/vocal_separator.py (numpy + onnxruntime only).
 This script is the only part which needs torch and the ONNX-capable demucs fork:
 

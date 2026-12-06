@@ -301,4 +301,20 @@ Val experiment on the pitch detection (not the timing): the scores of the defaul
 Tuning offset, pitch class per segment and global transposition; lives in the package now because the pipeline uses it (`python ultrastar_pitch/tuning_correction.py --selftest`).
 ### export_demucs_vocals.py
 Exports the vocals model of the pretrained HTDemucs (`htdemucs_ft`) to ONNX; with `--vocals-only` this is the
-optional `htdemucs_vocals.onnx` of the release `models-v1`.
+optional `htdemucs_vocals.onnx` of the release `models-v1` (304 MB, the file ultrastar_pitch 2.0.0 downloads). Later
+versions download `htdemucs_vocals_fp16.onnx` of the same release (154 MB, saved as `htdemucs_vocals.onnx`), made from
+it by `onnx_fp16_storage.py --constants`.
+### onnx_fp16_storage.py
+float16 storage of the large float32 constants of an ONNX model (a Cast to float32 per tensor, onnxruntime folds the
+Casts when the session is created, the graph computes in float32): the initializers, with `--constants` also the
+Constant nodes whose values are finite in float16. Measured 2026-12-06 on the 249 val songs (separation of the mix on
+the `ProjectParser` path, then the vocals of each variant in the default pitch pipeline with vocals and in the full
+timing pipeline with `ctc_lyrics.onnx`): the weights of `htdemucs_vocals.onnx` are exactly representable in float16
+(pretrained half precision weights), so the initializers alone (221 MB) give bit-identical output on the CPU;
+`--constants` also rounds the STFT / iSTFT bases of the export (154 MB; one Slice constant up to 4.1e11 stays float32):
+separated vocals 74.6 dB SNR against float32 (median, minimum 62.8 dB; the existing `vocals.wav` files differ from a
+fresh float32 separation by 77.7 dB), pitch pipeline 2 of 100,914 notes changed (exact -0.002 points
+[-0.006 .. +0.000], one of the two notes also changes between two float32 runs on the GPU), timing all metrics
+within 0.01 points (not significant), CPU time unchanged. This is the released `htdemucs_vocals_fp16.onnx`.
+`rmvpe.onnx` already stores its weights in float16; converting its STFT / mel bases too saves 2.2 MB and changes the
+voicing / pitch of single frames (not done).
