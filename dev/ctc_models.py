@@ -390,7 +390,10 @@ def _local_weights(spec: str) -> str:
 
 def cached_emission(info: ModelInfo, cache_dir: Path, sid: str, compute: Callable[[], np.ndarray]) -> np.ndarray:
     """ emission of one song from <cache_dir>/<id>.npy (float16), computed with compute() and saved if missing;
-        <cache_dir>/meta.json records the model (written once, checked on every read) """
+        <cache_dir>/meta.json records the model (written once, checked on every read). A freshly computed emission is
+        returned rounded to float16 as well, so the first run aligns with the same values as every later run from the
+        cache and as the package (ultrastar_pitch.ctc_aligner.CtcModel.emission rounds the same way); until
+        2026-12-17 the first run used the float32 values (2 of 249 val note files differed, pkg7/plan.md) """
     cache_dir.mkdir(parents=True, exist_ok=True)
     meta_path = cache_dir / "meta.json"
     meta = {"spec": info.spec, "labels": info.labels, "blank": info.blank, "hop": info.hop}
@@ -405,8 +408,9 @@ def cached_emission(info: ModelInfo, cache_dir: Path, sid: str, compute: Callabl
     if path.exists():
         em = np.load(path).astype(np.float32)
     else:
-        em = compute()
-        np.save(path, em.astype(np.float16))
+        em16 = compute().astype(np.float16)
+        np.save(path, em16)
+        em = em16.astype(np.float32)
     if em.shape[1] != len(info.labels):
         raise RuntimeError("{0}: {1} columns, model {2} has {3}".format(path, em.shape[1], info.name, len(info.labels)))
     if not meta_path.exists():
