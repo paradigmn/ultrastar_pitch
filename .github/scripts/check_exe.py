@@ -12,16 +12,20 @@ Checks in the archive of the binary:
 - the Python runtime of the interpreter that built it (pythonXY.dll),
 - ffmpeg.exe and the model and data files that setup.spec adds, byte-identical to the files they were built from,
 - the CPU package of onnxruntime in the expected version (no CUDA or TensorRT provider),
-- the pyphen hyphenation dictionaries of English and German, and Tcl/Tk for the GUI.
+- the pyphen hyphenation dictionaries of English and German,
+- Tcl/Tk for the GUI: the script folders _tcl_data and _tk_data (Tcl/Tk 8.6), or Tcl and Tk DLLs that carry their
+  script library as embedded zip archive (Tcl/Tk 9, e.g. tcl90.dll and tcl9tk90.dll of Python 3.14).
 
 Exit code 1 on any failure. Needs PyInstaller (for its archive reader).
 """
 
 import argparse
 import hashlib
+import io
 import os
 import re
 import sys
+import zipfile
 
 from PyInstaller.archive.readers import CArchiveReader
 
@@ -37,6 +41,29 @@ def spec_files():
 
 def sha256(data):
     return hashlib.sha256(data).hexdigest()
+
+
+def embeds(data, member):
+    """ True if the binary carries a zip archive (Tcl 9 zipfs) that contains the member """
+    try:
+        return member in zipfile.ZipFile(io.BytesIO(data)).namelist()
+    except zipfile.BadZipFile:
+        return False
+
+
+def tcl_tk(archive, entries):
+    """ (ok, description) of the Tcl/Tk script libraries the GUI needs """
+    if any(name.startswith("_tcl_data/") for name in entries) and any(name.startswith("_tk_data/") for name in entries):
+        return True, "Tcl/Tk script folders _tcl_data and _tk_data"
+    found = []
+    for pattern, member in ((r"(^|/)tcl\d+t?\.dll$", "tcl_library/init.tcl"),
+                            (r"(^|/)(tcl\d+tk\d+t?|tk\d+t?)\.dll$", "tk_library/tk.tcl")):
+        dlls = [name for name in entries if re.search(pattern, name)
+                and embeds(archive.extract(entries[name]), member)]
+        if not dlls:
+            return False, "Tcl/Tk script library (no _tcl_data/_tk_data and no DLL with embedded " + member + ")"
+        found += dlls
+    return True, "Tcl/Tk script libraries embedded in " + ", ".join(found)
 
 
 def main():
@@ -83,8 +110,7 @@ def main():
 
     for language in ("en_US", "de_DE"):
         check("pyphen/dictionaries/hyph_{0}.dic".format(language) in entries, "pyphen dictionary " + language)
-    check(any(name.startswith("_tcl_data/") for name in entries) and any(name.startswith("_tk_data/") for name in entries),
-          "Tcl/Tk data for the GUI")
+    check(*tcl_tk(archive, entries))
 
     print("{0}: {1:.1f} MB, {2} entries".format(args.exe, os.path.getsize(args.exe) / 1e6, len(entries)))
     if problems:
