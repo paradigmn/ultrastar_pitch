@@ -16,10 +16,18 @@ logger = logging.getLogger(__name__)
 
 # environment variables and file names of the optional models
 VOCAL_MODEL_ENV_VAR = "ULTRASTAR_PITCH_VOCAL_MODEL"
-# export of the Demucs vocals model with the vocals stem only (dev/export_demucs_vocals.py --vocals-only)
-VOCAL_MODEL_FILE_NAME = "htdemucs_vocals.onnx"
+# export of the Demucs vocals model with the vocals stem only and without the STFT (dev/export_demucs_vocals.py
+# --vocals-only --no-stft, release models-v3); the file of the release models-v1 with the STFT inside
+# (htdemucs_vocals.onnx, the name ultrastar_pitch 2.0.0 downloads and checks) is still used when it is the only one.
+# The old name must never hold the model without STFT: version 2.0.0 can't run it.
+VOCAL_MODEL_FILE_NAME = "htdemucs_vocals_nostft_2026_12_15.onnx"
+VOCAL_MODEL_FILE_NAME_V1 = "htdemucs_vocals.onnx"
+VOCAL_MODEL_FILE_NAMES = (VOCAL_MODEL_FILE_NAME, VOCAL_MODEL_FILE_NAME_V1)
 RMVPE_MODEL_ENV_VAR = "ULTRASTAR_PITCH_RMVPE_MODEL"
 RMVPE_MODEL_FILE_NAME = "rmvpe.onnx"
+# character CTC model of the automatic timing (release models-v3), with its sidecar <name>.json
+CTC_MODEL_ENV_VAR = "ULTRASTAR_PITCH_CTC_MODEL"
+CTC_MODEL_FILE_NAME = "ctc_lyrics_2026_12_14.onnx"
 
 
 def user_model_dir() -> str:

@@ -11,6 +11,15 @@ Usage:
     (the tool expects the --vocals-only export: same output as the export with all four stems,
     but about 16 % faster)
 
+    python export_demucs_vocals.py --vocals-only --no-stft htdemucs_vocals_nostft.onnx
+    python dev/onnx_fp16_storage.py htdemucs_vocals_nostft.onnx htdemucs_vocals_nostft_2026_12_15.onnx --exact
+
+    (--no-stft, 2026-12-16: the network without the STFT / inverse STFT, which the fork writes into the graph as
+    convolutions with fixed tables (67 MB); ultrastar_pitch/vocal_separator.py computes both with numpy (stft /
+    istft). Inputs `input` (1, 2, N) and `spec` (1, 2, 2048, 336, 2), outputs `spec_out` (1, 1, 2, 2048, 336, 2)
+    and `time_out` (1, 1, 2, N); vocals = time_out + istft(spec_out). The second line stores the weights in
+    float16 where this is exact: the release file htdemucs_vocals_nostft_2026_12_15.onnx of models-v3, 90.7 MB)
+
     The release file htdemucs_vocals_fp16.onnx (half the size, float32 compute) is made from it with
     python dev/onnx_fp16_storage.py models/htdemucs_vocals.onnx htdemucs_vocals_fp16.onnx --constants
 
@@ -144,6 +153,70 @@ def export_onnx(core, path, opset=17, check=True, stem_index=None):
             raise RuntimeError("ONNX output deviates from PyTorch, don't use this export")
 
 
+STFT_NOTE = ("outside the graph: input 'spec' = STFT of 'input' (n_fft 4096, hop 1024, periodic Hann, normalized, "
+             "reflect padding as HTDemucs._spec, bins 0-2047, frames 2..2+ceil(N/1024)); vocals = time_out + "
+             "iSTFT(spec_out) (as HTDemucs._ispec)")
+
+
+def export_onnx_nostft(core, path, stem_index, opset=17):
+    """ export one stem of a HTDemucs network without its STFT / inverse STFT (see --no-stft) and compare
+        ONNX + numpy (ultrastar_pitch.vocal_separator.stft / istft) with PyTorch """
+    import sys
+    import torch
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+    from ultrastar_pitch.vocal_separator import istft, stft
+
+    class NoStft(torch.nn.Module):
+        """ the network with _spec replaced by the given STFT and _ispec by a capture of its input """
+
+        def __init__(self, net):
+            super().__init__()
+            self.net = net
+
+        def forward(self, mix, z):
+            net, captured = self.net, {}
+            net._spec = lambda x: z
+
+            def _ispec(z_out, length=None, scale=0):
+                captured["z"] = z_out
+                return mix.unsqueeze(1) * 0.0      # the frequency branch leaves the graph: x = xt + 0
+
+            net._ispec = _ispec
+            time_out = net(mix)
+            return captured["z"], time_out
+
+    keep_only_stem(core, stem_index)
+    core.eval()
+    n_samples = int(core.segment * core.samplerate)
+    torch.manual_seed(0)
+    dummy = torch.randn(1, core.audio_channels, n_samples)
+    with torch.no_grad():
+        core.onnx_exportable = False
+        reference = core(dummy).numpy()          # torch.stft / istft path
+    core.onnx_exportable = True
+    spec = torch.from_numpy(stft(dummy.numpy()))
+    torch.onnx.export(NoStft(core).eval(), (dummy, spec), str(path), dynamo=False, export_params=True,
+                      opset_version=opset, do_constant_folding=True, input_names=["input", "spec"],
+                      output_names=["spec_out", "time_out"])
+    import onnx
+    import onnxruntime as ort
+    model = onnx.load(str(path))
+    for key, value in (("sources", "vocals"), ("vocals_index", "0"), ("stft", STFT_NOTE)):
+        entry = model.metadata_props.add()
+        entry.key, entry.value = key, value
+    onnx.save(model, str(path))
+    print("exported to {0} ({1:.0f} MB)".format(path, Path(path).stat().st_size / 1e6))
+    session = ort.InferenceSession(str(path), providers=["CPUExecutionProvider"])
+    x = dummy.numpy()
+    spec_out, time_out = session.run(["spec_out", "time_out"], {"input": x, "spec": stft(x)})
+    result = time_out + istft(spec_out, x.shape[-1])
+    err = float(np.abs(result - reference).max())
+    print("max abs error onnx + numpy vs torch: {0:.2e} (output peak {1:.2e})".format(
+        err, float(np.abs(reference).max())))
+    if err > 1e-3:
+        raise RuntimeError("ONNX output deviates from PyTorch, don't use this export")
+
+
 def main():
     parser = argparse.ArgumentParser(description="export the vocals model of HTDemucs to ONNX")
     parser.add_argument("output", help="output file, e.g. htdemucs_vocals.onnx")
@@ -151,10 +224,18 @@ def main():
     parser.add_argument("--vocals-only", action="store_true",
                         help="export only the vocals stem, output (1, 1, 2, N) instead of (1, 4, 2, N); "
                              "the caller must read output[0, -1]")
+    parser.add_argument("--no-stft", action="store_true",
+                        help="with --vocals-only: the network without STFT / inverse STFT (inputs input and spec, "
+                             "outputs spec_out and time_out), for the versions of ultrastar_pitch after 2.0.0")
     args = parser.parse_args()
+    if args.no_stft and not args.vocals_only:
+        parser.error("--no-stft needs --vocals-only")
     from demucs.pretrained import get_model
     core, idx = pick_core_model(get_model(args.model))
-    export_onnx(core, args.output, stem_index=idx if args.vocals_only else None)
+    if args.no_stft:
+        export_onnx_nostft(core, args.output, idx)
+    else:
+        export_onnx(core, args.output, stem_index=idx if args.vocals_only else None)
 
 
 if __name__ == "__main__":

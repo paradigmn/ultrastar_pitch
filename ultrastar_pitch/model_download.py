@@ -3,7 +3,7 @@
 
 """
 @file          model_download.py
-@brief         download the optional onnx models from the GitHub release "models-v1"
+@brief         download the optional onnx models from the GitHub pre-releases "models-v1" and "models-v3"
 @author        paradigm
 
 The files are written to the user data folder (see model_files.user_model_dir), where the
@@ -11,10 +11,12 @@ pipeline finds them without any configuration. Every file is checked against its
 checksum before it replaces an existing file; a file that is already present and correct is
 not downloaded again.
 
-The vocal model is the release asset htdemucs_vocals_fp16.onnx (float16 storage of the float32
-export, half the size, float32 compute, see dev/onnx_fp16_storage.py), saved as
-htdemucs_vocals.onnx; the float32 file of the same release stays for ultrastar_pitch 2.0.0, which
-checks its checksum.
+The vocal model is htdemucs_vocals_nostft_2026_12_15.onnx of the release models-v3: the network of
+htdemucs_vocals_fp16.onnx (models-v1) without the STFT, which vocal_separator.py computes with numpy
+(91 instead of 154 MB). The files of models-v1 stay unchanged for older versions, which check their
+checksums: ultrastar_pitch 2.0.0 downloads the float32 file htdemucs_vocals.onnx, later 2.0 versions
+htdemucs_vocals_fp16.onnx saved as htdemucs_vocals.onnx. An installed htdemucs_vocals.onnx is still used
+when the new file is missing.
 """
 
 import hashlib
@@ -22,14 +24,14 @@ import logging
 import os
 import tempfile
 import urllib.request
-from typing import Callable, Dict, List, NamedTuple, Optional
+from typing import Callable, Dict, List, NamedTuple, Optional, Tuple
 
-from .model_files import RMVPE_MODEL_FILE_NAME, VOCAL_MODEL_FILE_NAME, user_model_dir
+from .model_files import CTC_MODEL_FILE_NAME, RMVPE_MODEL_FILE_NAME, VOCAL_MODEL_FILE_NAME, user_model_dir
 from .version import __version__
 
 logger = logging.getLogger(__name__)
 
-RELEASE_URL = "https://github.com/paradigmn/ultrastar_pitch/releases/download/models-v1/"
+RELEASE_URL = "https://github.com/paradigmn/ultrastar_pitch/releases/download/"
 
 
 class ModelFile(NamedTuple):
@@ -37,23 +39,38 @@ class ModelFile(NamedTuple):
     sha256: str
     size: int
     description: str
-    asset: str = ""     # name of the file in the release, if it differs from file_name
+    asset: str = ""             # name of the file in the release, if it differs from file_name
+    release: str = "models-v1"  # tag of the release that holds the file
 
 
-MODELS: Dict[str, ModelFile] = {
-    "rmvpe": ModelFile(
+# the files of every optional model (the first one is the model, the others belong next to it)
+MODELS: Dict[str, Tuple[ModelFile, ...]] = {
+    "rmvpe": (ModelFile(
         RMVPE_MODEL_FILE_NAME,
         "648e1a7bf3795f39498841d35c2a100ab4997c045e7d5ed555b02aef0f3dfa32",
         185845903,
-        "RMVPE pitch model (better pitch detection)",
-    ),
-    "vocals": ModelFile(
+        "RMVPE pitch model (better pitch detection, needed by the automatic timing)",
+    ),),
+    "vocals": (ModelFile(
         VOCAL_MODEL_FILE_NAME,
-        "d9b5eba5a3743262e836fca0b1039ce66c76851c0f4478a7234f338a07607388",
-        153553612,
-        "Demucs vocal separation model (option -s)",
-        "htdemucs_vocals_fp16.onnx",
-    ),
+        "66a5bf41101b097f2e1041bcd90eac16929ec10b776485b5f7a84dcc0c4570bf",
+        90652467,
+        "Demucs vocal separation model (option -s, needed by the automatic timing)",
+        release="models-v3",
+    ),),
+    "lyrics": (ModelFile(
+        CTC_MODEL_FILE_NAME,
+        "f826070a56bb81e9cf8e056ad12ac9f0ad3d378aac460b6d905bac25a6df51de",
+        189257043,
+        "lyrics alignment model (automatic timing, option --lyrics)",
+        release="models-v3",
+    ), ModelFile(
+        CTC_MODEL_FILE_NAME + ".json",
+        "61e0ad4feb6ee145080969ccc39495904154a3edcd015bb10b84841df33a16d3",
+        972,
+        "characters of the lyrics alignment model",
+        release="models-v3",
+    )),
 }
 
 
@@ -69,11 +86,14 @@ def file_sha256(path: str, chunk_size: int = 1 << 20) -> str:
     return digest.hexdigest()
 
 
-def is_installed(name: str, target_dir: Optional[str] = None) -> bool:
-    """ True, if the model is in the target folder with the expected size and checksum """
-    model = MODELS[name]
-    path = os.path.join(target_dir or user_model_dir(), model.file_name)
+def _file_installed(model: ModelFile, target_dir: str) -> bool:
+    path = os.path.join(target_dir, model.file_name)
     return os.path.isfile(path) and os.path.getsize(path) == model.size and file_sha256(path) == model.sha256
+
+
+def is_installed(name: str, target_dir: Optional[str] = None) -> bool:
+    """ True, if all files of the model are in the target folder with the expected size and checksum """
+    return all(_file_installed(model, target_dir or user_model_dir()) for model in MODELS[name])
 
 
 def download_model(
@@ -83,20 +103,32 @@ def download_model(
     base_url: str = RELEASE_URL,
     timeout: float = 60.0,
 ) -> str:
-    """ download one model ("rmvpe" or "vocals") into target_dir (default: user data folder) and
-        return its path. progress(file_name, bytes_done, bytes_total) is called while loading """
+    """ download one model ("rmvpe", "vocals" or "lyrics") into target_dir (default: user data folder)
+        and return the path of the model file. progress(file_name, bytes_done, bytes_total) is called
+        while loading """
     if name not in MODELS:
         raise ValueError("unknown model {0!r}, expected one of {1}".format(name, ", ".join(MODELS)))
-    model = MODELS[name]
     target_dir = target_dir or user_model_dir()
     os.makedirs(target_dir, exist_ok=True)
+    paths = [_download_file(model, target_dir, progress, base_url, timeout) for model in MODELS[name]]
+    return paths[0]
+
+
+def _download_file(
+    model: ModelFile,
+    target_dir: str,
+    progress: Optional[Callable[[str, int, int], None]],
+    base_url: str,
+    timeout: float,
+) -> str:
+    """ one file of a model (see download_model) """
     target = os.path.join(target_dir, model.file_name)
-    if is_installed(name, target_dir):
+    if _file_installed(model, target_dir):
         logger.info("%s is already installed: %s", model.file_name, target)
         if progress:
             progress(model.file_name, model.size, model.size)
         return target
-    url = base_url + (model.asset or model.file_name)
+    url = base_url + model.release + "/" + (model.asset or model.file_name)
     request = urllib.request.Request(url, headers={"User-Agent": "ultrastar_pitch/" + __version__})
     # load into a temporary file in the target folder, so the final rename is atomic
     fd, tmp_path = tempfile.mkstemp(prefix=model.file_name + ".", suffix=".part", dir=target_dir)
