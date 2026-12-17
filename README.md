@@ -149,13 +149,13 @@ Command line options for nono graphical execution:
   
 ## developer information
 ### build instructions (windows only)
-The software can be compiled into a single standalone binary. To achieve this, an additional package has to be installed.  
-`uv sync --group dev`
+The software can be compiled into a single standalone binary. The GitHub workflow `.github/workflows/build-windows.yml` does this: started by hand (Actions tab, "Run workflow"), it leaves `ultrastar_pitch.exe` as a download of the run; a pushed tag `v*` that matches the version of the package also creates a draft release with the binary, the wheel and the source code of the bundled ffmpeg. It builds with Python 3.14, the dependencies of `uv.lock` and the CPU package of onnxruntime.  
   
-To include ffmpeg into the binary, it needs to be placed as specified by the setup.spec file. The default would be "ffmpeg\bin\ffmpeg.exe" within the project root directory.  
-  
-The building process is fairly easy. Just execute the following command within CMD/PowerShell:
-`uv run pyinstaller setup.spec`
+To build the binary by hand on Windows, place an `ffmpeg.exe` at "ffmpeg\bin\ffmpeg.exe" within the project root directory (see setup.spec). The workflow uses a small audio-only build made on Linux with `bash .github/scripts/build_ffmpeg_audio.sh windows <folder>` (packages mingw-w64, gcc, nasm, make, curl, xz-utils). Then install the dependencies with the CPU package of onnxruntime, in the version `uv.lock` pins for onnxruntime-gpu, and run PyInstaller within CMD/PowerShell:  
+`uv sync --group dev --no-install-package onnxruntime-gpu`  
+`uv run --no-sync python .github/scripts/locked_version.py uv.lock onnxruntime-gpu` (prints the version)  
+`uv pip install onnxruntime==<version>`  
+`uv run --no-sync pyinstaller setup.spec`
 ### local development
 Create the project environment and install all locked dependencies with:
 `uv sync`

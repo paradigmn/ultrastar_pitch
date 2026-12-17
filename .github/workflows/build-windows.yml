@@ -1,0 +1,193 @@
+# Builds the Windows binary ultrastar_pitch.exe.
+#  - Started by hand (Actions tab, "Run workflow"): the binary is a download (artifact) of the run.
+#  - A pushed tag v* (it must match ultrastar_pitch/version.py): in addition a draft release with the binary, the wheel,
+#    checksums and the source code of the bundled FFmpeg (LGPL). The draft is published by hand.
+# The binary is built with Python 3.14, the dependencies of uv.lock and the CPU package of onnxruntime (in the version
+# uv.lock pins for onnxruntime-gpu); its ffmpeg.exe is the audio-only build of .github/scripts/build_ffmpeg_audio.sh.
+
+name: Build Windows binary
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-windows-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  ffmpeg:
+    name: Audio-only FFmpeg (mingw-w64 cross build)
+    runs-on: ubuntu-24.04
+    container: docker.io/library/ubuntu:24.04
+    timeout-minutes: 30
+    steps:
+      - name: Install the build tools
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            mingw-w64 gcc libc6-dev nasm make curl xz-utils ca-certificates git zstd
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Restore an earlier build of the same script
+        id: cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: ffmpeg-audio
+          key: ffmpeg-audio-windows-${{ hashFiles('.github/scripts/build_ffmpeg_audio.sh') }}
+      - name: Build ffmpeg.exe
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: bash .github/scripts/build_ffmpeg_audio.sh windows ffmpeg-audio
+      - name: Check that ffmpeg.exe needs only DLLs of Windows
+        run: |
+          x86_64-w64-mingw32-objdump -p ffmpeg-audio/ffmpeg.exe | grep 'DLL Name' | tee imports.txt
+          if grep -v -i -E 'DLL Name: (KERNEL32|msvcrt|SHELL32|bcrypt)\.dll' imports.txt; then
+            echo "::error::ffmpeg.exe imports a DLL that is not part of Windows"
+            exit 1
+          fi
+          sha256sum ffmpeg-audio/*
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: ffmpeg-audio
+          path: ffmpeg-audio/
+          if-no-files-found: error
+
+  exe:
+    name: ultrastar_pitch.exe (PyInstaller)
+    needs: ffmpeg
+    runs-on: windows-2025
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    env:
+      UV_PYTHON: "3.14"
+      UV_PYTHON_PREFERENCE: only-managed
+      # ffmpeg.exe of release 2.0.0 (gyan.dev 9.0.2 essentials): the reference of the decoding check
+      REFERENCE_FFMPEG_URL: https://github.com/GyanD/codexffmpeg/releases/download/9.0.2/ffmpeg-9.0.2-essentials_build.zip
+      REFERENCE_FFMPEG_SHA256: 60f467265b1e312373dbcd92200c2618a74850f98d3d078e94296bb3fa2047ba
+    outputs:
+      python: ${{ steps.deps.outputs.python }}
+      onnxruntime: ${{ steps.deps.outputs.onnxruntime }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: ffmpeg-audio
+          path: ffmpeg-audio
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+      - name: Install the locked dependencies, onnxruntime as CPU package
+        id: deps
+        run: |
+          uv sync --locked --group dev --no-install-package onnxruntime-gpu --no-install-package onnx
+          ORT_VERSION=$(uv run --no-sync python .github/scripts/locked_version.py uv.lock onnxruntime-gpu)
+          uv pip install "onnxruntime==$ORT_VERSION"
+          PYTHON_VERSION=$(uv run --no-sync python -c "import platform; print(platform.python_version())")
+          echo "Python $PYTHON_VERSION, onnxruntime $ORT_VERSION (CPU)"
+          echo "onnxruntime=$ORT_VERSION" >> "$GITHUB_OUTPUT"
+          echo "python=$PYTHON_VERSION" >> "$GITHUB_OUTPUT"
+      - name: Check ffmpeg.exe against the ffmpeg.exe of release 2.0.0
+        run: |
+          mkdir -p ffmpeg/bin reference
+          cp ffmpeg-audio/ffmpeg.exe ffmpeg/bin/ffmpeg.exe
+          curl -fsSL --retry 3 -o reference/ffmpeg.zip "$REFERENCE_FFMPEG_URL"
+          echo "$REFERENCE_FFMPEG_SHA256  reference/ffmpeg.zip" | sha256sum -c -
+          uv run --no-sync python .github/scripts/check_ffmpeg.py --ffmpeg ffmpeg/bin/ffmpeg.exe \
+            --reference-zip reference/ffmpeg.zip --work ffmpeg-check
+      - name: Build ultrastar_pitch.exe
+        run: uv run --no-sync pyinstaller --noconfirm setup.spec
+      - name: Check the contents of the binary
+        env:
+          ORT_VERSION: ${{ steps.deps.outputs.onnxruntime }}
+        run: |
+          uv run --no-sync python .github/scripts/check_exe.py dist/ultrastar_pitch.exe \
+            --ffmpeg ffmpeg/bin/ffmpeg.exe --onnxruntime "$ORT_VERSION"
+      - name: Start the binary (--help, no window)
+        run: timeout 300 dist/ultrastar_pitch.exe --help
+      - name: Checksum
+        run: |
+          cd dist
+          sha256sum ultrastar_pitch.exe | tee ultrastar_pitch.exe.sha256
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: ultrastar_pitch-windows
+          path: |
+            dist/ultrastar_pitch.exe
+            dist/ultrastar_pitch.exe.sha256
+          if-no-files-found: error
+
+  release:
+    name: Draft release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [ffmpeg, exe]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ github.ref_name }}
+      PYTHON_VERSION: ${{ needs.exe.outputs.python }}
+      ORT_VERSION: ${{ needs.exe.outputs.onnxruntime }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check the tag against the version of the package
+        run: |
+          VERSION=$(sed -n 's/^__version__ = "\(.*\)"$/\1/p' ultrastar_pitch/version.py)
+          if [ "v$VERSION" != "$TAG" ]; then
+            echo "::error::tag $TAG does not match __version__ = \"$VERSION\" in ultrastar_pitch/version.py"
+            exit 1
+          fi
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            echo "::error::a release for $TAG exists already; nothing is replaced (delete the draft or use a new tag)"
+            exit 1
+          fi
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+      - name: Build the wheel
+        run: uv build --wheel --out-dir release
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: ultrastar_pitch-windows
+          path: windows
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: ffmpeg-audio
+          path: ffmpeg-audio
+      - name: Collect the release files
+        run: |
+          cp windows/ultrastar_pitch.exe release/
+          cp ffmpeg-audio/ffmpeg-*.tar.xz ffmpeg-audio/build_ffmpeg_audio.sh release/
+          cp ffmpeg-audio/BUILDINFO.txt release/ffmpeg-BUILDINFO.txt
+          cp ffmpeg-audio/COPYING.LGPLv2.1 release/ffmpeg-COPYING.LGPLv2.1
+          cp ffmpeg-audio/LICENSE.md release/ffmpeg-LICENSE.md
+          cd release
+          sha256sum -- * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Create the draft release
+        run: |
+          FFMPEG_SOURCE=$(basename release/ffmpeg-*.tar.xz)
+          FFMPEG_VERSION=${FFMPEG_SOURCE#ffmpeg-}
+          FFMPEG_VERSION=${FFMPEG_VERSION%.tar.xz}
+          {
+            echo "Draft made by the build workflow ($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)."
+            echo "Write the release notes before publishing."
+            echo
+            echo "- \`ultrastar_pitch.exe\`: Windows binary (Python $PYTHON_VERSION, onnxruntime $ORT_VERSION CPU,"
+            echo "  FFmpeg $FFMPEG_VERSION audio-only build)"
+            echo "- \`$(basename release/*.whl)\`: Python package"
+            echo "- \`$FFMPEG_SOURCE\`, \`build_ffmpeg_audio.sh\`, \`ffmpeg-BUILDINFO.txt\`, \`ffmpeg-COPYING.LGPLv2.1\`,"
+            echo "  \`ffmpeg-LICENSE.md\`: source code, build script and license of the FFmpeg in the binary"
+            echo "  (GNU LGPL v2.1 or later)"
+            echo "- \`SHA256SUMS.txt\`: checksums of all files"
+          } > notes.md
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --draft --verify-tag \
+            --title "ultrastar_pitch ${TAG#v}" --notes-file notes.md release/*

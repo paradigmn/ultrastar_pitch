@@ -1,0 +1,98 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+
+"""
+@file          check_exe.py
+@brief         check the contents of the PyInstaller binary before it is published (nothing is executed)
+@author        paradigm
+
+    python .github/scripts/check_exe.py dist/ultrastar_pitch.exe --ffmpeg ffmpeg/bin/ffmpeg.exe --onnxruntime 1.31.1
+
+Checks in the archive of the binary:
+- the Python runtime of the interpreter that built it (pythonXY.dll),
+- ffmpeg.exe and the model and data files that setup.spec adds, byte-identical to the files they were built from,
+- the CPU package of onnxruntime in the expected version (no CUDA or TensorRT provider),
+- the pyphen hyphenation dictionaries of English and German, and Tcl/Tk for the GUI.
+
+Exit code 1 on any failure. Needs PyInstaller (for its archive reader).
+"""
+
+import argparse
+import hashlib
+import os
+import re
+import sys
+
+from PyInstaller.archive.readers import CArchiveReader
+
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+
+def spec_files():
+    """ the files setup.spec adds next to the program: name in the archive -> source file """
+    with open(os.path.join(ROOT, "setup.spec"), encoding="utf-8") as handle:
+        names = re.findall(r'"([\w.]+\.(?:onnx|npz|json|ico|png))"', handle.read())
+    return {name: os.path.join(ROOT, "ultrastar_pitch", "binaries", name) for name in names}
+
+
+def sha256(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser.add_argument("exe")
+    parser.add_argument("--ffmpeg", required=True, help="the ffmpeg.exe that was built into the binary")
+    parser.add_argument("--onnxruntime", required=True, help="the expected version of onnxruntime")
+    args = parser.parse_args()
+    archive = CArchiveReader(args.exe)
+    entries = {name.replace("\\", "/"): name for name in archive.toc}
+    problems = []
+
+    def check(ok, text):
+        print("{0:4s} {1}".format("ok" if ok else "FAIL", text))
+        if not ok:
+            problems.append(text)
+
+    python_dll = "python{0}{1}.dll".format(*sys.version_info[:2])
+    check(python_dll in entries, "Python runtime " + python_dll)
+
+    with open(args.ffmpeg, "rb") as handle:
+        built = handle.read()
+    check("ffmpeg.exe" in entries and sha256(archive.extract(entries["ffmpeg.exe"])) == sha256(built),
+          "ffmpeg.exe identical to {0} ({1}...)".format(args.ffmpeg, sha256(built)[:16]))
+    for name, source in sorted(spec_files().items()):
+        with open(source, "rb") as handle:
+            expected = sha256(handle.read())
+        check(name in entries and sha256(archive.extract(entries[name])) == expected,
+              "{0} identical to ultrastar_pitch/binaries/{0}".format(name))
+
+    ort_files = [name for name in entries if name.startswith("onnxruntime/")]
+    check(any(name.endswith("/onnxruntime.dll") for name in ort_files), "onnxruntime.dll present")
+    gpu = [name for name in ort_files if re.search(r"providers_(cuda|tensorrt)", name)]
+    check(not gpu, "no GPU provider of onnxruntime" + (": " + ", ".join(gpu) if gpu else ""))
+    pyz_name = [name for name in archive.toc if name.endswith(".pyz")]
+    info = b""
+    if pyz_name:
+        pyz = archive.open_embedded_archive(pyz_name[0])
+        if "onnxruntime.capi.build_and_package_info" in pyz.toc:
+            info = pyz.extract("onnxruntime.capi.build_and_package_info", raw=True)
+    check(bool(info) and b"onnxruntime-gpu" not in info and b"cuda_version" not in info,
+          "onnxruntime package is the CPU build")
+    check(args.onnxruntime.encode() in info, "onnxruntime version " + args.onnxruntime)
+
+    for language in ("en_US", "de_DE"):
+        check("pyphen/dictionaries/hyph_{0}.dic".format(language) in entries, "pyphen dictionary " + language)
+    check(any(name.startswith("_tcl_data/") for name in entries) and any(name.startswith("_tk_data/") for name in entries),
+          "Tcl/Tk data for the GUI")
+
+    print("{0}: {1:.1f} MB, {2} entries".format(args.exe, os.path.getsize(args.exe) / 1e6, len(entries)))
+    if problems:
+        print("FAILED: {0} check(s)".format(len(problems)))
+        return 1
+    print("binary check passed")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

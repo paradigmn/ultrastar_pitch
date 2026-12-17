@@ -4,6 +4,9 @@ __pycache__/
 *.egg-info/
 build/
 dist/
+# ffmpeg.exe for a local build of the Windows binary (setup.spec) and the output of .github/scripts/build_ffmpeg_audio.sh
+ffmpeg/
+ffmpeg-audio/
 # local data, large models and measurement results (not part of the repository)
 songs/
 models/

@@ -35,18 +35,28 @@ SOFTWARE.
 
 Source: https://ffmpeg.org
 
-The Windows binary (`ultrastar_pitch.exe`, built with `setup.spec`) contains an unmodified `ffmpeg.exe`, which decodes
-the audio files. The Python package does not contain FFmpeg; it calls the `ffmpeg` installed on the system.
+The Windows binary (`ultrastar_pitch.exe`, built with `setup.spec`) contains an `ffmpeg.exe` built from the unmodified
+FFmpeg source code, which decodes the audio files. The Python package does not contain FFmpeg; it calls the `ffmpeg`
+installed on the system.
 
-- Release 2.0.0: FFmpeg 9.0.2, "release essentials" build by gyan.dev (https://www.gyan.dev/ffmpeg/builds/).
-- License: FFmpeg itself is licensed under the GNU LGPL v2.1 or later; the gyan.dev builds enable GPL parts and are
-  licensed under the GNU GPL v3 (https://www.gnu.org/licenses/gpl-3.0.html). The license text and the build
-  configuration come with the build archive.
-- Source code of FFmpeg 9.0.2: https://ffmpeg.org/releases/ffmpeg-9.0.2.tar.xz (all releases:
-  https://ffmpeg.org/download.html); the configuration of the build is listed by `ffmpeg -version`.
+- Releases after 2.0.0: FFmpeg 9.0.3, an audio-only build made by `.github/scripts/build_ffmpeg_audio.sh` in the GitHub
+  workflow `.github/workflows/build-windows.yml`. It contains the demuxers and decoders of the common audio formats,
+  resampling and the output of WAV files and raw samples; it has no GPL or nonfree parts and no external libraries.
+  License: GNU LGPL v2.1 or later (https://www.gnu.org/licenses/old-licenses/lgpl-2.1.html). Every release with this
+  binary carries the corresponding source code: the FFmpeg source `ffmpeg-9.0.3.tar.xz` (also at
+  https://ffmpeg.org/releases/ffmpeg-9.0.3.tar.xz), the build script with all configure flags, and the license files of
+  FFmpeg.
+- The build script takes its lists of demuxers, decoders and parsers from acoustid/ffmpeg-build
+  (https://github.com/acoustid/ffmpeg-build), MIT License, Copyright (c) 2020 Lukas Lalinsky; the license text is in the
+  header of the build script.
+- Release 2.0.0: FFmpeg 9.0.2, "release essentials" build by gyan.dev (https://www.gyan.dev/ffmpeg/builds/). FFmpeg
+  itself is licensed under the GNU LGPL v2.1 or later; the gyan.dev builds enable GPL parts and are licensed under the
+  GNU GPL v3 (https://www.gnu.org/licenses/gpl-3.0.html). The license text and the build configuration come with the
+  build archive; source code: https://ffmpeg.org/releases/ffmpeg-9.0.2.tar.xz (all releases:
+  https://ffmpeg.org/download.html).
 
-FFmpeg is a trademark of Fabrice Bellard, originator of the FFmpeg project. The GPL applies to `ffmpeg.exe` only;
-ultrastar_pitch runs it as a separate program and stays under the MIT license.
+FFmpeg is a trademark of Fabrice Bellard, originator of the FFmpeg project. The license of FFmpeg applies to
+`ffmpeg.exe` only; ultrastar_pitch runs it as a separate program and stays under the MIT license.
 
 ## Syllable dictionary
 
