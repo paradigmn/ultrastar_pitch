@@ -4,4 +4,8 @@ include ultrastar_pitch/binaries/icon.png
 include ultrastar_pitch/binaries/pitchnet_2026_12_12.onnx
 include ultrastar_pitch/binaries/context_gru_ensemble_2026_12_12.onnx
 include ultrastar_pitch/binaries/pitchnet_2020_12_14.onnx
+include ultrastar_pitch/binaries/cuenet_combo_2026_11_28.onnx
+include ultrastar_pitch/binaries/cuenet_kinds_2026_11_28.onnx
+include ultrastar_pitch/binaries/onset_reranker_2026_12_13.npz
+include ultrastar_pitch/binaries/syllable_dict.json
 include THIRD_PARTY_NOTICES.md

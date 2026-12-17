@@ -403,6 +403,7 @@ class DetectionPipeline:
         separate_vocals: bool = False,
         progress: Optional[Callable[[int, int], None]] = None,
         use_vocals: Optional[bool] = None,
+        audio: Optional[Tuple[np.ndarray, Optional[np.ndarray]]] = None,
     ) -> (np.ndarray, np.ndarray):
         """ load note file, extract audio, detect pitches, and write to new notes.txt.
             separate_vocals isolates the vocals first (slow) and saves them as vocals.wav next to the
@@ -412,7 +413,9 @@ class DetectionPipeline:
             combined. progress(done, total) reports the separation. Freestyle / rap notes (F, R, G) get a
             pitch too, in a second pass with the same note scores and the key of the song, but without the
             repetition pooling and the context network (both work on the sequence of the singable notes, which
-            stays exactly as without them); a file may consist of freestyle / rap notes only. Returns the
+            stays exactly as without them); a file may consist of freestyle / rap notes only. audio: the
+            mix and the vocals (or None) already decoded (16 kHz mono, 16 bit samples, as ProjectParser
+            decodes them), used instead of the audio files of the song (the automatic timing). Returns the
             old and new pitches of the singable notes """
         parser = self.project_parser
         parser.load_note_file(notes_org)
@@ -434,7 +437,7 @@ class DetectionPipeline:
             logger.warning("%d of %d notes have zero length, check #BPM and #VERSION!", n_empty,
                            len(bounds) + len(free_bounds))
         # the mix (never the saved vocals)
-        mix = parser.load_main_audio(sample_rate)
+        mix = parser.load_main_audio(sample_rate) if audio is None else np.asarray(audio[0])
         if any(start >= len(mix) for start, end in bounds + free_bounds):
             logger.warning("some notes lie beyond the end of the audio file, check #GAP and the audio file!")
         # timing check on the RMVPE voicing of the mix; a clear offset is used for the analysis
@@ -461,13 +464,18 @@ class DetectionPipeline:
         self.last_sources = "mix"
         # vocals: a #VOCALS header or a saved vocals.wav are used whenever present (free), the
         # separation only on request
+        given_vocals = audio is not None and audio[1] is not None
         if use_vocals is None:
-            use_vocals = separate_vocals or parser.has_vocal_audio()
+            use_vocals = separate_vocals or given_vocals or parser.has_vocal_audio()
         if use_vocals:
-            separator = None if parser.has_vocal_audio() else self._get_separator()
-            vocals = parser.load_audio(sample_rate, separator=separator, progress=progress, use_vocals_file=True)
-            if parser.audio_source in ("#VOCALS", "vocals.wav", "separated"):
-                logger.info("vocals from %s", parser.audio_source)
+            if given_vocals:
+                vocals, source = np.asarray(audio[1]), "separated"
+            else:
+                separator = None if parser.has_vocal_audio() else self._get_separator()
+                vocals = parser.load_audio(sample_rate, separator=separator, progress=progress, use_vocals_file=True)
+                source = parser.audio_source
+            if source in ("#VOCALS", "vocals.wav", "separated"):
+                logger.info("vocals from %s", source)
                 v = self.ensemble_weights()[1]
                 if segments:
                     scores = (1 - v) * scores + v * self.note_scores(vocals, bounds, segments)

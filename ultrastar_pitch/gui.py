@@ -67,6 +67,9 @@ class Gui(tk.Frame):
         self.check_btn.place(width=85, x=255, y=110)
         self.run_btn = tk.Button(root, text="Run", command=self.predict_pitches)
         self.run_btn.place(width=85, x=350, y=110)
+        # automatic timing: a new note file from an audio file and its lyrics (own dialog)
+        self.lyrics_btn = tk.Button(root, text="Create from lyrics...", command=self.open_lyrics_dialog)
+        self.lyrics_btn.place(width=145, x=445, y=110)
         # postprocessing checkbutton
         self.postproc_chk_state = tk.BooleanVar()
         self.postproc_chk_state.set(True)
@@ -119,7 +122,8 @@ class Gui(tk.Frame):
         rmvpe_btn = tk.Button(root, text="...", command=self.load_rmvpe)
         rmvpe_btn.place(width=30, x=485, y=308)
         # download of the optional models into the user data folder
-        self.download_btn = tk.Button(root, text="Download models (490 MB)", command=self.download)
+        size = sum(f.size for files in MODELS.values() for f in files) / 1e6
+        self.download_btn = tk.Button(root, text="Download models ({0:.0f} MB)".format(size), command=self.download)
         self.download_btn.place(width=200, x=130, y=343)
         root.mainloop()
 
@@ -197,6 +201,22 @@ class Gui(tk.Frame):
         else:
             messagebox.showinfo("check the note file", text)
 
+    def busy(self) -> bool:
+        """ True while a worker thread (pitch detection, timing or download) runs """
+        return self._worker is not None and self._worker.is_alive()
+
+    def apply_settings(self):
+        """ the settings of the main window into the detection pipeline """
+        self.detection_pipeline.vocal_model = self.model_txt.get().strip() or None
+        self.detection_pipeline.rmvpe_model = self.rmvpe_txt.get().strip() or None
+        self.detection_pipeline.correct_timing = self.timing_chk_state.get()
+        self.detection_pipeline.fixes = tuple(name for name in note_hygiene.FIXES if self.fix_chk_states[name].get())
+        self.detection_pipeline.style_check = self.style_chk_state.get()
+
+    def open_lyrics_dialog(self):
+        """ callback for the lyrics button: the dialog of the automatic timing """
+        LyricsDialog(self)
+
     def predict_pitches(self):
         """ callback for run button, predicts new pitches in a worker thread (the separation
             takes minutes) and generates a new notes.txt """
@@ -206,11 +226,7 @@ class Gui(tk.Frame):
         notes_new = os.path.join(os.path.dirname(notes_org), "notes_new.txt")
         postproc = self.postproc_chk_state.get()
         separate = self.separate_chk_state.get()
-        self.detection_pipeline.vocal_model = self.model_txt.get().strip() or None
-        self.detection_pipeline.rmvpe_model = self.rmvpe_txt.get().strip() or None
-        self.detection_pipeline.correct_timing = self.timing_chk_state.get()
-        self.detection_pipeline.fixes = tuple(name for name in note_hygiene.FIXES if self.fix_chk_states[name].get())
-        self.detection_pipeline.style_check = self.style_chk_state.get()
+        self.apply_settings()
         logging.debug("predicting file: %s", notes_org)
         logging.debug("postprocessing: %s, separate vocals: %s", postproc, separate)
         self.done_lbl.configure(text="working ...")
@@ -297,3 +313,161 @@ class Gui(tk.Frame):
         else:
             logging.error("error: %s", err)
             messagebox.showerror("error", str(err))
+
+
+class LyricsDialog(tk.Toplevel):
+    """ automatic timing: a complete note file from an audio file and its lyrics (timing_pipeline.py); the
+        settings of the main window (models, postprocessing, timing correction, fixes) are used for the pitches """
+
+    def __init__(self, gui: Gui):
+        tk.Toplevel.__init__(self, gui.root)
+        self.gui = gui
+        self.title("Create note file from lyrics")
+        self.geometry("580x300")
+        self.resizable(False, False)
+        self._events = queue.Queue()
+        self._auto = {"artist": "", "title": "", "output": ""}   # values filled in from the audio file name
+        self.protocol("WM_DELETE_WINDOW", self.close)
+        self._running = False
+        self.entries = {}
+        for i, (label, key) in enumerate((("Audio file:", "audio"), ("Lyrics file:", "lyrics"))):
+            tk.Label(self, text=label).place(x=10, y=15 + 35 * i)
+            entry = tk.Entry(self)
+            entry.place(width=380, x=110, y=15 + 35 * i)
+            self.entries[key] = entry
+            tk.Button(self, text="...", command=lambda k=key: self.browse(k)).place(width=30, x=500, y=12 + 35 * i)
+        tk.Label(self, text="Language:").place(x=10, y=85)
+        self.language = tk.StringVar(value="en")
+        tk.Radiobutton(self, text="English", variable=self.language, value="en").place(x=110, y=85)
+        tk.Radiobutton(self, text="German", variable=self.language, value="de").place(x=200, y=85)
+        for i, (label, key) in enumerate((("Artist:", "artist"), ("Title:", "title"))):
+            tk.Label(self, text=label).place(x=10, y=120 + 35 * i)
+            entry = tk.Entry(self)
+            entry.place(width=380, x=110, y=120 + 35 * i)
+            self.entries[key] = entry
+        tk.Label(self, text="Output:").place(x=10, y=190)
+        entry = tk.Entry(self)
+        entry.place(width=380, x=110, y=190)
+        self.entries["output"] = entry
+        tk.Button(self, text="...", command=lambda: self.browse("output")).place(width=30, x=500, y=187)
+        self.create_btn = tk.Button(self, text="Create", command=self.create)
+        self.create_btn.place(width=85, x=110, y=230)
+        self.status_lbl = tk.Label(self, text="", anchor="w", justify="left")
+        self.status_lbl.place(width=360, x=205, y=233)
+
+    def close(self):
+        """ the window stays open while its note file is made (the worker reports to it) """
+        if self._running:
+            messagebox.showinfo("busy", "wait until the note file is written", parent=self)
+            return
+        self.destroy()
+
+    def _set(self, key: str, value: str, auto: bool = False):
+        entry = self.entries[key]
+        if auto and entry.get() not in ("", self._auto.get(key, "")):
+            return                                      # typed by the user, keep it
+        entry.delete(0, tk.END)
+        entry.insert(0, value)
+        if auto:
+            self._auto[key] = value
+
+    def browse(self, key: str):
+        """ file dialogs; the audio file fills in artist, title (from "Artist - Title.ext") and the output """
+        if key == "output":
+            path = filedialog.asksaveasfilename(parent=self, defaultextension=".txt",
+                                                filetypes=(("Text files", "*.txt"), ("all files", "*.*")))
+        elif key == "lyrics":
+            path = filedialog.askopenfilename(parent=self, filetypes=(("Text files", "*.txt"), ("all files", "*.*")))
+        else:
+            path = filedialog.askopenfilename(parent=self, filetypes=(
+                ("Audio files", "*.mp3 *.ogg *.opus *.m4a *.flac *.wav"), ("all files", "*.*")))
+        if not path:
+            return
+        self._set(key, path)
+        if key == "audio":
+            stem = os.path.splitext(os.path.basename(path))[0]
+            parts = stem.split(" - ", 1)
+            if len(parts) == 2:
+                self._set("artist", parts[0].strip(), auto=True)
+                self._set("title", parts[1].strip(), auto=True)
+            self._set("output", os.path.splitext(path)[0] + ".txt", auto=True)
+
+    def create(self):
+        """ callback for the create button: checks the input, then the timing in a worker thread """
+        from .lyrics import read_lyrics_file
+        from .timing_pipeline import TimingPipeline
+
+        if self.gui.busy():
+            messagebox.showinfo("busy", "wait until the running job is finished", parent=self)
+            return
+        values = {key: entry.get().strip() for key, entry in self.entries.items()}
+        if not os.path.isfile(values["audio"]):
+            messagebox.showerror("error", "choose the audio file", parent=self)
+            return
+        if not os.path.isfile(values["lyrics"]):
+            messagebox.showerror("error", "choose the lyrics file (plain text, one line per sung phrase)", parent=self)
+            return
+        if not values["artist"] or not values["title"]:
+            messagebox.showerror("error", "enter artist and title", parent=self)
+            return
+        output = values["output"] or os.path.splitext(values["audio"])[0] + ".txt"
+        if os.path.exists(output) and not messagebox.askyesno(
+                "overwrite?", "{0} exists. Overwrite it?".format(output), parent=self):
+            return
+        self.gui.apply_settings()
+        pipe = self.gui.detection_pipeline
+        timing = TimingPipeline(vocal_model=pipe.vocal_model, rmvpe_model=pipe.rmvpe_model)
+        missing = timing.missing_models()
+        if missing:
+            messagebox.showerror("models missing", "the automatic timing needs these models: {0}\n\nUse "
+                                 "\"Download models\" in the main window.".format(", ".join(missing)), parent=self)
+            return
+        text = read_lyrics_file(values["lyrics"])
+        postproc = self.gui.postproc_chk_state.get()
+        self.create_btn.configure(state=tk.DISABLED)
+        self.status_lbl.configure(text="working ...")
+        self._running = True
+
+        def progress(done: int, total: int):
+            self._events.put(("progress", "separating the vocals: chunk {0}/{1}".format(done, total)))
+
+        def status(text_: str):
+            self._events.put(("progress", text_))
+
+        def work():
+            try:
+                result = timing.create(values["audio"], text, self.language.get(), values["artist"],
+                                       values["title"], output, detection_pipeline=pipe, postproc=postproc,
+                                       progress=progress, status=status)
+                self._events.put(("done", (output, result)))
+            except Exception as err:  # reported in the gui thread
+                self._events.put(("error", err))
+
+        self.gui._worker = threading.Thread(target=work, daemon=True)
+        self.gui._worker.start()
+        self.after(100, self._poll_events)
+
+    def _poll_events(self):
+        try:
+            while True:
+                kind, payload = self._events.get_nowait()
+                if kind == "progress":
+                    self.status_lbl.configure(text=payload)
+                    continue
+                self.create_btn.configure(state=tk.NORMAL)
+                self._running = False
+                if kind == "done":
+                    output, result = payload
+                    golden = sum(n["kind"] in ("*", "G") for n in result.notes)
+                    self.status_lbl.configure(text="done: {0} notes".format(len(result.notes)))
+                    messagebox.showinfo("done", "wrote {0}\n{1} lines, {2} notes ({3} golden)\n\nThe note file names "
+                                        "the audio file (#MP3), keep it next to it.".format(
+                                            output, len({n["line"] for n in result.notes}), len(result.notes),
+                                            golden), parent=self)
+                else:
+                    self.status_lbl.configure(text="failed!")
+                    Gui._show_error(payload)
+                return
+        except queue.Empty:
+            pass
+        self.after(100, self._poll_events)

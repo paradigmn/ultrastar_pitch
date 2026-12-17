@@ -9,6 +9,7 @@
 
 import os
 import sys
+import time
 import logging
 import argparse
 import collections
@@ -24,7 +25,7 @@ from .pitch_utils import prediction_score
 from .vocal_separator import MODEL_ENV_VAR, default_model_path
 from .rmvpe import RMVPE_MODEL_ENV_VAR, default_model_path as default_rmvpe_path
 from .model_download import MODELS, ModelDownloadError, download_models
-from .model_files import user_model_dir
+from .model_files import CTC_MODEL_ENV_VAR, user_model_dir
 from . import note_hygiene
 
 
@@ -75,6 +76,66 @@ def check_only(args, parser: argparse.ArgumentParser) -> int:
     return 0
 
 
+def artist_title(args, parser: argparse.ArgumentParser) -> tuple:
+    """ --artist / --title, else from the audio file name "Artist - Title.ext" """
+    stem = os.path.splitext(os.path.basename(args.input))[0]
+    parts = stem.split(" - ", 1)
+    artist = args.artist if args.artist is not None else (parts[0].strip() if len(parts) == 2 else None)
+    title = args.title if args.title is not None else (parts[1].strip() if len(parts) == 2 else None)
+    if not artist or not title:
+        parser.error("--lyrics: the audio file name is not \"Artist - Title\", give --artist and --title")
+    return artist, title
+
+
+def create_notes(args, parser: argparse.ArgumentParser, detection_pipeline: DetectionPipeline) -> int:
+    """ --lyrics: the automatic timing, a complete note file from the audio file and its lyrics; returns the
+        exit code """
+    from .lyrics import read_lyrics_file
+    from .timing_pipeline import TimingModelError, TimingPipeline
+
+    audio = args.input
+    if not os.path.isfile(audio):
+        parser.error("--lyrics: no such audio file: {0}".format(audio))
+    if os.path.splitext(audio)[1].lower() == ".txt":
+        parser.error("--lyrics: the first argument is the audio file, not a note file")
+    if not os.path.isfile(args.lyrics):
+        parser.error("--lyrics: no such file: {0}".format(args.lyrics))
+    if not args.language:
+        parser.error("--lyrics needs --language (en or de)")
+    artist, title = artist_title(args, parser)
+    output = args.output or os.path.splitext(audio)[0] + ".txt"
+    if os.path.exists(output) and not args.force:
+        sys.exit("error: {0} exists, nothing written (--force overwrites it)".format(output))
+    pipeline = TimingPipeline(ctc_model=args.ctc_model, vocal_model=args.vocal_model, rmvpe_model=args.rmvpe_model)
+    missing = pipeline.missing_models()
+    if missing:
+        sys.exit("error: the automatic timing needs these models: {0}; download them with: ultrastar-pitch "
+                 "--download-models (or set ${1} for the lyrics model)".format(", ".join(missing), CTC_MODEL_ENV_VAR))
+    start = time.time()
+
+    def status(text: str):
+        print("{0:6.0f} s  {1}".format(time.time() - start, text), flush=True)
+
+    def progress(done: int, total: int):
+        print("         separating vocals: chunk {0}/{1}".format(done, total), end="\r" if done < total else "\n",
+              flush=True)
+
+    try:
+        result = pipeline.create(audio, read_lyrics_file(args.lyrics), args.language, artist, title, output,
+                                 detection_pipeline=detection_pipeline, postproc=args.no_postproc,
+                                 progress=progress, status=status)
+    except TimingModelError as err:
+        sys.exit("error: {0}".format(err))
+    notes = result.notes
+    kinds = collections.Counter(n["kind"] for n in notes)
+    print("wrote {0}: {1} lines, {2} notes ({3} golden, {4} freestyle, {5} rap), #BPM {6:.2f}, #GAP {7:.0f} ms "
+          "({8:.0f} s)".format(output, len({n["line"] for n in notes}), len(notes), kinds["*"] + kinds["G"], kinds["F"],
+                               kinds["R"] + kinds["G"], 15000.0 / result.beat_ms, result.gap_ms, time.time() - start))
+    if os.path.dirname(os.path.abspath(output)) != os.path.dirname(os.path.abspath(audio)):
+        print("note: #MP3 names {0}, keep the note file next to it".format(os.path.basename(audio)))
+    return 0
+
+
 def main():
     """ ultrastar-pitch entry point """
     print("executing ultrastar-pitch " + __version__ + "\n")
@@ -85,7 +146,7 @@ def main():
         "input",
         nargs="?",
         default="notes.txt",
-        help="name of project input file (default=notes.txt)",
+        help="name of project input file (default=notes.txt); with --lyrics the audio file",
     )
     parser.add_argument(
         "-o",
@@ -186,12 +247,49 @@ def main():
         "cover/background/video files",
     )
     parser.add_argument(
+        "--lyrics",
+        default=None,
+        metavar="FILE",
+        help="automatic timing: write a complete note file for the audio file (the first argument) and these "
+        "lyrics (plain text, one line per sung phrase, repetitions written out, words may be pre-hyphenated); "
+        "needs --language and the models lyrics, vocals and rmvpe (--download-models). The note file is written "
+        "next to the audio file as <audio name>.txt (or -o), an existing file only with --force",
+    )
+    parser.add_argument(
+        "--language",
+        default=None,
+        choices=["en", "de"],
+        help="with --lyrics: language of the lyrics (English or German)",
+    )
+    parser.add_argument(
+        "--artist",
+        default=None,
+        help="with --lyrics: #ARTIST of the note file (default: from the audio file name \"Artist - Title\")",
+    )
+    parser.add_argument(
+        "--title",
+        default=None,
+        help="with --lyrics: #TITLE of the note file (default: from the audio file name \"Artist - Title\")",
+    )
+    parser.add_argument(
+        "--ctc-model",
+        default=None,
+        help="with --lyrics: path of the lyrics alignment model (default: $" + CTC_MODEL_ENV_VAR
+        + " or the user data folder)",
+    )
+    parser.add_argument(
+        "--force",
+        default=False,
+        action="store_true",
+        help="with --lyrics: overwrite an existing note file",
+    )
+    parser.add_argument(
         "--download-models",
         nargs="?",
         const="all",
         choices=["all"] + sorted(MODELS),
         default=None,
-        help="download the optional models (rmvpe, vocals or all) into the user data folder and exit",
+        help="download the optional models (rmvpe, vocals, lyrics or all) into the user data folder and exit",
     )
     parser.add_argument(
         "-g",
@@ -236,6 +334,8 @@ def main():
             sys.exit("error: {0}".format(err))
         return
     if args.check_only:
+        if args.lyrics:
+            parser.error("--check-only and --lyrics can't be combined")
         sys.exit(check_only(args, parser))
     vocal_model = args.vocal_model or default_model_path()
     if args.separate and not vocal_model:
@@ -256,6 +356,8 @@ def main():
         fixes=args.fix,
         style_check=args.lint,
     )
+    if args.lyrics and not args.gui:
+        sys.exit(create_notes(args, parser, detection_pipeline))
     if args.use_rmvpe and not (args.rmvpe_model or default_rmvpe_path()):
         print(
             "note: rmvpe.onnx not found, using the built-in classifier only "

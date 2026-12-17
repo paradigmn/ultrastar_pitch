@@ -796,6 +796,21 @@ class ProjectParser:
                 self._save_vocals(raw_path, audio_path, separator)
             return samples
 
+    def decode_audio_file(self, audio_path: str, sample_rate: int = 16000) -> np.ndarray:
+        """ decode any audio file to mono, 16 bit samples (no note file needed; the automatic timing) """
+        return self._convert_audio(os.fspath(audio_path), sample_rate)
+
+    def separate_audio_file(
+        self,
+        audio_path: str,
+        sample_rate: int,
+        separator: VocalSeparator,
+        progress: Optional[Callable[[int, int], None]] = None,
+    ) -> np.ndarray:
+        """ the vocals of any audio file as mono, 16 bit samples, converted exactly like the separated
+            vocals of a song (load_audio); nothing is saved """
+        return self._separate_and_convert(os.fspath(audio_path), sample_rate, separator, progress, save=False)
+
     def find_referenced_file(self, key: str) -> str:
         """ absolute path of the file a header references (#COVER, #VIDEO, ...); raises
             MissingHeaderError, UnsafeFileReferenceError or AudioFileNotFoundError """
