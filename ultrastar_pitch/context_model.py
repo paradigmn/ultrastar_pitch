@@ -12,10 +12,12 @@ log prior of the detected key, the pause before the note, the note length and th
 correction to exactly what the postprocessing decides otherwise (repetition pooling + soft key prior), so it starts
 from that result. The model file holds all four and returns the mean of their log softmax.
 
-Trained with dev/context_gru_2026.py on the pipeline scores of the 4781 training songs of the frame model
-(pitchnet_2026_11_13 with the tuning correction, RMVPE weight 0.25): two networks on the mix (seeds 0, 1), two on
+Trained with dev/context_gru_2026.py on the pipeline scores of the training songs of the frame model
+(pitchnet_2026_12_12 with the tuning correction, RMVPE weight 0.25): two networks on the mix (seeds 0, 1), two on
 the mix and the mix + vocals versions of the songs (seeds 0, 1), each epoch chosen on the 249 validation songs,
-joined by `context_gru_2026.py combine`. Results on the 197 evaluation songs: dev/README.md.
+joined by `context_gru_2026.py combine`. Training notes whose pitch label four other votes contradict (likely label
+errors, notes >= 0.05 s) are left out of the loss. The scores must come from pitchnet_2026_12_12: with another frame
+model the networks see inputs they were not trained on.
 """
 
 import logging
@@ -26,7 +28,7 @@ from typing import Optional, Sequence
 import numpy as np
 import onnxruntime as rt
 
-MODEL_NAME = "context_gru_ensemble_2026_11_13.onnx"
+MODEL_NAME = "context_gru_ensemble_2026_12_12.onnx"
 LOGGER = logging.getLogger(__name__)
 
 # pause before a note: < 0.05 s, 0.05 - 0.15, 0.15 - 0.4, 0.4 - 1.0, >= 1.0 s or a phrase break (or a jump back)

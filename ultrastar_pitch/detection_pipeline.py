@@ -11,7 +11,7 @@ How the pitches are determined (end-to-end numbers: 197 evaluation songs, exact 
   0. Note file hygiene (note_hygiene.py): the structure of the note file is checked (overlapping
      notes, misplaced line breaks, ...) and reported, on request also the style rules of
      barbeque-squared's ultrastar-scripts.
-  1. Pitch model (packaged pitchnet_2026_11_13, a frame model): log probabilities of the 12 pitch
+  1. Pitch model (packaged pitchnet_2026_12_12, a frame model): log probabilities of the 12 pitch
      classes per 10 ms frame of the whole song, summed per note. With RMVPE the power spectrum is first
      shifted by the tuning offset of the voice that RMVPE estimates (FRAME_TUNING_CENTS). The model of
      the 1.x versions (pitchnet_2020_12_14, one feature vector per note window) can still be chosen.

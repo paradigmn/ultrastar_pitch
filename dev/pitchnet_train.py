@@ -28,6 +28,10 @@ Losses (--loss) on the labeled frames:
              (and 0.05 spread over all): a prediction one semitone off is a smaller error than a random one,
              which is what the game's tolerance rewards too
 plus 0.2 x binary cross entropy of the voicing on the frames with a voicing target.
+Plan A5 stage 2 (2026-12-11, opt-in, defaults unchanged): --init PATH.pt starts from the weights of a saved run (its
+configuration replaces --ch / --stem-ch / --dilations / --time-dilations), --ignore-notes PATH.npz (song id ->
+indices of notes) leaves the frames of these notes out of the pitch loss (voicing target unchanged), --select last
+exports the last epoch instead of the best one on the validation songs.
 Metrics per epoch: exact and within-one-semitone pitch class accuracy per note (probabilities summed over the
 frames of the note, as the tool does), with the mix and with the vocals of the validation songs.
 """
@@ -71,15 +75,21 @@ def read_selection(split: str, limit: int = 0) -> list:
 class SongCrops(Dataset):
     """ random crops of the cached songs; one epoch = crops_per_song crops of every song """
 
-    def __init__(self, rows, crops_per_song=8, aug=(), seed=0):
+    def __init__(self, rows, crops_per_song=8, aug=(), seed=0, ignore=None):
         self.rows, self.crops_per_song, self.aug = rows, crops_per_song, set(aug)
         self.seed = seed
         self.rng = None
+        self.n_ignored = 0
         # plain arrays (an open NpzFile can't be sent to the worker processes), about 50 kB per song
         self.labels = []
         for r in rows:
             with np.load(CACHE / (r["id"] + ".labels.npz")) as z:
-                self.labels.append({"labels": z["labels"], "voicing": z["voicing"]})
+                labels = z["labels"]
+                if ignore is not None and r["id"] in ignore:       # plan A5: suspected label errors
+                    off = np.isin(z["note_of"], ignore[r["id"]]) & (labels >= 0)
+                    labels = np.where(off, -1, labels).astype(labels.dtype)
+                    self.n_ignored += int(off.sum())
+                self.labels.append({"labels": labels, "voicing": z["voicing"]})
 
     def __len__(self):
         return len(self.rows) * self.crops_per_song
@@ -202,6 +212,9 @@ def main(argv=None) -> int:
     ap.add_argument("--limit-val", type=int, default=0)
     ap.add_argument("--smoke", action="store_true", help="any cached songs as train and val (a quick test of the code)")
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--init", default="", help="plan A5: start from the weights of this saved run (.pt)")
+    ap.add_argument("--ignore-notes", default="", help="plan A5: .npz song id -> note indices left out of the pitch loss")
+    ap.add_argument("--select", default="best", choices=["best", "last"], help="epoch to export (default best on val)")
     args = ap.parse_args(argv)
     aug = tuple(a for a in args.aug.split(",") if a and a != "none")
     unknown = set(aug) - set(AUGMENTATIONS)
@@ -232,9 +245,23 @@ def main(argv=None) -> int:
 
     dil_f = tuple(int(x) for x in args.dilations.split(","))
     dil_t = tuple(int(x) for x in args.time_dilations.split(",")) if args.time_dilations else None
-    net = PitchNet2026(stem_ch=args.stem_ch, ch=args.ch, dilations=dil_f, time_dilations=dil_t).to(device)
+    if args.init:
+        init = torch.load(args.init, map_location="cpu", weights_only=False)
+        net = PitchNet2026(**init["config"])
+        net.load_state_dict(init["state_dict"])
+        net = net.to(device)
+        say("init from {0} (epoch {1})".format(args.init, init.get("epoch")))
+    else:
+        net = PitchNet2026(stem_ch=args.stem_ch, ch=args.ch, dilations=dil_f, time_dilations=dil_t).to(device)
     say("parameters: {0:,} | config {1}".format(sum(p.numel() for p in net.parameters()), net.config))
-    loader = DataLoader(SongCrops(train_rows, args.crops_per_song, aug, args.seed), batch_size=args.batch, shuffle=True,
+    ignore = None
+    if args.ignore_notes:
+        with np.load(args.ignore_notes) as z:
+            ignore = {k: z[k] for k in z.files}
+    train_set = SongCrops(train_rows, args.crops_per_song, aug, args.seed, ignore)
+    if ignore is not None:
+        say("--ignore-notes: {0} songs, {1:,} labeled frames left out".format(len(ignore), train_set.n_ignored))
+    loader = DataLoader(train_set, batch_size=args.batch, shuffle=True,
                         num_workers=args.workers, drop_last=True, persistent_workers=args.workers > 0)
     opt = torch.optim.AdamW(net.parameters(), lr=args.lr, weight_decay=1e-2)
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=args.lr, total_steps=args.epochs * len(loader), pct_start=0.1)
@@ -271,7 +298,10 @@ def main(argv=None) -> int:
             torch.save({"state_dict": {k: v.detach().cpu() for k, v in net.state_dict().items()}, "config": net.config,
                         "epoch": epoch, "val": entry, "args": vars(args), "history": history}, out / "best.pt")
     say("best epoch {0} (val mix exact {1:.2%})".format(best[1], best[0]))
-    ckpt = torch.load(out / "best.pt", map_location="cpu")
+    torch.save({"state_dict": {k: v.detach().cpu() for k, v in net.state_dict().items()}, "config": net.config,
+                "epoch": args.epochs, "val": history[-1], "args": vars(args), "history": history}, out / "last.pt")
+    ckpt = torch.load(out / ("last.pt" if args.select == "last" else "best.pt"), map_location="cpu", weights_only=False)
+    say("export: {0} epoch {1}".format(args.select, ckpt["epoch"]))
     net = PitchNet2026(**ckpt["config"])
     net.load_state_dict(ckpt["state_dict"])
     export_onnx(net, out / "model.onnx")

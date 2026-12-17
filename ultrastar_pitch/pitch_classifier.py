@@ -7,10 +7,11 @@
 @author        paradigm
 
 Two kinds of models are supported, told apart by the name of the onnx input:
-  "power"  pitchnet_2026_11_13 (the default, binaries/): the power spectrum of the whole song per 10 ms frame
+  "power"  pitchnet_2026_12_12 (the default, binaries/): the power spectrum of the whole song per 10 ms frame
            (power_spectrogram), log probabilities of the 12 pitch classes and a voicing logit per frame
-           (predict_frames); structure and training in dev/pitchnet_2026.ipynb (64 channels; the first
-           version with 32 channels, pitchnet_2026_11_11, is in models/ of the development setup)
+           (predict_frames); structure and training in dev/pitchnet_2026.ipynb (64 channels). It is
+           pitchnet_2026_11_13 (the model of 2.0.0) trained on for 5 epochs without the frames of the training
+           notes whose pitch label four other votes contradict (likely label errors, notes >= 0.05 s)
   "mdct"   pitchnet_2020_12_14 (the model of the 1.x versions, kept in binaries/ for comparisons,
            --pitchnet-model): one feature vector per audio window of a note (AudioPreprocessor),
            probabilities of the 12 pitch classes per window (predict)
@@ -24,7 +25,7 @@ import onnxruntime as rt
 import scipy.fft
 
 
-MODEL_NAME = "pitchnet_2026_11_13.onnx"
+MODEL_NAME = "pitchnet_2026_12_12.onnx"
 LOGGER = logging.getLogger(__name__)
 
 # front end of the frame model (the same numbers as dev/pitchnet_model.py)

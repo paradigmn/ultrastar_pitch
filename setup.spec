@@ -12,8 +12,8 @@ import os
 MODULE = "ultrastar_pitch_runner.py"
 FFMPEG_BIN = "ffmpeg.exe"
 FFMPEG_DIR = os.path.join("ffmpeg", "bin")
-MODEL_ONNX = "pitchnet_2026_11_13.onnx"
-CONTEXT_ONNX = "context_gru_ensemble_2026_11_13.onnx"
+MODEL_ONNX = "pitchnet_2026_12_12.onnx"
+CONTEXT_ONNX = "context_gru_ensemble_2026_12_12.onnx"
 ICON_BIN = "icon.ico"
 BIN_DIR = os.path.join("ultrastar_pitch", "binaries")
 

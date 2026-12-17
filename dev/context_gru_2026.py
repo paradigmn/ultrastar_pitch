@@ -247,14 +247,18 @@ def train(args) -> int:
     torch.set_num_threads(args.threads)
     dev = torch.device(args.device)
 
-    def load(path):
+    def load(path, ignore=None):
         z = dict(np.load(path))
         order = np.argsort(z["song"], kind="stable")       # the notes of every song in their original order
         bounds = np.searchsorted(z["song"][order], np.arange(len(z["names"]) + 1))
+        if ignore is not None:
+            assert len(ignore) == len(z["song"]), "--ignore-notes must have one entry per note of the train arrays"
         songs = []
         for s in range(len(z["names"])):
             idx = order[bounds[s]:bounds[s + 1]]
             songs.append({k: z[k][idx] for k in ARRAYS if k != "song" and k in z})
+            if ignore is not None:
+                songs[-1]["ign"] = ignore[idx].astype(bool)
         return songs
 
     ck = None
@@ -262,7 +266,11 @@ def train(args) -> int:
         ck = torch.load(args.load, map_location="cpu")
         args.arch, args.hidden, args.layers, args.text = ck["arch"], ck["hidden"], ck["layers"], ck.get("text", False)
         args.forward_only = ck.get("forward_only", False)
-    tr, va = ([] if args.load else load(args.train)), load(args.val)
+    ignore = np.load(args.ignore_notes) if args.ignore_notes and not args.load else None
+    tr, va = ([] if args.load else load(args.train, ignore)), load(args.val)
+    if ignore is not None:
+        print("--ignore-notes: {0:,} of {1:,} training notes left out of the loss".format(int(ignore.astype(bool).sum()),
+                                                                                         len(ignore)))
     te = load(args.test) if args.test else None
     if args.limit_train:
         tr = tr[:args.limit_train]
@@ -369,6 +377,8 @@ def train(args) -> int:
             items = []
             for i in order[start:start + args.batch]:
                 c, b, t = rotate(tr[i], int(rng.integers(12)))
+                if "ign" in tr[i]:                   # plan A5: suspected label errors stay context, not targets
+                    t = np.where(tr[i]["ign"], -100, t)
                 items.append((c, tr[i]["other"], b, t, tr[i].get("text", np.zeros(len(t), dtype=np.int64))))
             c, o, b, t, x, lengths = batch_tensors(items)
             logits = net(c, o, b, x if args.text else None, lengths if args.batch > 1 else None)
@@ -541,6 +551,8 @@ def main(argv=None) -> int:
     b.add_argument("--export", help="write the chosen network as onnx (GRU or LSTM without text)")
     b.add_argument("--eval", action="append", default=[], help="further prepared arrays to report (repeatable)")
     b.add_argument("--save")
+    b.add_argument("--ignore-notes", help="plan A5 (2026-12-11): .npy with one flag per note of the train arrays; flagged "
+                   "notes keep their place as context but are left out of the loss (default: none)")
     e = sub.add_parser("ensemble", help="exported networks and their averages on prepared arrays (onnxruntime)")
     e.add_argument("arrays", nargs="+", help="prepared arrays (e.g. the validation mix and mix + vocals)")
     e.add_argument("--models", nargs="+", required=True, help="NAME=PATH.onnx, the first one is the reference")

@@ -140,7 +140,7 @@ def main():
     parser.add_argument(
         "--pitchnet-model",
         default=None,
-        help="path of another pitch classifier onnx (default: the built-in pitchnet_2026_11_13; the model of "
+        help="path of another pitch classifier onnx (default: the built-in pitchnet_2026_12_12; the model of "
         "the 1.x versions is ultrastar_pitch/binaries/pitchnet_2020_12_14.onnx)",
     )
     parser.add_argument(
