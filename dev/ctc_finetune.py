@@ -61,6 +61,15 @@ of the accompaniment (mix - vocals), a window chosen with --bleed-p gets the acc
 vocals LO..HI dB (uniform) above it, at most at the level of the original mix; before that, with probability P, the
 vocals of the window are faded in or out over --ramp-db dB (linear in dB, random direction), like a quiet start.
 Without these options the windows are the same as before.
+
+--second-p P and --second-db LO,HI (plan A4, 2026-12-11, second-voice augmentation; on val, lines with backing vocals
+at least as loud as the lead hold 10 % of the words and 42.5 % of the gross errors of model A): with probability P a
+window gets the vocals of another training song added (the same length, read from the start of a random training
+window of that song), at LO..HI dB (uniform) relative to the energy of the window's own vocals; the target stays the
+window's own lyrics. Before the accompaniment of --bleed-p. Without --second-p (default 0) the windows are the same
+as before. --second-source same (plan A4b, 2026-12-11: in the listening audit half of the real gross errors had a
+second voice of the same song) takes the vocals from another training window of the same song that does not overlap
+the window (same singer, key and production; usually other words); --second-source other (default) is A4.
 """
 
 import argparse
@@ -383,9 +392,14 @@ class Windows(Dataset):
     """ audio [N] float32 normalised and target ids of a window list [(song index, start_s, end_s, target)] """
 
     def __init__(self, songs, windows, labels, bleed_p=0.3, aug=True, seed=0, pitch=False, bleed_snr=None,
-                 ramp_p=0.0, ramp_db=15.0):
+                 ramp_p=0.0, ramp_db=15.0, second_p=0.0, second_db=(-10.0, 3.0), second_source="other"):
         self.songs, self.windows, self.bleed_p, self.aug, self.seed = songs, windows, bleed_p, aug, seed
         self.bleed_snr, self.ramp_p, self.ramp_db = bleed_snr, ramp_p, ramp_db
+        self.second_p, self.second_db, self.second_source = second_p, second_db, second_source
+        self.by_song = {}
+        if second_p > 0 and second_source == "same":
+            for j, w in enumerate(windows):
+                self.by_song.setdefault(w[0], []).append(j)
         self.index = {c: i for i, c in enumerate(labels)}
         self.rng = None
         self.pitch = pitch
@@ -409,6 +423,34 @@ class Windows(Dataset):
         out[inside] = full[k[inside]]
         return out
 
+    def add_second(self, v: np.ndarray, si: int, k_self: int = -1) -> np.ndarray:
+        """ v plus the vocals of another training song at --second-db relative to v (plan A4) """
+        if self.second_source == "same":
+            a0 = self.windows[k_self][1]
+            b0 = self.windows[k_self][2]
+            cand = [j for j in self.by_song.get(si, []) if self.windows[j][2] <= a0 or self.windows[j][1] >= b0]
+            if not cand:
+                return v
+            sj, a2 = self.windows[cand[int(self.rng.integers(len(cand)))]][:2]
+        else:
+            for _ in range(10):
+                sj, a2 = self.windows[int(self.rng.integers(len(self.windows)))][:2]
+                if sj != si:
+                    break
+            else:
+                return v
+        sid2 = self.songs[sj]["id"]
+        cache2 = Path(self.songs[sj].get("cache", CACHE))
+        lo2 = int(a2 * SR)
+        w = np.load(cache2 / (sid2 + ".vocals.npy"), mmap_mode="r")[lo2:lo2 + len(v)].astype(np.float32) / 32768.0
+        if len(w) < len(v):
+            w = np.concatenate([w, np.zeros(len(v) - len(w), dtype=np.float32)])
+        ev, ew = float(np.mean(v * v)), float(np.mean(w * w))
+        if ev < 1e-8 or ew < 1e-8:
+            return v
+        rel = float(self.rng.uniform(*self.second_db))
+        return v + math.sqrt(ev / ew * 10.0 ** (rel / 10.0)) * w
+
     def __len__(self):
         return len(self.windows)
 
@@ -420,6 +462,8 @@ class Windows(Dataset):
         cache = Path(self.songs[si].get("cache", CACHE))
         lo, hi = int(a * SR), int(b * SR)
         v = np.load(cache / (sid + ".vocals.npy"), mmap_mode="r")[lo:hi].astype(np.float32) / 32768.0
+        if self.aug and self.second_p > 0 and self.rng.random() < self.second_p:
+            v = self.add_second(v, si, k)
         if self.aug and self.rng.random() < self.bleed_p:
             m = np.load(cache / (sid + ".mix.npy"), mmap_mode="r")[lo:hi].astype(np.float32) / 32768.0
             n = min(len(v), len(m))
@@ -651,6 +695,10 @@ def cmd_train(args):
         more = load_index(extra, args.min_timing)
         say("extra source {0}: {1} songs".format(extra, len(more)))
         train += more
+    if args.subset:                                     # only the training songs listed (ids of selection.csv)
+        keep = {ln.strip() for ln in Path(args.subset).read_text().splitlines() if ln.strip()}
+        train = [s for s in train if s["id"] in keep]
+        say("subset {0}: {1} training songs".format(args.subset, len(train)))
     val = load_index("val")
     if args.limit:
         train = train[:args.limit]
@@ -712,7 +760,9 @@ def cmd_train(args):
                              for a, b, txt, *ons in song_windows(s, rng, args.max_s, args.sung_gap, args.max_gap,
                                                                  args.empty, args.gap_token, args.onset_ce > 0)]
         ds = Windows(train, epoch_windows, labels, bleed_p=args.bleed_p, seed=args.seed * 1000 + epoch,
-                     pitch=args.pitch_ce > 0, bleed_snr=bleed_snr, ramp_p=args.ramp_p, ramp_db=args.ramp_db)
+                     pitch=args.pitch_ce > 0, bleed_snr=bleed_snr, ramp_p=args.ramp_p, ramp_db=args.ramp_db,
+                     second_p=args.second_p, second_db=tuple(float(x) for x in args.second_db.split(",")),
+                     second_source=args.second_source)
         loader = DataLoader(ds, batch_sampler=make_batches(epoch_windows, args.budget, rng), collate_fn=collate,
                             num_workers=args.workers, persistent_workers=False, prefetch_factor=4)
         for x, lens, y, tl, on, pt in loader:
@@ -767,6 +817,10 @@ def cmd_train(args):
                 if v["loss"] < best:
                     best = v["loss"]
                     save_folder(model, run / "best", meta, labels)
+                if args.snapshots_from and step >= args.snapshots_from:   # weights for averaging (SWA), opt-in
+                    (run / "snap").mkdir(exist_ok=True)
+                    torch.save({k: t.detach().cpu() for k, t in model.state_dict().items()},
+                               run / "snap" / "step{0:06d}.pt".format(step))
                 say("step {0} val loss {1:.4f} cer {2:.4f}{3}".format(step, v["loss"], v["cer"],
                                                                      " (best)" if v["loss"] <= best else ""))
         epoch += 1
@@ -831,6 +885,11 @@ def main():
                    "0-30 %% of it; at most the original mix)")
     t.add_argument("--ramp-p", type=float, default=0.0, help="share of the bleed windows with faded vocals")
     t.add_argument("--ramp-db", type=float, default=15.0, help="largest fade of --ramp-p in dB")
+    t.add_argument("--second-p", type=float, default=0.0,
+                   help="share of the windows with the vocals of another training song added (plan A4; 0 = off)")
+    t.add_argument("--second-db", default="-10,3", help="LO,HI dB of the added vocals relative to the window's own")
+    t.add_argument("--second-source", default="other", choices=["other", "same"],
+                   help="other: another training song (A4); same: another window of the same song (A4b)")
     t.add_argument("--gap-token", action="store_true", help="token <star> for unannotated singing in the gaps")
     t.add_argument("--onset-ce", type=float, default=0.0,
                    help="weight of the frame cross entropy of the first letter at the syllable onsets (ablation)")
@@ -844,7 +903,12 @@ def main():
     t.add_argument("--eval-every", type=int, default=1000)
     t.add_argument("--log-every", type=int, default=50)
     t.add_argument("--limit", type=int, default=0)
+    t.add_argument("--subset", default="", help="file with the selection.csv ids of the training songs to use "
+                   "(plan A6: half-split models for out-of-fold emissions)")
     t.add_argument("--seed", type=int, default=0)
+    t.add_argument("--snapshots-from", type=int, default=0,
+                   help="from this step on, also save the weights at every evaluation in <run>/snap/ (for weight "
+                        "averaging; 0 = off)")
     sc = sub.add_parser("score")
     sc.add_argument("folders", nargs="+")
     sc.add_argument("--out", default="")

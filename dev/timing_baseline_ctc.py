@@ -1229,6 +1229,11 @@ def main():
     ap.add_argument("--snap-div", type=float, default=0.0,
                     help="with --grid tempo: note starts within --snap-tol-ms of the grid of the tempo period / SNAP_DIV move onto it (0: off)")
     ap.add_argument("--snap-tol-ms", type=float, default=30.0)
+    ap.add_argument("--ctc-temp", type=float, default=1.0,
+                    help="temperature of the CTC log posteriors before the alignment: log_softmax(emission / T), exact "
+                         "from the cached log posteriors (default 1: unchanged; C2, 2026-12-13). The per-frame "
+                         "normalisation cancels in the Viterbi, so T equals multiplying --align-act and --align-onset "
+                         "by T (checked: identical outputs)")
     ap.add_argument("--align-act", type=float, default=2.0,
                     help="with --cuenet: weight of the cuenet activity in the CTC alignment (default 2; 0: off)")
     ap.add_argument("--align-dilate-ms", type=float, default=100.0,
@@ -1376,6 +1381,8 @@ def main():
         args.joint = ""
     if args.cuenet and args.joint and not args.name:
         name += "_joint" + args.joint.replace(",", "_")
+    if args.ctc_temp != 1.0 and not args.name:
+        name += "_temp{0:g}".format(args.ctc_temp)
     joint = None
     if args.joint:
         vals = [float(v) for v in args.joint.split(",")]
@@ -1418,6 +1425,10 @@ def main():
                                                       for k, pt in enumerate(parts)])
         else:
             emission = get_emission(mname)
+        if args.ctc_temp != 1.0:                        # temperature of the CTC posteriors (C2)
+            z = emission.astype(np.float32) / args.ctc_temp
+            m = z.max(axis=1, keepdims=True)
+            emission = z - (m + np.log(np.exp(z - m).sum(axis=1, keepdims=True)))
         lyr = split_dir / ("hyph" if args.syllables == "hyph" else "lyrics") / (row["id"] + ".txt")
         sylls = read_syllables(lyr, args.syllables, row["language"], args.numbers == "expand")
         onset = None

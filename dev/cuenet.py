@@ -569,6 +569,9 @@ def cmd_train(args):
     run = RUNS / args.name
     run.mkdir(parents=True, exist_ok=True)
     train_rows = read_selection("train", args.limit)
+    if args.subset:                                     # only the training songs listed (ids of selection.csv)
+        keep = {ln.strip() for ln in Path(args.subset).read_text().splitlines() if ln.strip()}
+        train_rows = [r for r in train_rows if r["id"] in keep]
     val_rows = read_selection("val", args.val_limit)
     net = CueNet(args.ch, args.hidden, stem2d=args.stem2d, dual=args.dual, kinds=args.kinds, pitch=args.pitch,
                  ctc=args.ctc).to(device)
@@ -879,6 +882,8 @@ def main():
     t.add_argument("--calib", action="store_true", help="re-estimate the label shift per song after half of the epochs")
     t.add_argument("--limit", type=int, default=0)
     t.add_argument("--val-limit", type=int, default=0)
+    t.add_argument("--subset", default="", help="file with the selection.csv ids of the training songs to use "
+                   "(plan A6: half-split models for out-of-fold onset probabilities)")
     t.add_argument("--workers", type=int, default=8)
     t.add_argument("--seed", type=int, default=0)
     t.add_argument("--device", default="cuda")

@@ -116,6 +116,8 @@ def update_song(pipe, rmvpe, models, args, out: Path, song: str):
             continue
         if source == "mix":
             samples = parser.load_main_audio(rmvpe_mod.SR)
+        elif getattr(args, "vocals_dir", ""):     # plan A7: other vocals, <dir>/<id>.npy (int16, 16 kHz mono)
+            samples = np.load(Path(args.vocals_dir) / (out.stem + ".npy"))
         else:
             if source in new and not parser.has_vocal_audio():
                 continue
@@ -154,6 +156,8 @@ def update_song(pipe, rmvpe, models, args, out: Path, song: str):
 
 
 def extract(args) -> int:
+    if args.vocals_dir and not args.update:
+        raise SystemExit("--vocals-dir only with --update")
     cache = Path(args.cache)
     cache.mkdir(parents=True, exist_ok=True)
     models = {"old": PitchClassifier(str(HERE.parent / "ultrastar_pitch" / "binaries" / "pitchnet_2020_12_14.onnx"))}
@@ -364,6 +368,8 @@ def main() -> int:
     ex.add_argument("--sources", default="mix,vocals", help="mix or mix,vocals (default)")
     ex.add_argument("--rmvpe-threads", type=int, default=0, help="threads of RMVPE and the pitch models (default: all)")
     ex.add_argument("--cpu", action="store_true", help="RMVPE on the CPU")
+    ex.add_argument("--vocals-dir", default="", help="with --update: the vocals of <dir>/<id>.npy (int16, 16 kHz mono) "
+                    "in place of the song's vocals (plan A7, a lighter separator; default: off)")
     ex.add_argument("--tuned", action="store_true", help="also the frame models with the tuning correction "
                     "(NAME_tuned_SOURCE, always corrected; tuning_SOURCE = [offset cents, reliable])")
     ev_ = sub.add_parser("evaluate")
