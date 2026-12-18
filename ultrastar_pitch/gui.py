@@ -23,6 +23,25 @@ from .rmvpe import default_model_path as default_rmvpe_path
 from .model_download import MODELS, download_models
 from . import note_hygiene
 
+# The windows use the grid layout: the cells take the sizes of the texts in the fonts of the system, which differ
+# between windows, linux and macOS (and with the screen scaling), so no text is cut off. Widths of entries in
+# characters, gaps in pixels.
+ENTRY_WIDTH = 50
+GAP = 10
+
+
+def status_label(parent: tk.Misc) -> tk.Label:
+    """ a label for changing status texts: it takes the width of its grid cell instead of the width of its text (a
+        long text does not widen the window) and wraps a text that is longer than the cell """
+    label = tk.Label(parent, text="", width=1, anchor="w", justify="left")
+
+    def wrap(event):
+        border = sum(label.winfo_pixels(label.cget(name)) for name in ("borderwidth", "highlightthickness", "padx"))
+        label.configure(wraplength=max(1, event.width - 2 * border))
+
+    label.bind("<Configure>", wrap)
+    return label
+
 
 class Gui(tk.Frame):
     """ basic graphical interface for user interaction """
@@ -30,7 +49,7 @@ class Gui(tk.Frame):
     def __init__(self, detection_pipeline: DetectionPipeline, root: tk.Tk = None):
         """ configure gui widgets for the main application window """
         root = root or tk.Tk()
-        tk.Frame.__init__(self, root)
+        tk.Frame.__init__(self, root, padx=GAP, pady=GAP)
         self.root = root
         self.detection_pipeline = detection_pipeline
         # messages from the worker thread (progress text or the final result)
@@ -38,7 +57,6 @@ class Gui(tk.Frame):
         self._worker = None
         # build window
         root.title("ultrastar_pitch")
-        root.geometry("600x385")
         # set icon depending on os and execution method
         if getattr(sys, "frozen", False):
             icon_path = sys._MEIPASS
@@ -48,51 +66,62 @@ class Gui(tk.Frame):
             root.iconbitmap(os.path.join(icon_path, "icon.ico"))
         else:
             root.iconphoto(True, tk.PhotoImage(file=os.path.join(icon_path, "icon.png")))
-        # text labels
-        path_lbl = tk.Label(root, text="notes.txt:")
-        path_lbl.place(x=160, y=60)
-        self.done_lbl = tk.Label(root, text="")
-        self.done_lbl.place(x=160, y=150)
-        # text field
-        self.path_txt = tk.Entry(root)
+        # grid: labels in column 0, entries in column 1 (takes the extra width of a larger window), "..." in column 2
+        self.grid(row=0, column=0, sticky="nsew")
+        root.columnconfigure(0, weight=1)
+        root.rowconfigure(0, weight=1)
+        self.columnconfigure(1, weight=1)
+        # note file: path, buttons and status
+        tk.Label(self, text="notes.txt:").grid(row=0, column=0, sticky="w", padx=(0, GAP))
+        self.path_txt = tk.Entry(self, width=ENTRY_WIDTH)
         self.path_txt.insert(0, "notes.txt")
         self.path_txt.bind("<Return>", (lambda event: self.predict_pitches()))
-        self.path_txt.place(width=275, x=160, y=80)
+        self.path_txt.grid(row=0, column=1, sticky="ew")
         self.path_txt.focus()
         # load and run buttons
-        load_btn = tk.Button(root, text="Load", command=self.load_notes)
-        load_btn.place(width=85, x=160, y=110)
+        buttons = tk.Frame(self)
+        buttons.grid(row=1, column=1, columnspan=2, sticky="w", pady=(GAP // 2, 0))
+        load_btn = tk.Button(buttons, text="Load", command=self.load_notes)
         # check the note file only (no pitch detection), see note_hygiene.py
-        self.check_btn = tk.Button(root, text="Check", command=self.check_notes)
-        self.check_btn.place(width=85, x=255, y=110)
-        self.run_btn = tk.Button(root, text="Run", command=self.predict_pitches)
-        self.run_btn.place(width=85, x=350, y=110)
+        self.check_btn = tk.Button(buttons, text="Check", command=self.check_notes)
+        self.run_btn = tk.Button(buttons, text="Run", command=self.predict_pitches)
         # automatic timing: a new note file from an audio file and its lyrics (own dialog)
-        self.lyrics_btn = tk.Button(root, text="Create from lyrics...", command=self.open_lyrics_dialog)
-        self.lyrics_btn.place(width=145, x=445, y=110)
+        self.lyrics_btn = tk.Button(buttons, text="Create from lyrics...", command=self.open_lyrics_dialog)
+        for column, button in enumerate((load_btn, self.check_btn, self.run_btn, self.lyrics_btn)):
+            button.grid(row=0, column=column, sticky="ew", padx=(0, GAP))
+        buttons.columnconfigure((0, 1, 2), uniform="buttons")   # Load, Check and Run equally wide
+        self.done_lbl = status_label(self)
+        self.done_lbl.grid(row=2, column=1, columnspan=2, sticky="ew", pady=(GAP // 2, 0))
+        # options in a grid of their own (the checkbuttons are wider than the labels of column 0)
+        options = tk.Frame(self)
+        options.grid(row=3, column=0, columnspan=3, sticky="w", pady=GAP)
         # postprocessing checkbutton
         self.postproc_chk_state = tk.BooleanVar()
         self.postproc_chk_state.set(True)
         postproc_chk = tk.Checkbutton(
-            root, text="Enable Postprocessing", var=self.postproc_chk_state
+            options, text="Enable Postprocessing", variable=self.postproc_chk_state
         )
-        postproc_chk.place(x=10, y=200)
+        postproc_chk.grid(row=0, column=0, sticky="w", padx=(0, GAP))
         # timing correction checkbutton (needs RMVPE)
         self.timing_chk_state = tk.BooleanVar()
         self.timing_chk_state.set(detection_pipeline.correct_timing)
         timing_chk = tk.Checkbutton(
-            root, text="Correct timing for the analysis (RMVPE)", var=self.timing_chk_state
+            options, text="Correct timing for the analysis (RMVPE)", variable=self.timing_chk_state
         )
-        timing_chk.place(x=230, y=200)
-        # vocal separation: checkbutton and model path
+        timing_chk.grid(row=0, column=1, sticky="w")
+        # vocal separation: checkbutton (the model path is below)
         self.separate_chk_state = tk.BooleanVar()
         self.separate_chk_state.set(False)
         separate_chk = tk.Checkbutton(
-            root, text="Separate vocals first (slow, result is saved as vocals.wav)",
-            var=self.separate_chk_state,
+            options, text="Separate vocals first (slow, result is saved as vocals.wav)",
+            variable=self.separate_chk_state,
         )
-        separate_chk.place(x=10, y=225)
-        # note file hygiene (note_hygiene.py): fixes of the written file and the style report
+        separate_chk.grid(row=1, column=0, columnspan=2, sticky="w")
+        # note file hygiene (note_hygiene.py): fixes of the written file and the style report, in equally wide
+        # columns
+        hygiene = tk.Frame(options)
+        hygiene.grid(row=2, column=0, columnspan=2, sticky="w")
+        hygiene.columnconfigure((0, 1, 2, 3), uniform="hygiene")
         self.fix_chk_states = {}
         for i, (name, text) in enumerate((
             ("structure", "Fix structure"),
@@ -101,30 +130,35 @@ class Gui(tk.Frame):
         )):
             state = tk.BooleanVar()
             state.set(name in detection_pipeline.fixes)
-            tk.Checkbutton(root, text=text, var=state).place(x=10 + 125 * i, y=250)
+            tk.Checkbutton(hygiene, text=text, variable=state).grid(row=0, column=i, sticky="w", padx=(0, GAP))
             self.fix_chk_states[name] = state
         self.style_chk_state = tk.BooleanVar()
         self.style_chk_state.set(detection_pipeline.style_check)
-        tk.Checkbutton(root, text="Style hints", var=self.style_chk_state).place(x=385, y=250)
-        model_lbl = tk.Label(root, text="Separation model:")
-        model_lbl.place(x=10, y=280)
-        self.model_txt = tk.Entry(root)
+        tk.Checkbutton(hygiene, text="Style hints", variable=self.style_chk_state).grid(row=0, column=3, sticky="w",
+                                                                                         padx=(0, GAP))
+        # vocal separation model
+        model_lbl = tk.Label(self, text="Separation model:")
+        model_lbl.grid(row=4, column=0, sticky="w", padx=(0, GAP))
+        self.model_txt = tk.Entry(self, width=ENTRY_WIDTH)
         self.model_txt.insert(0, detection_pipeline.vocal_model or default_model_path() or "")
-        self.model_txt.place(width=350, x=130, y=280)
-        model_btn = tk.Button(root, text="...", command=self.load_model)
-        model_btn.place(width=30, x=485, y=278)
+        self.model_txt.grid(row=4, column=1, sticky="ew")
+        model_btn = tk.Button(self, text="...", command=self.load_model)
+        model_btn.grid(row=4, column=2, padx=(GAP // 2, 0), pady=2)
         # RMVPE pitch model (optional, combined with the built-in classifier)
-        rmvpe_lbl = tk.Label(root, text="RMVPE model:")
-        rmvpe_lbl.place(x=10, y=310)
-        self.rmvpe_txt = tk.Entry(root)
+        rmvpe_lbl = tk.Label(self, text="RMVPE model:")
+        rmvpe_lbl.grid(row=5, column=0, sticky="w", padx=(0, GAP))
+        self.rmvpe_txt = tk.Entry(self, width=ENTRY_WIDTH)
         self.rmvpe_txt.insert(0, detection_pipeline.rmvpe_model or default_rmvpe_path() or "")
-        self.rmvpe_txt.place(width=350, x=130, y=310)
-        rmvpe_btn = tk.Button(root, text="...", command=self.load_rmvpe)
-        rmvpe_btn.place(width=30, x=485, y=308)
+        self.rmvpe_txt.grid(row=5, column=1, sticky="ew")
+        rmvpe_btn = tk.Button(self, text="...", command=self.load_rmvpe)
+        rmvpe_btn.grid(row=5, column=2, padx=(GAP // 2, 0), pady=2)
         # download of the optional models into the user data folder
         size = sum(f.size for files in MODELS.values() for f in files) / 1e6
-        self.download_btn = tk.Button(root, text="Download models ({0:.0f} MB)".format(size), command=self.download)
-        self.download_btn.place(width=200, x=130, y=343)
+        self.download_btn = tk.Button(self, text="Download models ({0:.0f} MB)".format(size), command=self.download)
+        self.download_btn.grid(row=6, column=1, sticky="w", pady=(GAP // 2, 0))
+        # the window opens at the size of its content; it can grow (the entries get wider), but not shrink below it
+        root.update_idletasks()
+        root.minsize(root.winfo_reqwidth(), root.winfo_reqheight())
         root.mainloop()
 
     def load_notes(self):
@@ -320,40 +354,48 @@ class LyricsDialog(tk.Toplevel):
         settings of the main window (models, postprocessing, timing correction, fixes) are used for the pitches """
 
     def __init__(self, gui: Gui):
-        tk.Toplevel.__init__(self, gui.root)
+        tk.Toplevel.__init__(self, gui.root, padx=GAP, pady=GAP)
         self.gui = gui
         self.title("Create note file from lyrics")
-        self.geometry("580x300")
         self.resizable(False, False)
         self._events = queue.Queue()
         self._auto = {"artist": "", "title": "", "output": ""}   # values filled in from the audio file name
         self.protocol("WM_DELETE_WINDOW", self.close)
         self._running = False
+        # grid as in the main window: labels, entries, "..." buttons for the files
         self.entries = {}
-        for i, (label, key) in enumerate((("Audio file:", "audio"), ("Lyrics file:", "lyrics"))):
-            tk.Label(self, text=label).place(x=10, y=15 + 35 * i)
-            entry = tk.Entry(self)
-            entry.place(width=380, x=110, y=15 + 35 * i)
+        for row, (label, key, browse) in enumerate((
+            ("Audio file:", "audio", True),
+            ("Lyrics file:", "lyrics", True),
+            ("Language:", None, False),
+            ("Artist:", "artist", False),
+            ("Title:", "title", False),
+            ("Output:", "output", True),
+        )):
+            tk.Label(self, text=label).grid(row=row, column=0, sticky="w", padx=(0, GAP))
+            if key is None:
+                continue
+            entry = tk.Entry(self, width=ENTRY_WIDTH)
+            entry.grid(row=row, column=1, sticky="ew")
             self.entries[key] = entry
-            tk.Button(self, text="...", command=lambda k=key: self.browse(k)).place(width=30, x=500, y=12 + 35 * i)
-        tk.Label(self, text="Language:").place(x=10, y=85)
+            if browse:
+                tk.Button(self, text="...", command=lambda k=key: self.browse(k)).grid(
+                    row=row, column=2, padx=(GAP // 2, 0), pady=2)
+        self.rowconfigure(tuple(range(6)), uniform="rows")    # equally high rows, also those without a button
         self.language = tk.StringVar(value="en")
-        tk.Radiobutton(self, text="English", variable=self.language, value="en").place(x=110, y=85)
-        tk.Radiobutton(self, text="German", variable=self.language, value="de").place(x=200, y=85)
-        for i, (label, key) in enumerate((("Artist:", "artist"), ("Title:", "title"))):
-            tk.Label(self, text=label).place(x=10, y=120 + 35 * i)
-            entry = tk.Entry(self)
-            entry.place(width=380, x=110, y=120 + 35 * i)
-            self.entries[key] = entry
-        tk.Label(self, text="Output:").place(x=10, y=190)
-        entry = tk.Entry(self)
-        entry.place(width=380, x=110, y=190)
-        self.entries["output"] = entry
-        tk.Button(self, text="...", command=lambda: self.browse("output")).place(width=30, x=500, y=187)
-        self.create_btn = tk.Button(self, text="Create", command=self.create)
-        self.create_btn.place(width=85, x=110, y=230)
-        self.status_lbl = tk.Label(self, text="", anchor="w", justify="left")
-        self.status_lbl.place(width=360, x=205, y=233)
+        languages = tk.Frame(self)
+        languages.grid(row=2, column=1, sticky="w")
+        tk.Radiobutton(languages, text="English", variable=self.language, value="en").grid(row=0, column=0)
+        tk.Radiobutton(languages, text="German", variable=self.language, value="de").grid(row=0, column=1,
+                                                                                            padx=(GAP, 0))
+        # create button and status
+        bottom = tk.Frame(self)
+        bottom.grid(row=6, column=1, columnspan=2, sticky="ew", pady=(GAP, 0))
+        bottom.columnconfigure(1, weight=1)
+        self.create_btn = tk.Button(bottom, text="Create", command=self.create)
+        self.create_btn.grid(row=0, column=0, sticky="w", padx=(0, GAP))
+        self.status_lbl = status_label(bottom)
+        self.status_lbl.grid(row=0, column=1, sticky="ew")
 
     def close(self):
         """ the window stays open while its note file is made (the worker reports to it) """
