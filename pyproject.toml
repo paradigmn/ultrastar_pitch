@@ -32,7 +32,9 @@ classifiers = [
 ]
 dependencies = [
     "numpy>=1.20",
-    "onnxruntime-gpu",
+    # GPU package where it exists (windows x64, linux x86_64), the CPU package everywhere else (for example macOS)
+    "onnxruntime-gpu; (sys_platform == 'win32' and platform_machine == 'AMD64') or (sys_platform == 'linux' and platform_machine == 'x86_64')",
+    "onnxruntime; (sys_platform != 'win32' or platform_machine != 'AMD64') and (sys_platform != 'linux' or platform_machine != 'x86_64')",
     "pyphen",
     "scipy",
 ]

@@ -107,9 +107,11 @@ Install the newest build of [ffmpeg](https://de.wikihow.com/FFmpeg-unter-Windows
 Open CMD/PowerShell and type:
 `uv tool install ultrastar-pitch`
 
-The Python package uses ONNX Runtime with GPU support by default. Install a compatible
-NVIDIA driver and CUDA/cuDNN runtime for GPU inference. CPU-only installations can
-replace `onnxruntime-gpu` with `onnxruntime` in a local environment if needed.
+On windows (x64) and linux (x86_64) the Python package uses ONNX Runtime with GPU support
+(`onnxruntime-gpu`) by default; on all other systems (for example macOS or ARM) it installs
+the CPU package `onnxruntime`. Install a compatible NVIDIA driver and CUDA/cuDNN runtime for
+GPU inference. CPU-only installations can replace `onnxruntime-gpu` with `onnxruntime` in a
+local environment if needed.
 
 The command-line mode does not require Tkinter. For the optional graphical interface,
 install Tkinter on Ubuntu with:
