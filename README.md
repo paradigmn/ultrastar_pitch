@@ -11,7 +11,7 @@ This python application automates the pitch detection for ultrastar deluxe proje
 > as an [issue](https://github.com/paradigmn/ultrastar_pitch/issues).
   
 ## usage
-The software can be used with user interface or as command line application. The windows [binary](https://github.com/paradigmn/ultrastar_pitch/releases) automatically starts as a graphical user application.
+The software can be used with user interface or as command line application. The [binaries](https://github.com/paradigmn/ultrastar_pitch/releases) for windows (`ultrastar_pitch.exe`) and linux (`ultrastar_pitch-x86_64.AppImage`) automatically start as a graphical user application.
 
 For cli execution, just run the command in your project folder. Additional flags are listed below. If the usdx file is named "notes.txt", no arguments are needed. Otherwise it has to be explicitly stated:  
 `ultrastar-pitch name.txt`  
@@ -98,7 +98,8 @@ The checks also run alone, without the pitch detection (no audio, no models, a f
 
 ## installation
 If you are using the [binary](https://github.com/paradigmn/ultrastar_pitch/releases), everything should run out of the box.  
-In case of an error, try to install Microsoft Visual C++ Redistributable x64 (2010+2015).  
+In case of an error on windows, try to install Microsoft Visual C++ Redistributable x64 (2010+2015).  
+On linux, make the AppImage executable and start it: `chmod +x ultrastar_pitch-x86_64.AppImage`, then `./ultrastar_pitch-x86_64.AppImage`. It runs on x86_64 systems with glibc 2.28 or newer (for example Ubuntu 20.04, Debian 10, AlmaLinux/RHEL 8 and newer). Where FUSE is not available (for example in containers), add `--appimage-extract-and-run`. Like the windows binary it opens the window; `--lyrics`, `--check-only` and `--download-models` also work without a window.  
   
 If you want to use the Python application, install [uv](https://docs.astral.sh/uv/) first and then do the following:
 ### windows
@@ -150,14 +151,16 @@ Command line options for nono graphical execution:
 | -l   | set logging level (debug flag)        |
   
 ## developer information
-### build instructions (windows only)
-The software can be compiled into a single standalone binary. The GitHub workflow `.github/workflows/build-windows.yml` does this: started by hand (Actions tab, "Run workflow"), it leaves `ultrastar_pitch.exe` as a download of the run; a pushed tag `v*` that matches the version of the package also creates a draft release with the binary, the wheel and the source code of the bundled ffmpeg. It builds with Python 3.14, the dependencies of `uv.lock` and the CPU package of onnxruntime.  
+### build instructions
+The software can be compiled into a standalone binary. The GitHub workflow `.github/workflows/build.yml` does this: started by hand (Actions tab, "Run workflow"), it leaves `ultrastar_pitch.exe` (windows) and `ultrastar_pitch-x86_64.AppImage` (linux) as downloads of the run; a pushed tag `v*` that matches the version of the package also creates a draft release with the binaries, the wheel and the source code of the bundled ffmpeg. It builds with Python 3.14, the dependencies of `uv.lock` and the CPU package of onnxruntime.  
   
 To build the binary by hand on Windows, place an `ffmpeg.exe` at "ffmpeg\bin\ffmpeg.exe" within the project root directory (see setup.spec). The workflow uses a small audio-only build made on Linux with `bash .github/scripts/build_ffmpeg_audio.sh windows <folder>` (packages mingw-w64, gcc, nasm, make, curl, xz-utils). Then install the dependencies with the CPU package of onnxruntime, in the version `uv.lock` pins for onnxruntime-gpu, and run PyInstaller within CMD/PowerShell:  
 `uv sync --group dev --no-install-package onnxruntime-gpu`  
 `uv run --no-sync python .github/scripts/locked_version.py uv.lock onnxruntime-gpu` (prints the version)  
 `uv pip install onnxruntime==<version>`  
-`uv run --no-sync pyinstaller setup.spec`
+`uv run --no-sync pyinstaller setup.spec`  
+  
+On linux, setup.spec makes a folder (`dist/ultrastar_pitch/`) instead of a single file, and `bash .github/scripts/build_appimage.sh dist/ultrastar_pitch ultrastar_pitch-x86_64.AppImage` packs it into the AppImage (with pinned releases of appimagetool and the AppImage runtime). Its ffmpeg comes from `bash .github/scripts/build_ffmpeg_audio.sh native <folder>` and goes to "ffmpeg/bin/ffmpeg". The libraries of the build system end up in the AppImage, so build on an old system: the workflow uses an AlmaLinux 8 container (glibc 2.28) with the packages gcc, make, nasm, curl, xz, binutils and git.
 ### local development
 Create the project environment and install all locked dependencies with:
 `uv sync`

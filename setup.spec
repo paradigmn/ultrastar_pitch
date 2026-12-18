@@ -5,14 +5,20 @@
 @file          setup.spec
 @brief         specification file for pyinstaller
 @author        paradigm
+
+Windows: one file, dist/ultrastar_pitch.exe. Linux: a folder, dist/ultrastar_pitch/, that
+.github/scripts/build_appimage.sh packs into an AppImage (the folder starts without unpacking anything).
 """
 
 import os
+import sys
 
 from PyInstaller.utils.hooks import collect_data_files
 
 MODULE = "ultrastar_pitch_runner.py"
-FFMPEG_BIN = "ffmpeg.exe"
+NAME = "ultrastar_pitch"
+WINDOWS = sys.platform == "win32"
+FFMPEG_BIN = "ffmpeg.exe" if WINDOWS else "ffmpeg"
 FFMPEG_DIR = os.path.join("ffmpeg", "bin")
 MODEL_ONNX = "pitchnet_2026_12_12.onnx"
 CONTEXT_ONNX = "context_gru_ensemble_2026_12_12.onnx"
@@ -23,7 +29,8 @@ TIMING_FILES = (
     "onset_reranker_2026_12_13.npz",
     "syllable_dict.json",
 )
-ICON_BIN = "icon.ico"
+# the window icon (gui.py): icon.ico on Windows, icon.png on the other systems
+ICON_BIN = "icon.ico" if WINDOWS else "icon.png"
 BIN_DIR = os.path.join("ultrastar_pitch", "binaries")
 
 a = Analysis(
@@ -40,24 +47,50 @@ a = Analysis(
 
 pyz = PYZ(a.pure, a.zipped_data)
 
-exe = EXE(
-    pyz,
-    a.scripts,
-    a.binaries
-    + [(FFMPEG_BIN, os.path.join(FFMPEG_DIR, FFMPEG_BIN), "BINARY")]
+files = (
+    [(FFMPEG_BIN, os.path.join(FFMPEG_DIR, FFMPEG_BIN), "BINARY")]
     + [(MODEL_ONNX, os.path.join(BIN_DIR, MODEL_ONNX), "BINARY")]
     + [(CONTEXT_ONNX, os.path.join(BIN_DIR, CONTEXT_ONNX), "BINARY")]
     + [(name, os.path.join(BIN_DIR, name), "BINARY") for name in TIMING_FILES]
-    + [(ICON_BIN, os.path.join(BIN_DIR, ICON_BIN), "BINARY")],
-    a.zipfiles,
-    a.datas,
-    [],
-    name="ultrastar_pitch",
-    debug=False,
-    bootloader_ignore_signals=False,
-    strip=False,
-    upx=True,
-    runtime_tmpdir=None,
-    console=False,
-    icon=os.path.join(BIN_DIR, ICON_BIN),
+    + [(ICON_BIN, os.path.join(BIN_DIR, ICON_BIN), "BINARY")]
 )
+
+if WINDOWS:
+    exe = EXE(
+        pyz,
+        a.scripts,
+        a.binaries + files,
+        a.zipfiles,
+        a.datas,
+        [],
+        name=NAME,
+        debug=False,
+        bootloader_ignore_signals=False,
+        strip=False,
+        upx=True,
+        runtime_tmpdir=None,
+        console=False,
+        icon=os.path.join(BIN_DIR, ICON_BIN),
+    )
+else:
+    exe = EXE(
+        pyz,
+        a.scripts,
+        [],
+        exclude_binaries=True,
+        name=NAME,
+        debug=False,
+        bootloader_ignore_signals=False,
+        strip=False,
+        upx=False,
+        console=False,
+    )
+    coll = COLLECT(
+        exe,
+        a.binaries + files,
+        a.zipfiles,
+        a.datas,
+        strip=False,
+        upx=False,
+        name=NAME,
+    )

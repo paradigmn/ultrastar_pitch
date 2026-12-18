@@ -31,21 +31,22 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-## FFmpeg (Windows binary only)
+## FFmpeg (binaries only)
 
 Source: https://ffmpeg.org
 
-The Windows binary (`ultrastar_pitch.exe`, built with `setup.spec`) contains an `ffmpeg.exe` built from the unmodified
-FFmpeg source code, which decodes the audio files. The Python package does not contain FFmpeg; it calls the `ffmpeg`
-installed on the system.
+The binaries (`ultrastar_pitch.exe` for Windows and `ultrastar_pitch-x86_64.AppImage` for Linux, built with
+`setup.spec`) contain an ffmpeg program (`ffmpeg.exe`, `ffmpeg`) built from the unmodified FFmpeg source code, which
+decodes the audio files. The Python package does not contain FFmpeg; it calls the `ffmpeg` installed on the system.
 
 - Releases after 2.0.0: FFmpeg 9.0.3, an audio-only build made by `.github/scripts/build_ffmpeg_audio.sh` in the GitHub
-  workflow `.github/workflows/build-windows.yml`. It contains the demuxers and decoders of the common audio formats,
-  resampling and the output of WAV files and raw samples; it has no GPL or nonfree parts and no external libraries.
-  License: GNU LGPL v2.1 or later (https://www.gnu.org/licenses/old-licenses/lgpl-2.1.html). Every release with this
-  binary carries the corresponding source code: the FFmpeg source `ffmpeg-9.0.3.tar.xz` (also at
-  https://ffmpeg.org/releases/ffmpeg-9.0.3.tar.xz), the build script with all configure flags, and the license files of
-  FFmpeg.
+  workflow `.github/workflows/build.yml` (for Windows with mingw-w64, for Linux with the gcc of AlmaLinux 8). It
+  contains the demuxers and decoders of the common audio formats, resampling and the output of WAV files and raw
+  samples; it has no GPL or nonfree parts and no external libraries besides the C library of the system.
+  License: GNU LGPL v2.1 or later (https://www.gnu.org/licenses/old-licenses/lgpl-2.1.html). Every release with these
+  binaries carries the corresponding source code: the FFmpeg source `ffmpeg-9.0.3.tar.xz` (also at
+  https://ffmpeg.org/releases/ffmpeg-9.0.3.tar.xz), the build script with all configure flags, the build information
+  of each system and the license files of FFmpeg.
 - The build script takes its lists of demuxers, decoders and parsers from acoustid/ffmpeg-build
   (https://github.com/acoustid/ffmpeg-build), MIT License, Copyright (c) 2020 Lukas Lalinsky; the license text is in the
   header of the build script.
@@ -55,8 +56,18 @@ installed on the system.
   build archive; source code: https://ffmpeg.org/releases/ffmpeg-9.0.2.tar.xz (all releases:
   https://ffmpeg.org/download.html).
 
-FFmpeg is a trademark of Fabrice Bellard, originator of the FFmpeg project. The license of FFmpeg applies to
-`ffmpeg.exe` only; ultrastar_pitch runs it as a separate program and stays under the MIT license.
+FFmpeg is a trademark of Fabrice Bellard, originator of the FFmpeg project. The license of FFmpeg applies to the
+ffmpeg program only; ultrastar_pitch runs it as a separate program and stays under the MIT license.
+
+## AppImage runtime (Linux binary only)
+
+Source: https://github.com/AppImage/type2-runtime (release 20251108, commit dd6cebedcbddde9c82f89b011e8e1d40b6e43868)
+
+`ultrastar_pitch-x86_64.AppImage` starts with the unmodified type-2 runtime of the AppImage project, which mounts the
+program folder packed into the file. The runtime is licensed under the MIT License, Copyright (c) 2004-23 probonopd.
+It is statically linked with musl libc (MIT License), libfuse (GNU LGPL v2.1), squashfuse 0.5.2 (BSD 2-Clause), zstd
+(BSD) and zlib (zlib License); the runtime lists these licenses in its file. Its source code and build scripts are in
+the repository above. The licenses of the runtime and its libraries apply to the runtime only.
 
 ## Syllable dictionary
 

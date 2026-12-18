@@ -8,7 +8,7 @@
 
     python .github/scripts/locked_version.py uv.lock onnxruntime-gpu
 
-The Windows build installs the CPU package onnxruntime in the version uv.lock pins for onnxruntime-gpu. Needs the
+The builds install the CPU package onnxruntime in the version uv.lock pins for onnxruntime-gpu. Needs the
 packaging module (installed with pyinstaller).
 """
 

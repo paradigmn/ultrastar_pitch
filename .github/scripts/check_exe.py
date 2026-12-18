@@ -3,18 +3,22 @@
 
 """
 @file          check_exe.py
-@brief         check the contents of the PyInstaller binary before it is published (nothing is executed)
+@brief         check the contents of the PyInstaller build before it is published (nothing is executed)
 @author        paradigm
 
     python .github/scripts/check_exe.py dist/ultrastar_pitch.exe --ffmpeg ffmpeg/bin/ffmpeg.exe --onnxruntime 1.31.1
+    python .github/scripts/check_exe.py dist/ultrastar_pitch --ffmpeg ffmpeg/bin/ffmpeg --onnxruntime 1.31.1
 
-Checks in the archive of the binary:
-- the Python runtime of the interpreter that built it (pythonXY.dll),
-- ffmpeg.exe and the model and data files that setup.spec adds, byte-identical to the files they were built from,
+The build is the one-file program of Windows or the folder of the Linux build (the content of the AppImage). Run the
+check with the interpreter that built it, on the same system. Checks:
+- the Python runtime of that interpreter (pythonXY.dll, libpythonX.Y.so.1.0),
+- ffmpeg and the model and data files that setup.spec adds, byte-identical to the files they were built from (in a
+  folder ffmpeg must also be executable),
 - the CPU package of onnxruntime in the expected version (no CUDA or TensorRT provider),
 - the pyphen hyphenation dictionaries of English and German,
-- Tcl/Tk for the GUI: the script folders _tcl_data and _tk_data (Tcl/Tk 8.6), or Tcl and Tk DLLs that carry their
-  script library as embedded zip archive (Tcl/Tk 9, e.g. tcl90.dll and tcl9tk90.dll of Python 3.14).
+- Tcl/Tk for the GUI: the script folders _tcl_data and _tk_data (Tcl/Tk 8.6; Tcl/Tk 9 on Linux), or Tcl and Tk DLLs
+  that carry their script library as embedded zip archive (Tcl/Tk 9 on Windows, e.g. tcl90.dll and tcl9tk90.dll of
+  Python 3.14).
 
 Exit code 1 on any failure. Needs PyInstaller (for its archive reader).
 """
@@ -32,11 +36,58 @@ from PyInstaller.archive.readers import CArchiveReader
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 
+WINDOWS = sys.platform == "win32"
+# names of the build interpreter's runtime library, of ffmpeg and of the onnxruntime library in the build
+PYTHON_LIB = ("python{0}{1}.dll" if WINDOWS else "libpython{0}.{1}.so.1.0").format(*sys.version_info[:2])
+FFMPEG = "ffmpeg.exe" if WINDOWS else "ffmpeg"
+ORT_LIB = r"^onnxruntime/capi/onnxruntime\.dll$" if WINDOWS else r"^onnxruntime/capi/onnxruntime_pybind11_state\.[^/]+\.so$"
+
+
 def spec_files():
-    """ the files setup.spec adds next to the program: name in the archive -> source file """
+    """ the files setup.spec adds next to the program: name in the build -> source file (the window icon is icon.ico on
+        Windows and icon.png on the other systems) """
     with open(os.path.join(ROOT, "setup.spec"), encoding="utf-8") as handle:
         names = re.findall(r'"([\w.]+\.(?:onnx|npz|json|ico|png))"', handle.read())
-    return {name: os.path.join(ROOT, "ultrastar_pitch", "binaries", name) for name in names}
+    other_icon = "icon.png" if WINDOWS else "icon.ico"
+    return {name: os.path.join(ROOT, "ultrastar_pitch", "binaries", name) for name in names if name != other_icon}
+
+
+class OneFile:
+    """ the one-file program: everything is in the archive appended to the program """
+
+    def __init__(self, path):
+        self.archive = CArchiveReader(path)
+        self.entries = {name.replace("\\", "/"): name for name in self.archive.toc}
+        self.size = os.path.getsize(path)
+
+    def read(self, name):
+        return self.archive.extract(self.entries[name])
+
+    def executable(self, name):     # pylint: disable=unused-argument
+        return True                 # the archive keeps no file modes; the program unpacks binaries executable
+
+
+class Folder:
+    """ the onedir build: the program file holds the Python modules (PYZ), the folder _internal everything else """
+
+    def __init__(self, path):
+        self.archive = CArchiveReader(os.path.join(path, os.path.basename(os.path.normpath(path))))
+        internal = os.path.join(path, "_internal")
+        self.entries = {}
+        self.size = 0
+        for folder, _, files in os.walk(path):
+            for name in files:
+                full = os.path.join(folder, name)
+                self.size += os.lstat(full).st_size     # a symlink counts as itself, not as its target
+                if full.startswith(internal + os.sep):
+                    self.entries[os.path.relpath(full, internal).replace(os.sep, "/")] = full
+
+    def read(self, name):
+        with open(self.entries[name], "rb") as handle:
+            return handle.read()
+
+    def executable(self, name):
+        return os.access(self.entries[name], os.X_OK)
 
 
 def sha256(data):
@@ -51,15 +102,15 @@ def embeds(data, member):
         return False
 
 
-def tcl_tk(archive, entries):
+def tcl_tk(build):
     """ (ok, description) of the Tcl/Tk script libraries the GUI needs """
+    entries = build.entries
     if any(name.startswith("_tcl_data/") for name in entries) and any(name.startswith("_tk_data/") for name in entries):
         return True, "Tcl/Tk script folders _tcl_data and _tk_data"
     found = []
     for pattern, member in ((r"(^|/)tcl\d+t?\.dll$", "tcl_library/init.tcl"),
                             (r"(^|/)(tcl\d+tk\d+t?|tk\d+t?)\.dll$", "tk_library/tk.tcl")):
-        dlls = [name for name in entries if re.search(pattern, name)
-                and embeds(archive.extract(entries[name]), member)]
+        dlls = [name for name in entries if re.search(pattern, name) and embeds(build.read(name), member)]
         if not dlls:
             return False, "Tcl/Tk script library (no _tcl_data/_tk_data and no DLL with embedded " + member + ")"
         found += dlls
@@ -68,12 +119,12 @@ def tcl_tk(archive, entries):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    parser.add_argument("exe")
-    parser.add_argument("--ffmpeg", required=True, help="the ffmpeg.exe that was built into the binary")
+    parser.add_argument("build", help="the one-file program (.exe) or the folder of the onedir build")
+    parser.add_argument("--ffmpeg", required=True, help="the ffmpeg that was built into the program")
     parser.add_argument("--onnxruntime", required=True, help="the expected version of onnxruntime")
     args = parser.parse_args()
-    archive = CArchiveReader(args.exe)
-    entries = {name.replace("\\", "/"): name for name in archive.toc}
+    build = Folder(args.build) if os.path.isdir(args.build) else OneFile(args.build)
+    entries = build.entries
     problems = []
 
     def check(ok, text):
@@ -81,27 +132,28 @@ def main():
         if not ok:
             problems.append(text)
 
-    python_dll = "python{0}{1}.dll".format(*sys.version_info[:2])
-    check(python_dll in entries, "Python runtime " + python_dll)
+    check(PYTHON_LIB in entries, "Python runtime " + PYTHON_LIB)
 
     with open(args.ffmpeg, "rb") as handle:
         built = handle.read()
-    check("ffmpeg.exe" in entries and sha256(archive.extract(entries["ffmpeg.exe"])) == sha256(built),
-          "ffmpeg.exe identical to {0} ({1}...)".format(args.ffmpeg, sha256(built)[:16]))
+    check(FFMPEG in entries and sha256(build.read(FFMPEG)) == sha256(built),
+          "{0} identical to {1} ({2}...)".format(FFMPEG, args.ffmpeg, sha256(built)[:16]))
+    check(FFMPEG in entries and build.executable(FFMPEG), FFMPEG + " executable")
     for name, source in sorted(spec_files().items()):
         with open(source, "rb") as handle:
             expected = sha256(handle.read())
-        check(name in entries and sha256(archive.extract(entries[name])) == expected,
+        check(name in entries and sha256(build.read(name)) == expected,
               "{0} identical to ultrastar_pitch/binaries/{0}".format(name))
 
     ort_files = [name for name in entries if name.startswith("onnxruntime/")]
-    check(any(name.endswith("/onnxruntime.dll") for name in ort_files), "onnxruntime.dll present")
+    ort_lib = [name for name in ort_files if re.search(ORT_LIB, name)]
+    check(bool(ort_lib), "onnxruntime library present" + (": " + ort_lib[0] if ort_lib else ""))
     gpu = [name for name in ort_files if re.search(r"providers_(cuda|tensorrt)", name)]
     check(not gpu, "no GPU provider of onnxruntime" + (": " + ", ".join(gpu) if gpu else ""))
-    pyz_name = [name for name in archive.toc if name.endswith(".pyz")]
+    pyz_name = [name for name in build.archive.toc if name.endswith(".pyz")]
     info = b""
     if pyz_name:
-        pyz = archive.open_embedded_archive(pyz_name[0])
+        pyz = build.archive.open_embedded_archive(pyz_name[0])
         if "onnxruntime.capi.build_and_package_info" in pyz.toc:
             info = pyz.extract("onnxruntime.capi.build_and_package_info", raw=True)
     check(bool(info) and b"onnxruntime-gpu" not in info and b"cuda_version" not in info,
@@ -110,9 +162,9 @@ def main():
 
     for language in ("en_US", "de_DE"):
         check("pyphen/dictionaries/hyph_{0}.dic".format(language) in entries, "pyphen dictionary " + language)
-    check(*tcl_tk(archive, entries))
+    check(*tcl_tk(build))
 
-    print("{0}: {1:.1f} MB, {2} entries".format(args.exe, os.path.getsize(args.exe) / 1e6, len(entries)))
+    print("{0}: {1:.1f} MB, {2} entries".format(args.build, build.size / 1e6, len(entries)))
     if problems:
         print("FAILED: {0} check(s)".format(len(problems)))
         return 1

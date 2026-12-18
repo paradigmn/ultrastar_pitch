@@ -3,10 +3,11 @@
 
 """
 @file          check_ffmpeg.py
-@brief         check the audio-only ffmpeg of the Windows binary against a complete reference ffmpeg
+@brief         check the audio-only ffmpeg of the binaries against a complete reference ffmpeg
 @author        paradigm
 
     python .github/scripts/check_ffmpeg.py --ffmpeg ffmpeg/bin/ffmpeg.exe --reference-zip ffmpeg-9.0.2.zip --work check
+    python .github/scripts/check_ffmpeg.py --ffmpeg ffmpeg/bin/ffmpeg --reference-outputs check --work check-linux
 
 1. The ffmpeg contains the muxers, encoders, filters, demuxers and decoders ultrastar_pitch uses.
 2. The reference ffmpeg (a complete build with encoders, given as program or as a release zip of gyan.dev) writes short
@@ -14,6 +15,8 @@
    files with an audio track. Both programs decode every file with the three ffmpeg calls of ultrastar_pitch
    (project_parser.py); every output must have the length of the reference output and may differ from it only at
    the rounding level (identical, or the difference at least 60 dB below the signal).
+   On a system without a reference ffmpeg (the gyan.dev build is for Windows), --reference-outputs takes the --work
+   folder of an earlier check instead: its test files and reference outputs are reused, only the ffmpeg is run.
 
 Exit code 1 on any failure. Needs numpy.
 """
@@ -110,13 +113,17 @@ def main():
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument("--reference", help="a complete ffmpeg with the encoders libmp3lame, libvorbis, libopus, libx264")
     group.add_argument("--reference-zip", help="a gyan.dev release zip that contains bin/ffmpeg.exe")
+    group.add_argument("--reference-outputs", help="the --work folder of an earlier check with a reference ffmpeg")
     parser.add_argument("--work", required=True, help="folder for the test files and outputs")
     args = parser.parse_args()
     os.makedirs(args.work, exist_ok=True)
-    reference = args.reference or reference_from_zip(args.reference_zip, args.work)
+    if args.reference_outputs:
+        reference, ref_dir = None, args.reference_outputs
+    else:
+        reference, ref_dir = args.reference or reference_from_zip(args.reference_zip, args.work), args.work
     failures = []
 
-    for program in (args.ffmpeg, reference):
+    for program in [args.ffmpeg] + ([reference] if reference else []):
         version = subprocess.run([program, "-hide_banner", "-version"], stdin=subprocess.DEVNULL, capture_output=True,
                                  timeout=60, check=False).stdout.decode("utf-8", "replace").splitlines()
         print("{0}: {1}".format(os.path.basename(program), version[0] if version else "no version output"))
@@ -126,25 +133,36 @@ def main():
         failures += ["{0} missing: {1}".format(kind, name) for name in missing]
 
     for name, (sources, encoding) in TEST_FILES.items():
-        source = os.path.join(args.work, name)
-        inputs = [arg for lavfi in sources for arg in ("-f", "lavfi", "-i", lavfi)]
-        code, err = run(reference, inputs + encoding + [source])
-        if code != 0:
-            failures.append("{0}: the reference could not write the test file: {1}".format(name, err))
-            print("{0:14s} test file FAILED: {1}".format(name, err))
+        source = os.path.join(ref_dir, name)
+        if reference:
+            inputs = [arg for lavfi in sources for arg in ("-f", "lavfi", "-i", lavfi)]
+            code, err = run(reference, inputs + encoding + [source])
+            if code != 0:
+                failures.append("{0}: the reference could not write the test file: {1}".format(name, err))
+                print("{0:14s} test file FAILED: {1}".format(name, err))
+                continue
+        elif not os.path.isfile(source):
+            failures.append("{0}: no test file in {1}".format(name, ref_dir))
+            print("{0:14s} test file MISSING in {1}".format(name, ref_dir))
             continue
-        stem = os.path.join(args.work, os.path.splitext(name)[0] + "_" + os.path.splitext(name)[1][1:])
+        base = os.path.splitext(name)[0] + "_" + os.path.splitext(name)[1][1:]
+        stems = {"ref": os.path.join(ref_dir, base), "new": os.path.join(args.work, base)}
         calls = (
             ("c1", ["-i", source, "-vn", "-ac", "1", "-ar", "16000", "-acodec", "pcm_s16le"], ".wav"),
             ("c2", ["-i", source, "-vn", "-f", "f32le", "-ac", "2", "-ar", "44100"], ".f32"),
-            ("c3", ["-f", "f32le", "-ac", "2", "-ar", "44100", "-i", stem + "_c2_ref.f32", "-vn", "-ac", "1",
+            ("c3", ["-f", "f32le", "-ac", "2", "-ar", "44100", "-i", stems["ref"] + "_c2_ref.f32", "-vn", "-ac", "1",
                     "-ar", "16000", "-acodec", "pcm_s16le"], ".wav"),
         )
         results = []
         for call, call_args, ext in calls:
             outputs = {}
             for who, program in (("ref", reference), ("new", args.ffmpeg)):
-                target = "{0}_{1}_{2}{3}".format(stem, call, who, ext)
+                target = "{0}_{1}_{2}{3}".format(stems[who], call, who, ext)
+                if program is None:     # --reference-outputs: the reference output of the earlier check
+                    outputs[who] = read(target) if os.path.isfile(target) else None
+                    if outputs[who] is None:
+                        failures.append("{0} {1}: no reference output {2}".format(name, call, target))
+                    continue
                 code, err = run(program, call_args + [target])
                 outputs[who] = read(target) if code == 0 and os.path.isfile(target) else None
                 if outputs[who] is None:

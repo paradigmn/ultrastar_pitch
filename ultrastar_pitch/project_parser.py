@@ -177,9 +177,10 @@ class ProjectParser:
         self.audio_source = None  # type: Optional[str]
         # sample rate of the saved vocals.wav (mono, 16 bit), 16 kHz is what the analysis uses
         self.vocals_sample_rate = 16000
-        # change the ffmpeg path depending on using script or executable
+        # change the ffmpeg path depending on using script or executable (setup.spec bundles ffmpeg.exe on Windows,
+        # ffmpeg on the other systems)
         if getattr(sys, "frozen", False):
-            self.ffmpeg = os.path.join(sys._MEIPASS, "ffmpeg.exe")
+            self.ffmpeg = os.path.join(sys._MEIPASS, "ffmpeg.exe" if sys.platform == "win32" else "ffmpeg")
         else:
             self.ffmpeg = "ffmpeg"
 
