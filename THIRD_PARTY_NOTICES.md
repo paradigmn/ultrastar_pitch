@@ -76,7 +76,7 @@ data of ultrastar_pitch, note files written by members of the UltraStar communit
 work. For English and German the file lists single words (lower case letters only) with the syllable split the
 note files use most often for the word and the number of occurrences. It contains no lyrics lines, no word order, no
 song titles, artists or author names and no timing or pitch information. The automatic timing uses it to split the
-words of the lyrics into syllables: the Python package and the Windows binary contain an identical copy as
+words of the lyrics into syllables: the Python package and the binaries contain an identical copy as
 `ultrastar_pitch/binaries/syllable_dict.json` (the development scripts use `dev/data/syllable_dict.json`).
 
 ## Pyphen and its hyphenation dictionaries
@@ -85,8 +85,8 @@ Source: https://github.com/Kozea/Pyphen
 
 The automatic timing splits the words that are neither in the syllable dictionary nor pre-hyphenated with Pyphen and
 its hyphenation dictionaries (English `hyph_en_US.dic`, German `hyph_de_DE.dic`). The Python package depends on the
-`pyphen` package from PyPI (installed by pip); the Windows binary contains an unmodified copy of it with its
-dictionaries.
+`pyphen` package from PyPI (installed by pip). The binaries for Windows and Linux contain an unmodified copy of its code
+and only these two of its dictionaries, unmodified and with their license texts (up to version 2.1.0 all of them).
 
 - Pyphen is available under the GNU GPL 2.0 or later, the GNU LGPL 2.1 or later or the Mozilla Public License 1.1, at
   your choice; ultrastar_pitch uses it under the MPL 1.1 (https://www.mozilla.org/MPL/1.1/).
@@ -102,7 +102,7 @@ dictionaries.
 The CTC acoustic model of the automatic timing (`ctc_lyrics_2026_12_14.onnx` with the sidecar
 `ctc_lyrics_2026_12_14.onnx.json`, published as an optional model in the pre-release `models-v3` together with the
 text of the Apache License 2.0; the application downloads it with `--download-models`; its first version
-`ctc_lyrics.onnx` is in the pre-release `models-v2`; the repository, the Python package and the Windows binary do not
+`ctc_lyrics.onnx` is in the pre-release `models-v2`; the repository, the Python package and the binaries do not
 contain them) is an own fine-tuning, under the MIT license of ultrastar_pitch, of these models:
 
 - oliverguhr/wav2vec2-base-german-cv9 (https://huggingface.co/oliverguhr/wav2vec2-base-german-cv9, revision

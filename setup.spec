@@ -29,6 +29,10 @@ TIMING_FILES = (
     "onset_reranker_2026_12_13.npz",
     "syllable_dict.json",
 )
+# the hyphenation dictionaries lyrics.py uses, with their license texts; pyphen has more than 40 others, some of them
+# under the GPL
+HYPH_DIR = "pyphen/dictionaries/"
+HYPH_FILES = ("hyph_en_US.dic", "README_hyph_en_US.txt", "hyph_de_DE.dic", "README_hyph_de.txt")
 # the window icon (gui.py): icon.ico on Windows, icon.png on the other systems
 ICON_BIN = "icon.ico" if WINDOWS else "icon.png"
 BIN_DIR = os.path.join("ultrastar_pitch", "binaries")
@@ -37,13 +41,17 @@ a = Analysis(
     [MODULE],
     pathex=[os.getcwd()],
     binaries=[],
-    datas=collect_data_files("pyphen"),     # the hyphenation dictionaries of pyphen
+    datas=collect_data_files("pyphen"),     # the hyphenation dictionaries of pyphen, reduced to HYPH_FILES below
     hiddenimports=[],
     hookspath=[],
     runtime_hooks=[],
     excludes=[],
     noarchive=False,
 )
+
+# after the analysis, because the pyphen hook of PyInstaller collects the dictionaries of all languages again
+a.datas = [entry for entry in a.datas
+           if not entry[0].replace("\\", "/").startswith(HYPH_DIR) or os.path.basename(entry[0]) in HYPH_FILES]
 
 pyz = PYZ(a.pure, a.zipped_data)
 

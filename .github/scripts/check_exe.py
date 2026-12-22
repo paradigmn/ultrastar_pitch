@@ -15,7 +15,8 @@ check with the interpreter that built it, on the same system. Checks:
 - ffmpeg and the model and data files that setup.spec adds, byte-identical to the files they were built from (in a
   folder ffmpeg must also be executable),
 - the CPU package of onnxruntime in the expected version (no CUDA or TensorRT provider),
-- the pyphen hyphenation dictionaries of English and German,
+- the pyphen hyphenation dictionaries of English and German with their license texts, and no others (some are under the
+  GPL),
 - Tcl/Tk for the GUI: the script folders _tcl_data and _tk_data (Tcl/Tk 8.6; Tcl/Tk 9 on Linux), or Tcl and Tk DLLs
   that carry their script library as embedded zip archive (Tcl/Tk 9 on Windows, e.g. tcl90.dll and tcl9tk90.dll of
   Python 3.14).
@@ -41,6 +42,8 @@ WINDOWS = sys.platform == "win32"
 PYTHON_LIB = ("python{0}{1}.dll" if WINDOWS else "libpython{0}.{1}.so.1.0").format(*sys.version_info[:2])
 FFMPEG = "ffmpeg.exe" if WINDOWS else "ffmpeg"
 ORT_LIB = r"^onnxruntime/capi/onnxruntime\.dll$" if WINDOWS else r"^onnxruntime/capi/onnxruntime_pybind11_state\.[^/]+\.so$"
+HYPH_DIR = "pyphen/dictionaries/"
+HYPH_FILES = {"hyph_en_US.dic", "README_hyph_en_US.txt", "hyph_de_DE.dic", "README_hyph_de.txt"}
 
 
 def spec_files():
@@ -160,8 +163,10 @@ def main():
           "onnxruntime package is the CPU build")
     check(args.onnxruntime.encode() in info, "onnxruntime version " + args.onnxruntime)
 
-    for language in ("en_US", "de_DE"):
-        check("pyphen/dictionaries/hyph_{0}.dic".format(language) in entries, "pyphen dictionary " + language)
+    hyph = {name[len(HYPH_DIR):] for name in entries if name.startswith(HYPH_DIR)}
+    check(hyph >= HYPH_FILES, "pyphen dictionaries of English and German with their license texts")
+    check(hyph <= HYPH_FILES, "no other files of the pyphen dictionaries"
+          + (": " + ", ".join(sorted(hyph - HYPH_FILES)) if hyph - HYPH_FILES else ""))
     check(*tcl_tk(build))
 
     print("{0}: {1:.1f} MB, {2} entries".format(args.build, build.size / 1e6, len(entries)))
