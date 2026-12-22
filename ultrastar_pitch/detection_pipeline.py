@@ -298,6 +298,11 @@ class DetectionPipeline:
             self._rmvpe_path = path
         return self._rmvpe
 
+    def release_models(self) -> None:
+        """ drop the separation model and RMVPE to free their (graphics) memory; they are loaded again on demand """
+        self._separator = self._separator_path = None
+        self._rmvpe = self._rmvpe_path = None
+
     def _get_context_model(self) -> Optional[context_model_mod.ContextModel]:
         """ the note context network or None (disabled, not a frame model, or the file is missing) """
         if not self.use_context_model or not self.pitch_classifier.frame_based:
@@ -470,9 +475,16 @@ class DetectionPipeline:
         if use_vocals:
             if given_vocals:
                 vocals, source = np.asarray(audio[1]), "separated"
+            elif parser.has_vocal_audio():
+                vocals = parser.load_audio(sample_rate, progress=progress, use_vocals_file=True)
+                source = parser.audio_source
             else:
-                separator = None if parser.has_vocal_audio() else self._get_separator()
-                vocals = parser.load_audio(sample_rate, separator=separator, progress=progress, use_vocals_file=True)
+                # RMVPE and the separation model one after the other: together they need about 4 GB of graphics memory
+                rmvpe = None
+                self.release_models()
+                vocals = parser.load_audio(sample_rate, separator=self._get_separator(), progress=progress,
+                                           use_vocals_file=True)
+                self.release_models()
                 source = parser.audio_source
             if source in ("#VOCALS", "vocals.wav", "separated"):
                 logger.info("vocals from %s", source)

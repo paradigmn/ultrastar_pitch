@@ -96,7 +96,8 @@ def header_lines(artist: str, title: str, language: str, audio_name: str) -> Lis
 
 
 class TimingPipeline:
-    """ lyrics + audio -> note file; the models are loaded on first use and kept for the next song """
+    """ lyrics + audio -> note file. Only one model is in memory at a time: it is loaded for its step and dropped when
+        the next one is loaded (all of them together need more than 8 GB of graphics memory) """
 
     def __init__(self, ctc_model: Optional[str] = None, vocal_model: Optional[str] = None,
                  rmvpe_model: Optional[str] = None, gpu: Optional[bool] = None, use_reranker: bool = True,
@@ -125,8 +126,12 @@ class TimingPipeline:
         return ["CUDAExecutionProvider", "CPUExecutionProvider"] if gpu else ["CPUExecutionProvider"]
 
     def _model(self, name: str, gpu: Optional[bool] = None):
-        gpu = self.gpu if gpu is None else gpu
+        """ the model of a step, loaded on demand; the model of the step before is dropped first. A model that failed on
+            the GPU (_run) is loaded on the CPU from then on """
+        if gpu is None:
+            gpu = self.gpu and name not in self.cpu_fallbacks
         if name not in self._models:
+            self._models.clear()
             if name == "separator":
                 self._models[name] = VocalSeparator(self.vocal_model, num_threads=self.num_threads,
                                                     providers=None if gpu else ["CPUExecutionProvider"])
@@ -194,6 +199,8 @@ class TimingPipeline:
             file, #MP3 names the audio file). With detection_pipeline the pitches come from the pitch detection
             on the mix and the vocals (step 5), else they are the RMVPE medians of the notes """
         say = status or (lambda text: None)
+        if detection_pipeline is not None:
+            detection_pipeline.release_models()     # an earlier song may have loaded them (window)
         result, mix, vocals = self.analyse(audio_path, lyrics_text, language, progress=progress, status=status)
         text = render_note_file(header_lines(artist, title, language, os.path.basename(audio_path)),
                                 result.beat_ms, result.gap_ms, result.notes)
@@ -206,6 +213,7 @@ class TimingPipeline:
                 _copy_atomic(timed, output)
             else:
                 say("pitches")
+                self._models.clear()                # the pitch detection loads its own models
                 detection_pipeline.transform(timed, output, postproc, use_vocals=True, audio=(mix, vocals))
         return result
 
