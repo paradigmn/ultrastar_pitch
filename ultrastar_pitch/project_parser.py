@@ -23,6 +23,7 @@ import logging
 import math
 import os
 import re
+import stat
 import subprocess
 import sys
 import tempfile
@@ -42,8 +43,43 @@ VOCALS_FILE_NAME = "vocals.wav"
 
 
 # --------------------------------------------------------------------------- #
+# permissions of written files
+# --------------------------------------------------------------------------- #
+
+def _read_umask() -> int:
+    """ the umask of the process: /proc/self/status on linux, else os.umask (set and restored at once) """
+    try:
+        with open("/proc/self/status", encoding="ascii") as status:
+            for line in status:
+                if line.startswith("Umask:"):
+                    return int(line.split()[1], 8)
+    except (OSError, ValueError, IndexError):
+        pass
+    mask = os.umask(0o022)
+    os.umask(mask)
+    return mask
+
+
+# read once at import, before any worker thread writes a file
+_UMASK = _read_umask() if os.name == "posix" else 0
+
+
+def set_output_mode(tmp_path: str, target: str) -> None:
+    """ give a temporary file of tempfile.mkstemp (mode 0600) the mode its target should get before os.replace: the
+        mode of the file it replaces, else the mode of a new file (0666 minus the umask). Nothing on windows """
+    if os.name != "posix":
+        return
+    try:
+        mode = stat.S_IMODE(os.stat(target).st_mode)
+    except OSError:
+        mode = 0o666 & ~_UMASK
+    os.chmod(tmp_path, mode)
+
+
+# --------------------------------------------------------------------------- #
 # exceptions
 # --------------------------------------------------------------------------- #
+
 class ProjectParserError(Exception):
     """ base class of all errors raised by the project parser """
 
@@ -530,6 +566,7 @@ class ProjectParser:
             )
             with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as file:
                 file.writelines(lines)
+            set_output_mode(tmp_path, note_file)
             os.replace(tmp_path, note_file)
             tmp_path = None
         except OSError as err:

@@ -33,7 +33,7 @@ from .model_files import CTC_MODEL_ENV_VAR, CTC_MODEL_FILE_NAME, find_model
 from .note_timing import (estimate_grid, make_notes, note_kinds, pause_convention, rap_song, refine_segments,
                           render_note_file)
 from .onset_reranker import Reranker
-from .project_parser import ProjectParser
+from .project_parser import ProjectParser, set_output_mode
 from .vocal_separator import VocalSeparator, default_model_path as default_vocal_path
 
 logger = logging.getLogger(__name__)
@@ -216,6 +216,7 @@ def _copy_atomic(src: str, dst: str) -> None:
     try:
         with os.fdopen(fd, "wb") as out, open(src, "rb") as inp:
             out.write(inp.read())
+        set_output_mode(tmp, dst)
         os.replace(tmp, dst)
         tmp = None
     finally:
