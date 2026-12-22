@@ -118,8 +118,13 @@ Open CMD/PowerShell and type:
 On windows (x64) and linux (x86_64) the Python package uses ONNX Runtime with GPU support
 (`onnxruntime-gpu`) by default; on all other systems (for example macOS or ARM) it installs
 the CPU package `onnxruntime`. Install a compatible NVIDIA driver and CUDA/cuDNN runtime for
-GPU inference. CPU-only installations can replace `onnxruntime-gpu` with `onnxruntime` in a
-local environment if needed.
+GPU inference (3.5 GB of free graphics memory are enough; the automatic timing of version 2.1.0
+needs more than 8 GB). CPU-only installations can replace `onnxruntime-gpu` with `onnxruntime`
+in a local environment if needed.
+
+The telemetry of ONNX Runtime is on by default in its official builds. Versions after 2.1.0 switch
+it off: they set the environment variable `ORT_DISABLE_TELEMETRY=1`, unless you have set it yourself.
+With version 2.1.0 you can set it by hand.
 
 The command-line mode does not require Tkinter. For the optional graphical interface,
 install Tkinter on Ubuntu with:
@@ -130,7 +135,7 @@ Open a terminal and type:
 `uv tool install ultrastar-pitch`
   
 ## flags
-Command line options for nono graphical execution:  
+Command line options for non-graphical execution:  
   
 | flag | description                           |
 |------|---------------------------------------|
@@ -219,13 +224,13 @@ The software consists of various modules:
 | note_timing             | notes, melisma, pauses, tempo grid, note kinds, line breaks |
 | TimingPipeline          | lyrics + audio -> complete note file                       |
   
-Each modules can be used in your own project. Just import them like this:  
+Each module can be used in your own project. Just import it like this:  
 `from ultrastar_pitch import module`  
   
 ### changelog
 | version | changelog                                                                             |
 |---------|---------------------------------------------------------------------------------------|
-| next    | written note files get the usual permissions on linux and macOS (those of the file they replace, else the umask default) instead of 0600 |
+| next    | automatic timing and vocal separation on smaller graphics cards: the models are loaded one after the other, 3.5 GB of free graphics memory are enough (with 8 GB or less the automatic timing of 2.1.0 stopped at the last step without a note file); the telemetry of ONNX Runtime is switched off; the binaries contain only the hyphenation dictionaries the tool uses (English and German); written note files get the usual permissions on linux and macOS (those of the file they replace, else the umask default) instead of 0600 |
 | 2.1.0   | automatic timing: complete note files from audio and lyrics (`--lyrics`, gui "Create from lyrics..."); pitch model pitchnet_2026_12_12 and note context network trained without the notes whose labels four other votes contradict; vocal separation without the STFT in the model file (91 MB) and with chunks that overlap by 0.16 s (about a quarter faster); new downloads in the pre-release models-v3; linux binary (AppImage); the binaries contain an audio-only FFmpeg 9.0.3 (LGPL); gui layout that adapts to the system fonts; old model files are deleted on request (gui, `--remove-old-models`); python 3.10 or newer; the CPU package of onnxruntime where no GPU package exists (e.g. macOS) |
 | 2.0.0   | new pitch model pitchnet_2026_11_13 (per frame, tuning corrected) and note context network (197 test songs 78.8 % -> 83.8 % of the notes exact), note file format v1/v2, optional RMVPE ensemble and vocal separation, timing check, repetition pooling and soft key prior, note file checks and fixes (rules of ultrastar-scripts) also without the pitch detection for whole folders, pitches keep their octave, evaluation scripts in dev/ |
 | 1.0.1   | fixed encoding issues and enforce python version                                      |
@@ -253,12 +258,12 @@ Each modules can be used in your own project. Just import them like this:
 | 0.10    | first running implementation                                                          |
 
 ### credits
-The line break rules, the whitespace fix and the style checks of `note_hygiene` are adapted from [ultrastar-scripts](https://github.com/barbeque-squared/ultrastar-scripts) by barbeque-squared, used under the MIT license (see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)). Thanks for sharing them!
+The line break rules, the whitespace fix and the style checks of `note_hygiene` are adapted from [ultrastar-scripts](https://github.com/barbeque-squared/ultrastar-scripts) by barbeque-squared, used under the MIT license (see [THIRD_PARTY_NOTICES.md](https://github.com/paradigmn/ultrastar_pitch/blob/master/THIRD_PARTY_NOTICES.md)). Thanks for sharing them!
 The automatic timing splits unknown words with [Pyphen](https://github.com/Kozea/Pyphen) and its hyphenation
 dictionaries, and its lyrics alignment model is a fine-tuning of
 [oliverguhr/wav2vec2-base-german-cv9](https://huggingface.co/oliverguhr/wav2vec2-base-german-cv9) (MIT), itself a
 fine-tuning of [facebook/wav2vec2-base](https://huggingface.co/facebook/wav2vec2-base) (Apache 2.0); licenses in
-[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+[THIRD_PARTY_NOTICES.md](https://github.com/paradigmn/ultrastar_pitch/blob/master/THIRD_PARTY_NOTICES.md).
 
 ### todo
 * automatic timing for more languages (the alignment model reads Latin letters; the syllable dictionary and the
