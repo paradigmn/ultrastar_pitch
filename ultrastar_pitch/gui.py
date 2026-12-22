@@ -20,7 +20,8 @@ import logging
 from .detection_pipeline import DetectionPipeline, check_note_file
 from .vocal_separator import default_model_path
 from .rmvpe import default_model_path as default_rmvpe_path
-from .model_download import MODELS, download_models
+from .model_download import MODELS, describe_obsolete, download_models, obsolete_files, remove_files
+from .model_files import user_model_dir
 from . import note_hygiene
 
 # The windows use the grid layout: the cells take the sizes of the texts in the fonts of the system, which differ
@@ -205,7 +206,7 @@ class Gui(tk.Frame):
         def work():
             try:
                 paths = download_models(sorted(MODELS), progress=progress)
-                self._events.put(("downloaded", paths))
+                self._events.put(("downloaded", (paths, obsolete_files())))
             except Exception as err:  # reported in the gui thread
                 self._events.put(("error", err))
 
@@ -297,6 +298,7 @@ class Gui(tk.Frame):
                     self.rmvpe_txt.insert(0, default_rmvpe_path() or "")
                     self.model_txt.delete(0, tk.END)
                     self.model_txt.insert(0, default_model_path() or "")
+                    self._offer_removal(payload[1])
                     return
                 elif kind == "done":
                     timing = self.detection_pipeline.last_timing
@@ -316,6 +318,27 @@ class Gui(tk.Frame):
         except queue.Empty:
             pass
         self.root.after(100, self._poll_events)
+
+    def _offer_removal(self, files):
+        """ after a download: ask whether the model files that this version no longer needs (files of earlier
+            versions, interrupted downloads) are deleted; the default answer is no """
+        if not files:
+            return
+        lines, note = describe_obsolete(files)
+        detail = "\n".join("- " + line for line in lines)
+        if note:
+            detail += "\n\nNote: " + note + "."
+        detail += "\n\nFolder: " + user_model_dir()
+        if not messagebox.askyesno("Old model files", "Delete the model files that this version no longer needs?",
+                                   detail=detail, default=messagebox.NO):
+            return
+        failures = remove_files([path for path, _ in files])
+        failed = {path for path, _ in failures}
+        freed = sum(size for path, size in files if path not in failed)
+        self.done_lbl.configure(text="models downloaded, old files deleted ({0:.0f} MB freed)".format(freed / 1e6))
+        if failures:
+            messagebox.showwarning("Old model files", "Could not delete:\n" + "\n".join(
+                "- {0}: {1}".format(path, error) for path, error in failures))
 
     def _show_report(self, timing):
         """ warnings of the timing check and the note file hygiene, style hints and fixes """

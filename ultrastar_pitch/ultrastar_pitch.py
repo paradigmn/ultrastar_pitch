@@ -24,7 +24,14 @@ from .detection_pipeline import DetectionPipeline, check_note_file, find_note_fi
 from .pitch_utils import prediction_score
 from .vocal_separator import MODEL_ENV_VAR, default_model_path
 from .rmvpe import RMVPE_MODEL_ENV_VAR, default_model_path as default_rmvpe_path
-from .model_download import MODELS, ModelDownloadError, download_models
+from .model_download import (
+    MODELS,
+    ModelDownloadError,
+    describe_obsolete,
+    download_models,
+    obsolete_files,
+    remove_files,
+)
 from .model_files import CTC_MODEL_ENV_VAR, user_model_dir
 from . import note_hygiene
 
@@ -35,6 +42,37 @@ def fix_list(text: str) -> tuple:
         return note_hygiene.parse_fixes(text)
     except ValueError as err:
         raise argparse.ArgumentTypeError(str(err))
+
+
+def remove_old_models() -> int:
+    """ --remove-old-models: list the model files no model of this version needs and delete them after a
+        question; without an answer (end of input, no console) nothing is deleted """
+    folder = user_model_dir()
+    files = obsolete_files()
+    if not files:
+        print("no old model files in " + folder)
+        return 0
+    lines, note = describe_obsolete(files)
+    print("old model files in {0}, no longer needed by this version:".format(folder))
+    for line in lines:
+        print("  " + line)
+    if note:
+        print("note: " + note)
+    try:
+        reply = input("delete these files? [y/N] ")
+    except (EOFError, OSError, RuntimeError):
+        print()
+        reply = ""
+    if reply.strip().lower() not in ("y", "yes"):
+        print("nothing deleted")
+        return 0
+    failures = remove_files([path for path, _ in files])
+    failed = {path for path, _ in failures}
+    freed = sum(size for path, size in files if path not in failed)
+    print("deleted {0} file(s), {1:.0f} MB freed".format(len(files) - len(failures), freed / 1e6))
+    for path, error in failures:
+        print("error: {0} could not be deleted: {1}".format(path, error))
+    return 1 if failures else 0
 
 
 def check_only(args, parser: argparse.ArgumentParser) -> int:
@@ -292,6 +330,13 @@ def main():
         help="download the optional models (rmvpe, vocals, lyrics or all) into the user data folder and exit",
     )
     parser.add_argument(
+        "--remove-old-models",
+        default=False,
+        action="store_true",
+        help="list the model files in the user data folder that this version no longer needs (files of earlier "
+        "versions, interrupted downloads), delete them after a question and exit",
+    )
+    parser.add_argument(
         "-g",
         "--gui",
         default=False,
@@ -332,7 +377,15 @@ def main():
         except ModelDownloadError as err:
             print()
             sys.exit("error: {0}".format(err))
+        if args.remove_old_models:
+            sys.exit(remove_old_models())
+        old = obsolete_files()
+        if old:
+            print("note: {0} old model file(s) ({1:.0f} MB) are no longer needed, see --remove-old-models".format(
+                len(old), sum(size for _, size in old) / 1e6))
         return
+    if args.remove_old_models:
+        sys.exit(remove_old_models())
     if args.check_only:
         if args.lyrics:
             parser.error("--check-only and --lyrics can't be combined")

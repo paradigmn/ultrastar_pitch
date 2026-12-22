@@ -17,16 +17,30 @@ htdemucs_vocals_fp16.onnx (models-v1) without the STFT, which vocal_separator.py
 checksums: ultrastar_pitch 2.0.0 downloads the float32 file htdemucs_vocals.onnx, later 2.0 versions
 htdemucs_vocals_fp16.onnx saved as htdemucs_vocals.onnx. An installed htdemucs_vocals.onnx is still used
 when the new file is missing.
+
+Files of earlier versions are never deleted on their own: obsolete_files lists the ones the current models
+replace (and leftovers of interrupted downloads), the GUI and --remove-old-models delete them after a question.
 """
 
 import hashlib
 import logging
 import os
+import re
 import tempfile
+import time
 import urllib.request
 from typing import Callable, Dict, List, NamedTuple, Optional, Tuple
 
-from .model_files import CTC_MODEL_FILE_NAME, RMVPE_MODEL_FILE_NAME, VOCAL_MODEL_FILE_NAME, user_model_dir
+from .model_files import (
+    CTC_MODEL_ENV_VAR,
+    CTC_MODEL_FILE_NAME,
+    RMVPE_MODEL_ENV_VAR,
+    RMVPE_MODEL_FILE_NAME,
+    VOCAL_MODEL_ENV_VAR,
+    VOCAL_MODEL_FILE_NAME,
+    VOCAL_MODEL_FILE_NAME_V1,
+    user_model_dir,
+)
 from .version import __version__
 
 logger = logging.getLogger(__name__)
@@ -169,3 +183,77 @@ def download_models(
 ) -> List[str]:
     """ download several models, see download_model """
     return [download_model(name, target_dir, progress) for name in names]
+
+
+# files that earlier versions downloaded into the user data folder, with the model whose current files replace
+# them: such a file is obsolete once that model is installed in the same folder. ultrastar_pitch 2.0.0 still uses
+# htdemucs_vocals.onnx (and downloads it again when it is missing).
+REPLACED_FILES: Tuple[Tuple[str, str], ...] = ((VOCAL_MODEL_FILE_NAME_V1, "vocals"),)
+OLD_VERSION_NOTE = "ultrastar_pitch 2.0.0 still uses {0} (it would download it again)".format(VOCAL_MODEL_FILE_NAME_V1)
+# a leftover <file name>.<random>.part of an interrupted download counts as obsolete after this time; a running
+# download keeps its file
+PART_FILE_MIN_AGE_S = 3600.0
+
+
+def _downloaded_names() -> List[str]:
+    """ names of all files this and earlier versions download """
+    names = {model.file_name for files in MODELS.values() for model in files}
+    names.update(name for name, _ in REPLACED_FILES)
+    names.add(RMVPE_MODEL_FILE_NAME)
+    return sorted(names)
+
+
+def obsolete_files(target_dir: Optional[str] = None, now: Optional[float] = None) -> List[Tuple[str, int]]:
+    """ (path, size) of the files in the user data folder that no model of this version needs: files of earlier
+        versions whose replacement is installed (REPLACED_FILES), and leftovers of interrupted downloads older than
+        PART_FILE_MIN_AGE_S. Nothing else is listed: no other file of the folder, no file outside it and no file
+        that the environment variable of a model points to """
+    target_dir = target_dir or user_model_dir()
+    if not os.path.isdir(target_dir):
+        return []
+    in_use = {
+        os.path.normcase(os.path.realpath(os.environ[var]))
+        for var in (VOCAL_MODEL_ENV_VAR, RMVPE_MODEL_ENV_VAR, CTC_MODEL_ENV_VAR)
+        if os.environ.get(var)
+    }
+    now = time.time() if now is None else now
+    names = [
+        name for name, model in REPLACED_FILES
+        if os.path.isfile(os.path.join(target_dir, name)) and is_installed(model, target_dir)
+    ]
+    known = "|".join(map(re.escape, _downloaded_names()))
+    part_file = re.compile(r"^(?:{0})\.[A-Za-z0-9_]+\.part$".format(known))
+    for name in sorted(os.listdir(target_dir)):
+        path = os.path.join(target_dir, name)
+        if part_file.match(name) and os.path.isfile(path) and now - os.path.getmtime(path) >= PART_FILE_MIN_AGE_S:
+            names.append(name)
+    files = []
+    for name in names:
+        path = os.path.join(target_dir, name)
+        if os.path.normcase(os.path.realpath(path)) not in in_use:
+            files.append((path, os.path.getsize(path)))
+    return files
+
+
+def describe_obsolete(files: List[Tuple[str, int]]) -> Tuple[List[str], Optional[str]]:
+    """ one line per file of obsolete_files, and OLD_VERSION_NOTE if htdemucs_vocals.onnx is among them """
+    lines = []
+    for path, size in files:
+        name = os.path.basename(path)
+        kind = ", interrupted download" if name.endswith(".part") else ""
+        megabytes = "{0:.0f} MB".format(size / 1e6) if size >= 5e5 else "< 1 MB"
+        lines.append("{0} ({1}{2})".format(name, megabytes, kind))
+    old_version = any(os.path.basename(path) == VOCAL_MODEL_FILE_NAME_V1 for path, _ in files)
+    return lines, OLD_VERSION_NOTE if old_version else None
+
+
+def remove_files(paths: List[str]) -> List[Tuple[str, str]]:
+    """ delete the files (from obsolete_files) and return the failures as (path, error) """
+    failures = []
+    for path in paths:
+        try:
+            os.remove(path)
+            logger.info("removed %s", path)
+        except OSError as err:
+            failures.append((path, str(err)))
+    return failures

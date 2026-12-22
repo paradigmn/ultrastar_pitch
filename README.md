@@ -49,6 +49,13 @@ in a `models/` folder next to the sources; the path can also be given with `--rm
   alignment model of the automatic timing (below), a [wav2vec 2.0](https://huggingface.co/facebook/wav2vec2-base)
   model fine-tuned for sung lyrics (English, German and other languages in Latin letters).
 
+The downloads stay in the user data folder until they are deleted (it is not a temporary folder). Files of earlier
+versions are not deleted automatically: after a download, the gui lists the files this version no longer needs
+(`htdemucs_vocals.onnx` of version 2.0.0, which the new vocal model replaces, and leftovers of interrupted
+downloads) and deletes them only if you agree; on the command line `ultrastar-pitch --remove-old-models` does the
+same. Version 2.0.0 still uses `htdemucs_vocals.onnx` and downloads it again if it is missing. To remove all models,
+delete the folder.
+
 ### automatic timing (new note files)
 Besides the pitches of an existing note file, the tool can write a complete note file from an audio file and its
 lyrics:  
@@ -142,6 +149,7 @@ Command line options for nono graphical execution:
 | --fix | fix the output file: structure, linebreaks, whitespace (comma separated) or all |
 | --lint | also report style hints (ultrastar-scripts conventions, missing headers and files) |
 | --download-models | download the optional models (rmvpe, vocals, lyrics or all) and exit |
+| --remove-old-models | list the model files this version no longer needs, delete them after a question and exit |
 | --lyrics | automatic timing: write a note file for the audio file (first argument) and these lyrics |
 | --language | with --lyrics: language of the lyrics (en, de) |
 | --artist, --title | with --lyrics: #ARTIST and #TITLE (default: from the file name "Artist - Title") |
