@@ -1,0 +1,58 @@
+#TITLE:Test Song
+#ARTIST:Test Artist
+#LANGUAGE:English
+#MP3:song.mp3
+#BPM:480.2401
+#GAP:1973
+R 1 6 0 Mor
+R 9 6 0 ning
+R 17 6 2  light
+R 25 6 4  is
+R 33 6 5  on
+R 41 6 4  the
+R 49 14 2  hill
+- 73
+R 89 6 0 No
+R 97 6 0 bod
+R 105 6 2 y
+R 113 6 4  is
+R 121 6 5  a
+R 129 6 7 wake
+R 137 6 5  but
+R 145 14 4  me
+- 169
+R 185 6 0 Pa
+R 193 6 0 per
+R 201 6 2  boats
+R 209 6 4  are
+R 217 6 5  sail
+R 225 6 4 ing
+R 233 14 2  still
+- 257
+R 273 6 5 Down
+R 281 6 4  the
+R 289 6 2  ri
+R 297 6 0 ver
+R 305 6 2  to
+R 313 6 4  the
+R 321 14 0  sea
+- 345
+R 361 6 7 Car
+R 369 6 7 ry
+R 377 6 9  me
+R 385 6 7  o
+R 393 6 5 ver
+R 401 6 7  car
+R 409 6 7 ry
+R 417 6 9  me
+R 425 14 5  home
+- 449
+: 465 6 4 Se
+: 473 7 4 ven
+: 481 7 5  more
+: 489 7 7  brid
+: 497 7 5 ges
+: 505 7 4  made
+: 513 6 2  of
+: 521 15 0  stone
+E

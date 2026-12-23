@@ -1,0 +1,18 @@
+#TITLE:Test Song
+#ARTIST:Test Artist
+#MP3:song.mp3
+#BPM:300
+#GAP:0
+: 0 4 0 Hel
+: 4 4 2 lo
+: 8 4 4  world
+- 12
+: 13 2 0 a
+: 15 4 0 b
+- 27
+: 30 2 0 c
+* 40 4 0 d
+F 50 10 0 free
+- 80
+: 100 4 0 last
+E

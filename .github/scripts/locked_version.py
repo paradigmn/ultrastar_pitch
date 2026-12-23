@@ -8,14 +8,18 @@
 
     python .github/scripts/locked_version.py uv.lock onnxruntime-gpu
 
-The builds install the CPU package onnxruntime in the version uv.lock pins for onnxruntime-gpu. Needs the
-packaging module (installed with pyinstaller).
+The builds and the tests install the CPU package onnxruntime in the version uv.lock pins for onnxruntime-gpu. Needs
+the packaging module (installed with pyinstaller and with pytest), with Python 3.10 also tomli (installed with pytest).
 """
 
 import sys
-import tomllib
 
 from packaging.markers import Marker
+
+try:
+    import tomllib
+except ImportError:                 # Python 3.10
+    import tomli as tomllib
 
 
 def locked_versions(lock_path, package):

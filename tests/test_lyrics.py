@@ -1,0 +1,128 @@
+"""lyrics -> syllables (lyrics.py)"""
+
+import pytest
+
+from ultrastar_pitch.lyrics import clean_lyrics, dict_split, expand_numbers, read_lyrics_file, syllables
+
+
+def split(text, language="en", **options):
+    """the syllables as text: "-" between the syllables of a word, "/" between the lines"""
+    out = ""
+    last = None
+    for s in syllables(text, language, **options):
+        out += ("" if last is None else "/" if s["line"] != last else " " if s["word_start"] else "-") + s["text"]
+        last = s["line"]
+    return out
+
+
+@pytest.mark.parametrize("text, language, expected", [
+    ("Morning light is on the hill", "en", "Mor-ning light is on the hill"),
+    ("Okay, everybody!", "en", "O-kay, eve-ry-bo-dy!"),
+    ("Über den Dächern wird es hell", "de", "Ü-ber den Dä-chern wird es hell"),
+    ("Lie-be und to-ge-ther", "de", "Lie-be und to-ge-ther"),             # written with its split
+    ("one\n\n  two  \n\nthree", "en", "one/two/three"),                   # empty lines do not count
+])
+def test_syllables(text, language, expected):
+    assert split(text, language) == expected
+
+
+@pytest.mark.parametrize("text, language, expected", [
+    ("ammonia-scented baby-doll", "en", "am-mo-nia-scent-ed ba-by-doll"),
+    ("Krabben-Burger-Fest", "de", "Krab-ben-Bur-ger-Fest"),
+    ("to-geth-er T-shirt rock-'n'-roll", "en", "to-geth-er T-shirt rock-'n'-roll"),     # these are its syllables
+    ("Mer-ry e-very-one, o-vens", "en", "Mer-ry e-very-one, o-vens"),
+    ("Dei-ne Lie-be ge-lang-weilt", "de", "Dei-ne Lie-be ge-lang-weilt"),
+])
+def test_the_words_in_a_compound(text, language, expected):
+    assert split(text, language, split_compounds=True) == expected
+    assert split(text, language) == text
+
+
+def test_syllables_of_a_note_file():
+    assert split("Hel-lo 99 worl-ds", mode="hyph") == "Hel-lo 99 worl-ds"
+    with pytest.raises(ValueError):
+        syllables("a", "en", mode="other")
+
+
+@pytest.mark.parametrize("line, language, expected", [
+    ("99 red kites", "en", "ninety nine red kites"),
+    ("in 1999 and 2012", "en", "in nineteen ninety nine and twenty twelve"),
+    ("the 1st and the 22nd", "en", "the first and the twenty second"),
+    ("1,250 miles, 50%", "en", "one thousand two hundred fifty miles, fifty percent"),
+    ("24/7 on 4.5", "en", "twenty four seven on four point five"),
+    ("agent 007", "en", "agent zero zero seven"),
+    ("v1 4ever", "en", "v1 4ever"),
+    ("21 Tage, 1999", "de", "einundzwanzig Tage, neunzehnhundertneunundneunzig"),
+    ("1 Mann, 2.000 Mark", "de", "ein Mann, zweitausend Mark"),
+    ("99 globos", "es", "99 globos"),
+])
+def test_numbers(line, language, expected):
+    assert expand_numbers(line, language) == expected
+
+
+LYRICS = """[ti:Paper boats]
+[00:12.10]Paper boats are sailing still
+[00:15.00]Down the river - to the sea & me \u266a
+
+[Chorus: Somebody]
+Carry me over (x2)
+Carry me home
+
+[Verse 2]
+Seven more bridges
+
+[Chorus x2]
+
+{0}
+"""
+
+
+@pytest.mark.parametrize("last, lines", [
+    ("", []),
+    ("[Chorus]\nCarry me home", ["Carry me home"]),                         # its text stands below the label
+    ("[Chorus]\n\nCarry me over\nand on", ["Carry me over", "and on"]),    # ... or after an empty line
+    ("[Chorus]\n\nBy the sea", ["Carry me over"] * 2 + ["Carry me home", "By the sea"]),
+    ("Refrain: By the sea\n(2x)", ["By the sea"] * 2),
+    ("By the sea\nAnd on\nx3", ["By the sea", "And on"] * 3),
+    ("[Verse 2]", ["Seven more bridges"]),
+    ("[Verse]\n[Verse 3]\n[Bridge]\n[Guitar solo]\nInstrumental", []),    # no text to repeat
+])
+def test_lyrics_from_the_web(last, lines):
+    chorus = ["Carry me over"] * 2 + ["Carry me home"]
+    start = ["Paper boats are sailing still", "Down the river to the sea and me"] + chorus + ["Seven more bridges"]
+    result = clean_lyrics(LYRICS.replace("{0}", last), "en")
+    assert result.text.splitlines() == start + chorus * 2 + lines
+
+
+def test_changes_of_the_lyrics_are_counted():
+    result = clean_lyrics(LYRICS.replace("{0}", "[Outro]"), "en")
+    assert (result.labels, result.written_out) == (5, 7)            # the tag and four labels; 12 lines from 5
+    plain = "Paper boats\nare sailing still\n"
+    assert clean_lyrics(plain + "\n\n") == (plain, 0, 0) and clean_lyrics("") == ("", 0, 0)
+
+
+@pytest.mark.parametrize("line, expected", [
+    ("Chorus", ""), ("(Repeat Chorus)", ""), ("2. Strophe", ""), ("Verse 1:", ""), ("Pre-Chorus (2x)", ""), ("Solo:", ""),
+    ("[Guitar Solo]", ""), ("[Verse 1 - Somebody]", ""), ("[offset:100]", ""), ("[]", ""), ("- -", ""),
+    ("<00:12.30>Hello <00:13.10>there", "Hello there"), ("wait ... what ?", "wait... what?"),
+    ("Du & ich", "Du und ich"), ("la la x2", "la la|la la"), ("(3 times) la la", "la la|la la|la la"),
+    # sung lines that look similar
+    ("Break", "Break"), ("Solo", "Solo"), ("Refrain from that", "Refrain from that"), ("My chorus", "My chorus"),
+    ("(la la la)", "(la la la)"), ("[could be wrong, could be wrong]", "[could be wrong, could be wrong]"),
+    ("{ wieder da }", "wieder da"), ("Mit dem X5", "Mit dem X5"),
+    ("Das hab ich 10 mal", "Das hab ich 10 mal"), ("Und dann:", "Und dann:"), ("(x2000)", "(x2000)"),
+])
+def test_only_clear_cases_are_changed(line, expected):
+    assert clean_lyrics(line, "de").text.splitlines() == [x for x in expected.split("|") if x]
+
+
+def test_a_split_keeps_the_punctuation():
+    assert dict_split("(Okay,", "o-kay") == ["(O", "kay,"]
+    assert dict_split("Don't", "don't") == ["Don't"]
+
+
+def test_lyrics_files(tmp_path):
+    path = tmp_path / "lyrics.txt"
+    for raw in ("Träume\n".encode("utf-8-sig"), "Träume\n".encode("utf-8"), "Träume\n".encode("cp1252")):
+        path.write_bytes(raw)
+        assert read_lyrics_file(str(path)) == "Träume\n"

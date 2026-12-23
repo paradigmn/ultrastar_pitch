@@ -50,6 +50,19 @@ dev = [
     "onnx>=1.14.1",
     "pyinstaller",
 ]
+# the automatic tests (tests/). Not part of dev: PyInstaller packs pytest into the binaries if it is installed
+test = [
+    "pytest>=8",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+filterwarnings = [
+    # the key table of the postprocessor is a numpy matrix, and the tests run with the CPU package of onnxruntime
+    "ignore:the matrix subclass:PendingDeprecationWarning",
+    "ignore:Specified provider 'CUDAExecutionProvider':UserWarning",
+]
 
 [tool.setuptools.dynamic]
 version = {attr = "ultrastar_pitch.version.__version__"}

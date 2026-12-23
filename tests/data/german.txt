@@ -1,0 +1,33 @@
+#TITLE:Test Song
+#ARTIST:Test Artist
+#LANGUAGE:German
+#MP3:song.mp3
+#BPM:480.4805
+#GAP:1972
+: 1 6 0 Ü
+: 9 6 0 ber
+: 17 6 2  den
+: 25 6 4  Dä
+: 33 6 5 chern
+: 41 6 4  wird
+: 49 6 2  es
+: 57 14 0  hell
+- 81
+: 97 6 0 Zwei
+: 105 6 2  Kat
+: 113 6 2 zen
+* 121 6 4  lau
+* 129 6 4 fen
+* 137 6 5  viel
+: 145 6 4  zu
+: 153 14 2  schnell
+- 177
+: 193 6 5 Und
+: 201 7 4  kei
+: 209 7 4 ner
+: 217 7 2  weiß
+: 225 7 4  wo
+: 233 7 5 hin
+: 241 7 4  sie
+: 249 15 0  gehn
+E

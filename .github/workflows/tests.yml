@@ -1,0 +1,56 @@
+# Runs the automatic tests (tests/) with the oldest and the newest supported Python version on Linux and Windows, with
+# the dependencies of uv.lock and the CPU package of onnxruntime. The tests need no songs and no downloaded models
+# (the few tests of the large models are skipped here).
+
+name: Tests
+
+on:
+  workflow_dispatch:
+  pull_request:
+  push:
+    branches: ["master"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tests:
+    name: Python ${{ matrix.python }} (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ["ubuntu-24.04", "windows-2025"]
+        python: ["3.10", "3.14"]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    env:
+      UV_PYTHON: ${{ matrix.python }}
+      UV_PYTHON_PREFERENCE: only-managed
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+      - name: Install ffmpeg and a virtual display
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg xvfb
+      - name: Install the locked dependencies, onnxruntime as CPU package
+        run: |
+          uv sync --locked --no-default-groups --group test --no-install-package onnxruntime-gpu
+          uv pip install "onnxruntime==$(uv run --no-sync python .github/scripts/locked_version.py uv.lock onnxruntime-gpu)"
+      - name: Run the tests
+        run: |
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            xvfb-run -a uv run --no-sync pytest -ra
+          else
+            uv run --no-sync pytest -ra
+          fi

@@ -1,2 +1,4 @@
 *.ipynb linguist-detectable=false
 *.py linguist-detectable=true
+# fixed example files of the tests: compared byte by byte, so no conversion of the line ends
+tests/data/*.txt -text
