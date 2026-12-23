@@ -2,8 +2,8 @@
 #  - Started by hand (Actions tab, "Run workflow"): the binaries are downloads (artifacts) of the run.
 #  - A pushed tag v* (it must match ultrastar_pitch/version.py): in addition a draft release with the binaries, the
 #    wheel, checksums and the source code of the bundled FFmpeg (LGPL). The draft is published by hand.
-# The binaries are built with Python 3.14, the dependencies of uv.lock and the CPU package of onnxruntime (in the
-# version uv.lock pins for onnxruntime-gpu); their ffmpeg is the audio-only build of .github/scripts/build_ffmpeg_audio.sh.
+# The binaries are built with Python 3.14 and the dependencies of uv.lock (onnxruntime is the CPU package); their ffmpeg
+# is the audio-only build of .github/scripts/build_ffmpeg_audio.sh.
 # The AppImage is built on AlmaLinux 8 (glibc 2.28, the floor of the onnxruntime wheel), so it runs on Linux systems
 # with glibc 2.28 or newer.
 
@@ -85,12 +85,11 @@ jobs:
           name: ffmpeg-audio
           path: ffmpeg-audio
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
-      - name: Install the locked dependencies, onnxruntime as CPU package
+      - name: Install the locked dependencies
         id: deps
         run: |
-          uv sync --locked --group dev --no-install-package onnxruntime-gpu --no-install-package onnx
-          ORT_VERSION=$(uv run --no-sync python .github/scripts/locked_version.py uv.lock onnxruntime-gpu)
-          uv pip install "onnxruntime==$ORT_VERSION"
+          uv sync --locked --group dev --no-install-package onnx
+          ORT_VERSION=$(uv run --no-sync python -c "import importlib.metadata as m; print(m.version('onnxruntime'))")
           PYTHON_VERSION=$(uv run --no-sync python -c "import platform; print(platform.python_version())")
           echo "Python $PYTHON_VERSION, onnxruntime $ORT_VERSION (CPU)"
           uv run --no-sync python -c "import tkinter; t = tkinter.Tcl(); print('Tcl/Tk', t.eval('info patchlevel'), 'library', t.eval('info library'))"
@@ -185,12 +184,11 @@ jobs:
           objdump -T ffmpeg-audio-linux/ffmpeg | grep -o -E 'GLIBC_[0-9.]+' | sort -V -u | tail -n 1
           sha256sum ffmpeg-audio-linux/*
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
-      - name: Install the locked dependencies, onnxruntime as CPU package
+      - name: Install the locked dependencies
         id: deps
         run: |
-          uv sync --locked --group dev --no-install-package onnxruntime-gpu --no-install-package onnx
-          ORT_VERSION=$(uv run --no-sync python .github/scripts/locked_version.py uv.lock onnxruntime-gpu)
-          uv pip install "onnxruntime==$ORT_VERSION"
+          uv sync --locked --group dev --no-install-package onnx
+          ORT_VERSION=$(uv run --no-sync python -c "import importlib.metadata as m; print(m.version('onnxruntime'))")
           PYTHON_VERSION=$(uv run --no-sync python -c "import platform; print(platform.python_version())")
           echo "Python $PYTHON_VERSION, onnxruntime $ORT_VERSION (CPU)"
           uv run --no-sync python -c "import tkinter; t = tkinter.Tcl(); print('Tcl/Tk', t.eval('info patchlevel'), 'library', t.eval('info library'))"

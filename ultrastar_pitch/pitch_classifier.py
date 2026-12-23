@@ -24,6 +24,7 @@ import numpy as np
 import onnxruntime as rt
 import scipy.fft
 
+from .onnx_providers import default_providers, log_device
 
 MODEL_NAME = "pitchnet_2026_12_12.onnx"
 LOGGER = logging.getLogger(__name__)
@@ -81,7 +82,7 @@ class PitchClassifier:
         sess_options.graph_optimization_level = (
             rt.GraphOptimizationLevel.ORT_ENABLE_ALL
         )
-        providers = ["CUDAExecutionProvider", "CPUExecutionProvider"]
+        providers = default_providers()
         if model:
             # load model from external source
             self.sess = rt.InferenceSession(model, sess_options, providers=providers)
@@ -99,19 +100,11 @@ class PitchClassifier:
                 sess_options,
                 providers=providers,
             )
-        active_providers = self.sess.get_providers()
-        if "CUDAExecutionProvider" not in active_providers:
-            LOGGER.warning(
-                "ONNX Runtime is using CPU only; CUDAExecutionProvider could not "
-                "be activated. Available providers: %s",
-                active_providers,
-            )
-        else:
-            LOGGER.info("ONNX Runtime providers: %s", active_providers)
         self.input_name = self.sess.get_inputs()[0].name
         # the frame model (pitchnet_2026) takes the power spectrum of the whole song
         self.frame_based = self.input_name == "power"
         self.model_name = os.path.basename(model) if model else MODEL_NAME
+        log_device(LOGGER, self.model_name, self.sess, providers)
 
     def predict(self, X: np.ndarray) -> np.ndarray:
         """ predict pitch probabilities from a given feature set (batch_size, feature_size) """

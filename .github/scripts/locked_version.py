@@ -6,20 +6,16 @@
 @brief         print the version uv.lock pins for a package under the running interpreter
 @author        paradigm
 
-    python .github/scripts/locked_version.py uv.lock onnxruntime-gpu
+    python .github/scripts/locked_version.py uv.lock numpy
 
-The builds and the tests install the CPU package onnxruntime in the version uv.lock pins for onnxruntime-gpu. Needs
-the packaging module (installed with pyinstaller and with pytest), with Python 3.10 also tomli (installed with pytest).
+For steps that need only one package of uv.lock (the check of the Linux ffmpeg in build.yml). Needs the packaging
+module.
 """
 
 import sys
+import tomllib
 
 from packaging.markers import Marker
-
-try:
-    import tomllib
-except ImportError:                 # Python 3.10
-    import tomli as tomllib
 
 
 def locked_versions(lock_path, package):

@@ -1,6 +1,6 @@
 # Runs the automatic tests (tests/) with the oldest and the newest supported Python version on Linux and Windows, with
-# the dependencies of uv.lock and the CPU package of onnxruntime. The tests need no songs and no downloaded models
-# (the few tests of the large models are skipped here).
+# the dependencies of uv.lock. The tests need no songs and no downloaded models (the few tests of the large models are
+# skipped here).
 
 name: Tests
 
@@ -43,10 +43,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends ffmpeg xvfb
-      - name: Install the locked dependencies, onnxruntime as CPU package
-        run: |
-          uv sync --locked --no-default-groups --group test --no-install-package onnxruntime-gpu
-          uv pip install "onnxruntime==$(uv run --no-sync python .github/scripts/locked_version.py uv.lock onnxruntime-gpu)"
+      - name: Install the locked dependencies
+        run: uv sync --locked --no-default-groups --group test
       - name: Run the tests
         run: |
           if [ "$RUNNER_OS" = "Linux" ]; then

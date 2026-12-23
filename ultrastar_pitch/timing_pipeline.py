@@ -33,6 +33,7 @@ from .lyrics_match import match_lyrics
 from .model_files import CTC_MODEL_ENV_VAR, CTC_MODEL_FILE_NAME, find_model
 from .note_timing import (estimate_grid, make_notes, note_kinds, pause_convention, rap_song, refine_segments,
                           render_note_file)
+from .onnx_providers import CPU, CUDA, gpu_available
 from .onset_reranker import Reranker
 from .project_parser import ProjectParser, set_output_mode
 from .vocal_separator import VocalSeparator, default_model_path as default_vocal_path
@@ -98,11 +99,6 @@ def default_ctc_path() -> Optional[str]:
     """ path of the CTC model ($ULTRASTAR_PITCH_CTC_MODEL, executable folder, user data folder, models/ next to
         the sources) or None """
     return find_model(CTC_MODEL_FILE_NAME, CTC_MODEL_ENV_VAR)
-
-
-def gpu_available() -> bool:
-    import onnxruntime as ort
-    return "CUDAExecutionProvider" in ort.get_available_providers()
 
 
 def rmvpe_midi(rmvpe: rmvpe_mod.Rmvpe, vocals: np.ndarray) -> np.ndarray:
@@ -174,7 +170,7 @@ class TimingPipeline:
         """ CTC model and cuenet: CUDA with the default cuDNN algorithm search (it respects the free memory; the
             HEURISTIC search of rmvpe.providers_for asked for a 10 GB workspace in the CTC model while the other
             sessions held their memory), as the development pipeline ran them """
-        return ["CUDAExecutionProvider", "CPUExecutionProvider"] if gpu else ["CPUExecutionProvider"]
+        return [CUDA, CPU] if gpu else [CPU]
 
     def _model(self, name: str, gpu: Optional[bool] = None):
         """ the model of a step, loaded on demand; the model of the step before is dropped first. A model that failed on
@@ -185,7 +181,7 @@ class TimingPipeline:
             self._models.clear()
             if name == "separator":
                 self._models[name] = VocalSeparator(self.vocal_model, num_threads=self.num_threads,
-                                                    providers=None if gpu else ["CPUExecutionProvider"])
+                                                    providers=None if gpu else [CPU])
             elif name == "rmvpe":
                 self._models[name] = rmvpe_mod.Rmvpe(self.rmvpe_model, threads=self.num_threads, gpu=gpu)
             elif name == "ctc":

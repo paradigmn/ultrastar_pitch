@@ -33,6 +33,7 @@ from .model_download import (
     remove_files,
 )
 from .model_files import CTC_MODEL_ENV_VAR, user_model_dir
+from .onnx_providers import package_conflict
 from . import note_hygiene
 
 
@@ -418,6 +419,9 @@ def main():
             "--separate needs the vocal separation model: run --download-models vocals, pass "
             "--vocal-model or set $" + MODEL_ENV_VAR
         )
+    conflict = package_conflict()
+    if conflict:
+        logging.warning(conflict)
     detection_pipeline = DetectionPipeline(
         ProjectParser(),
         AudioPreprocessor(stride=128),

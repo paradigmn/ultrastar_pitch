@@ -31,6 +31,7 @@ import numpy as np
 logger = logging.getLogger(__name__)
 
 from .model_files import VOCAL_MODEL_ENV_VAR as MODEL_ENV_VAR, VOCAL_MODEL_FILE_NAMES as MODEL_FILE_NAMES, find_model
+from .onnx_providers import default_providers, log_device
 
 # overlap of the chunks (share of the chunk length); 0.25 up to version 2.0.0
 DEFAULT_OVERLAP = 0.02
@@ -139,12 +140,8 @@ class VocalSeparator:
         if num_threads > 0:
             options.intra_op_num_threads = num_threads
         try:
-            active_providers = list(
-                providers or ["CUDAExecutionProvider", "CPUExecutionProvider"]
-            )
-            self._session = ort.InferenceSession(
-                model_path, options, providers=active_providers
-            )
+            requested = list(providers or default_providers())
+            self._session = ort.InferenceSession(model_path, options, providers=requested)
         except Exception as err:  # onnxruntime raises a variety of exception types
             raise SeparatorModelError(
                 "can't load vocal separation model '{0}': {1}".format(model_path, err)
@@ -167,15 +164,7 @@ class VocalSeparator:
                 "vocals index {3})".format(model_path, inputs, outputs, vocals_index)
             )
         self.model_name = os.path.basename(model_path)
-        session_providers = self._session.get_providers()
-        if "CUDAExecutionProvider" not in session_providers:
-            logger.warning(
-                "ONNX Runtime is using CPU only for %s; active providers: %s",
-                self.model_name,
-                session_providers,
-            )
-        else:
-            logger.info("ONNX Runtime providers for %s: %s", self.model_name, session_providers)
+        log_device(logger, self.model_name, self._session, requested)
         self._input_name = "input" if self._split else self._session.get_inputs()[0].name
         self._segment = in_shape[2]
         self._vocals_index = vocals_index

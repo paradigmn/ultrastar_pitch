@@ -137,6 +137,11 @@ def test_errors_of_the_automatic_timing(run, song, monkeypatch, error):
     assert code == 1 and "error: " + str(error) in out and "Traceback" not in out
 
 
+def test_both_onnxruntime_packages_are_reported(run, song, monkeypatch, caplog):
+    monkeypatch.setattr(ultrastar_pitch, "package_conflict", lambda: "remove both")
+    assert run(*ARGS)[0] == 0 and [r.getMessage() for r in caplog.records].count("remove both") == 1
+
+
 def test_lyrics_without_the_models(run, tmp_path):
     (tmp_path / "Test Artist - Test Song.mp3").write_bytes(b"")
     write(tmp_path / "lyrics.txt", "la la\n")

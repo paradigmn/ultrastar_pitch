@@ -26,6 +26,7 @@ import numpy as np
 
 from . import tuning_correction as tc
 from .model_files import RMVPE_MODEL_ENV_VAR, RMVPE_MODEL_FILE_NAME, find_model, user_model_dir
+from .onnx_providers import CPU, CUDA, gpu_available
 
 logger = logging.getLogger(__name__)
 
@@ -51,11 +52,11 @@ def default_model_path() -> Optional[str]:
 
 
 def providers_for(gpu: bool) -> list:
-    """ onnxruntime providers: cpu only, or cuda with cpu fallback. HEURISTIC instead of the
-        default cudnn algorithm search, because the input length changes with every song """
-    if not gpu:
-        return ["CPUExecutionProvider"]
-    return [("CUDAExecutionProvider", {"cudnn_conv_algo_search": "HEURISTIC"}), "CPUExecutionProvider"]
+    """ onnxruntime providers: cpu only, or cuda with cpu fallback (if the installed package has cuda). HEURISTIC
+        instead of the default cudnn algorithm search, because the input length changes with every song """
+    if not gpu or not gpu_available():
+        return [CPU]
+    return [(CUDA, {"cudnn_conv_algo_search": "HEURISTIC"}), CPU]
 
 
 class Rmvpe:
@@ -84,7 +85,7 @@ class Rmvpe:
         self.model_path = model_path
         self.inp = inputs[0].name
         self.out = self.sess.get_outputs()[0].name
-        self.device = "GPU" if "CUDAExecutionProvider" in self.sess.get_providers() else "CPU"
+        self.device = "GPU" if CUDA in self.sess.get_providers() else "CPU"
         logger.info("RMVPE model %s on %s", model_path, self.device)
 
     def _run(self, audio: np.ndarray) -> np.ndarray:

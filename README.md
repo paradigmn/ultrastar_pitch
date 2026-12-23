@@ -140,13 +140,6 @@ Install the newest build of [ffmpeg](https://de.wikihow.com/FFmpeg-unter-Windows
 Open CMD/PowerShell and type:
 `uv tool install ultrastar-pitch`
 
-On windows (x64) and linux (x86_64) the Python package uses ONNX Runtime with GPU support
-(`onnxruntime-gpu`) by default; on all other systems (for example macOS or ARM) it installs
-the CPU package `onnxruntime`. Install a compatible NVIDIA driver and CUDA/cuDNN runtime for
-GPU inference (3.5 GB of free graphics memory are enough; the automatic timing of version 2.1.0
-needs more than 8 GB). CPU-only installations can replace `onnxruntime-gpu` with `onnxruntime`
-in a local environment if needed.
-
 The telemetry of ONNX Runtime is on by default in its official builds. Versions after 2.1.0 switch
 it off: they set the environment variable `ORT_DISABLE_TELEMETRY=1`, unless you have set it yourself.
 With version 2.1.0 you can set it by hand.
@@ -158,6 +151,27 @@ install Tkinter on Ubuntu with:
 Open a terminal and type:
 `sudo apt-get install ffmpeg`
 `uv tool install ultrastar-pitch`
+### NVIDIA graphics card (optional)
+The Python package computes on the CPU, like the binaries. An NVIDIA graphics card is much faster, above all for the
+vocal separation and the automatic timing. It needs 3.5 GB of free graphics memory, the driver, CUDA and cuDNN in the
+versions [ONNX Runtime asks for](https://onnxruntime.ai/docs/execution-providers/CUDA-ExecutionProvider.html#requirements),
+and the package `onnxruntime-gpu` (windows x64, linux x86_64) instead of `onnxruntime`. Both packages contain the same
+files, so only one of them may be installed.
+
+With uv (0.10.8 or newer), which remembers this for later updates:  
+`echo onnxruntime > exclude.txt`  
+`uv tool install ultrastar-pitch --with onnxruntime-gpu --excludes exclude.txt`
+
+With pip, in the environment of the program:  
+`pip uninstall -y onnxruntime onnxruntime-gpu`  
+`pip install onnxruntime-gpu`
+
+pip installs `onnxruntime` again with every update of ultrastar-pitch. Then both packages are there and the graphics card is
+no longer used (the program says so): run the two commands again.
+
+Up to version 2.1.0 `onnxruntime-gpu` was installed by default on these systems. An update from there with uv replaces it
+with `onnxruntime`; after an update with pip run the two commands above, for the CPU with `pip install onnxruntime` as the
+second one.
   
 ## flags
 Command line options for non-graphical execution:  
@@ -192,13 +206,11 @@ Command line options for non-graphical execution:
   
 ## developer information
 ### build instructions
-The software can be compiled into a standalone binary. The GitHub workflow `.github/workflows/build.yml` does this: started by hand (Actions tab, "Run workflow"), it leaves `ultrastar_pitch.exe` (windows) and `ultrastar_pitch-x86_64.AppImage` (linux) as downloads of the run; a pushed tag `v*` that matches the version of the package also creates a draft release with the binaries, the wheel and the source code of the bundled ffmpeg. It builds with Python 3.14, the dependencies of `uv.lock` and the CPU package of onnxruntime.  
+The software can be compiled into a standalone binary. The GitHub workflow `.github/workflows/build.yml` does this: started by hand (Actions tab, "Run workflow"), it leaves `ultrastar_pitch.exe` (windows) and `ultrastar_pitch-x86_64.AppImage` (linux) as downloads of the run; a pushed tag `v*` that matches the version of the package also creates a draft release with the binaries, the wheel and the source code of the bundled ffmpeg. It builds with Python 3.14 and the dependencies of `uv.lock`.  
   
-To build the binary by hand on Windows, place an `ffmpeg.exe` at "ffmpeg\bin\ffmpeg.exe" within the project root directory (see setup.spec). The workflow uses a small audio-only build made on Linux with `bash .github/scripts/build_ffmpeg_audio.sh windows <folder>` (packages mingw-w64, gcc, nasm, make, curl, xz-utils). Then install the dependencies with the CPU package of onnxruntime, in the version `uv.lock` pins for onnxruntime-gpu, and run PyInstaller within CMD/PowerShell:  
-`uv sync --group dev --no-install-package onnxruntime-gpu`  
-`uv run --no-sync python .github/scripts/locked_version.py uv.lock onnxruntime-gpu` (prints the version)  
-`uv pip install onnxruntime==<version>`  
-`uv run --no-sync pyinstaller setup.spec`  
+To build the binary by hand on Windows, place an `ffmpeg.exe` at "ffmpeg\bin\ffmpeg.exe" within the project root directory (see setup.spec). The workflow uses a small audio-only build made on Linux with `bash .github/scripts/build_ffmpeg_audio.sh windows <folder>` (packages mingw-w64, gcc, nasm, make, curl, xz-utils). Then install the dependencies and run PyInstaller within CMD/PowerShell:  
+`uv sync --group dev`  
+`uv run pyinstaller setup.spec`  
   
 On linux, setup.spec makes a folder (`dist/ultrastar_pitch/`) instead of a single file, and `bash .github/scripts/build_appimage.sh dist/ultrastar_pitch ultrastar_pitch-x86_64.AppImage` packs it into the AppImage (with pinned releases of appimagetool and the AppImage runtime). Its ffmpeg comes from `bash .github/scripts/build_ffmpeg_audio.sh native <folder>` and goes to "ffmpeg/bin/ffmpeg". The libraries of the build system end up in the AppImage, so build on an old system: the workflow uses an AlmaLinux 8 container (glibc 2.28) with the packages gcc, make, nasm, curl, xz, binutils and git.
 ### local development
@@ -207,6 +219,12 @@ Create the project environment and install all locked dependencies with:
 
 The command-line application can then be run with:
 `uv run ultrastar-pitch`
+
+or, to use an NVIDIA graphics card, with:
+`uv run --with onnxruntime-gpu ultrastar-pitch`
+
+An environment made for version 2.1.0 or older still contains `onnxruntime-gpu`. Run `uv sync` there before the next
+`uv run`, which would leave both packages in it.
 
 Dependencies are declared without version pins in `pyproject.toml` and resolved in `uv.lock`.
 Refresh the lockfile to the newest compatible versions with:
@@ -266,7 +284,7 @@ Each module can be used in your own project. Just import it like this:
 ### changelog
 | version | changelog                                                                             |
 |---------|---------------------------------------------------------------------------------------|
-| next    | automatic timing with lyrics from the web: lines that are not sung are left out, repeats that are not written out are added, "[Chorus]" and "x2" are resolved, and the program lists what it changed (`--exact-lyrics` or the checkbox in the gui switch it off); singing that is not in the lyrics no longer pulls the lines away from their place (`--no-wildcard` for the alignment of 2.1.0); the words of a compound ("ammonia-scented") get their syllables; numbers like "1,250" are no longer read as a year; unusable lyrics give a message instead of a traceback; automatic tests; automatic timing and vocal separation on smaller graphics cards: the models are loaded one after the other, 3.5 GB of free graphics memory are enough (with 8 GB or less the automatic timing of 2.1.0 stopped at the last step without a note file); the telemetry of ONNX Runtime is switched off; the binaries contain only the hyphenation dictionaries the tool uses (English and German); written note files get the usual permissions on linux and macOS (those of the file they replace, else the umask default) instead of 0600 |
+| next    | automatic timing with lyrics from the web: lines that are not sung are left out, repeats that are not written out are added, "[Chorus]" and "x2" are resolved, and the program lists what it changed (`--exact-lyrics` or the checkbox in the gui switch it off); singing that is not in the lyrics no longer pulls the lines away from their place (`--no-wildcard` for the alignment of 2.1.0); the words of a compound ("ammonia-scented") get their syllables; numbers like "1,250" are no longer read as a year; unusable lyrics give a message instead of a traceback; automatic tests; automatic timing and vocal separation on smaller graphics cards: the models are loaded one after the other, 3.5 GB of free graphics memory are enough (with 8 GB or less the automatic timing of 2.1.0 stopped at the last step without a note file); the Python package installs the CPU package of ONNX Runtime (28 instead of 251 MB on linux, 17 instead of 159 MB on windows), so an NVIDIA graphics card needs one more step (see installation, also for updates with pip); the telemetry of ONNX Runtime is switched off; the binaries contain only the hyphenation dictionaries the tool uses (English and German); written note files get the usual permissions on linux and macOS (those of the file they replace, else the umask default) instead of 0600 |
 | 2.1.0   | automatic timing: complete note files from audio and lyrics (`--lyrics`, gui "Create from lyrics..."); pitch model pitchnet_2026_12_12 and note context network trained without the notes whose labels four other votes contradict; vocal separation without the STFT in the model file (91 MB) and with chunks that overlap by 0.16 s (about a quarter faster); new downloads in the pre-release models-v3; linux binary (AppImage); the binaries contain an audio-only FFmpeg 9.0.3 (LGPL); gui layout that adapts to the system fonts; old model files are deleted on request (gui, `--remove-old-models`); python 3.10 or newer; the CPU package of onnxruntime where no GPU package exists (e.g. macOS) |
 | 2.0.0   | new pitch model pitchnet_2026_11_13 (per frame, tuning corrected) and note context network (197 test songs 78.8 % -> 83.8 % of the notes exact), note file format v1/v2, optional RMVPE ensemble and vocal separation, timing check, repetition pooling and soft key prior, note file checks and fixes (rules of ultrastar-scripts) also without the pitch detection for whole folders, pitches keep their octave, evaluation scripts in dev/ |
 | 1.0.1   | fixed encoding issues and enforce python version                                      |
