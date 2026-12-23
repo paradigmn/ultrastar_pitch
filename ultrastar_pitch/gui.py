@@ -29,6 +29,7 @@ from . import note_hygiene
 # characters, gaps in pixels.
 ENTRY_WIDTH = 50
 GAP = 10
+MAX_LYRICS_LINES = 8            # left out and added lines of the lyrics in a message
 
 
 def status_label(parent: tk.Misc) -> tk.Label:
@@ -404,7 +405,10 @@ class LyricsDialog(tk.Toplevel):
             if browse:
                 tk.Button(self, text="...", command=lambda k=key: self.browse(k)).grid(
                     row=row, column=2, padx=(GAP // 2, 0), pady=2)
-        self.rowconfigure(tuple(range(6)), uniform="rows")    # equally high rows, also those without a button
+        self.rowconfigure(tuple(range(7)), uniform="rows")    # equally high rows, also those without a button
+        self.exact_chk_state = tk.BooleanVar(value=False)
+        tk.Checkbutton(self, text="Lyrics are exact (leave no line out, add no repeats)",
+                       variable=self.exact_chk_state).grid(row=6, column=1, sticky="w")
         self.language = tk.StringVar(value="en")
         languages = tk.Frame(self)
         languages.grid(row=2, column=1, sticky="w")
@@ -413,7 +417,7 @@ class LyricsDialog(tk.Toplevel):
                                                                                             padx=(GAP, 0))
         # create button and status
         bottom = tk.Frame(self)
-        bottom.grid(row=6, column=1, columnspan=2, sticky="ew", pady=(GAP, 0))
+        bottom.grid(row=7, column=1, columnspan=2, sticky="ew", pady=(GAP, 0))
         bottom.columnconfigure(1, weight=1)
         self.create_btn = tk.Button(bottom, text="Create", command=self.create)
         self.create_btn.grid(row=0, column=0, sticky="w", padx=(0, GAP))
@@ -481,13 +485,15 @@ class LyricsDialog(tk.Toplevel):
             return
         self.gui.apply_settings()
         pipe = self.gui.detection_pipeline
-        timing = TimingPipeline(vocal_model=pipe.vocal_model, rmvpe_model=pipe.rmvpe_model)
+        timing = TimingPipeline(vocal_model=pipe.vocal_model, rmvpe_model=pipe.rmvpe_model,
+                                exact_lyrics=self.exact_chk_state.get())
         missing = timing.missing_models()
         if missing:
             messagebox.showerror("models missing", "the automatic timing needs these models: {0}\n\nUse "
                                  "\"Download models\" in the main window.".format(", ".join(missing)), parent=self)
             return
         text = read_lyrics_file(values["lyrics"])
+        language = self.language.get()                  # the worker thread must not read the widgets
         postproc = self.gui.postproc_chk_state.get()
         self.create_btn.configure(state=tk.DISABLED)
         self.status_lbl.configure(text="working ...")
@@ -501,9 +507,8 @@ class LyricsDialog(tk.Toplevel):
 
         def work():
             try:
-                result = timing.create(values["audio"], text, self.language.get(), values["artist"],
-                                       values["title"], output, detection_pipeline=pipe, postproc=postproc,
-                                       progress=progress, status=status)
+                result = timing.create(values["audio"], text, language, values["artist"], values["title"], output,
+                                       detection_pipeline=pipe, postproc=postproc, progress=progress, status=status)
                 self._events.put(("done", (output, result)))
             except Exception as err:  # reported in the gui thread
                 self._events.put(("error", err))
@@ -513,6 +518,8 @@ class LyricsDialog(tk.Toplevel):
         self.after(100, self._poll_events)
 
     def _poll_events(self):
+        from .timing_pipeline import lyrics_report
+
         try:
             while True:
                 kind, payload = self._events.get_nowait()
@@ -525,10 +532,11 @@ class LyricsDialog(tk.Toplevel):
                     output, result = payload
                     golden = sum(n["kind"] in ("*", "G") for n in result.notes)
                     self.status_lbl.configure(text="done: {0} notes".format(len(result.notes)))
+                    report = lyrics_report(result, limit=MAX_LYRICS_LINES)
                     messagebox.showinfo("done", "wrote {0}\n{1} lines, {2} notes ({3} golden)\n\nThe note file names "
-                                        "the audio file (#MP3), keep it next to it.".format(
+                                        "the audio file (#MP3), keep it next to it.{4}".format(
                                             output, len({n["line"] for n in result.notes}), len(result.notes),
-                                            golden), parent=self)
+                                            golden, "\n\n" + "\n".join(report) if report else ""), parent=self)
                 else:
                     self.status_lbl.configure(text="failed!")
                     Gui._show_error(payload)

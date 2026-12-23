@@ -13,6 +13,13 @@ terms from cuenet help it: letters avoid frames where cuenet hears no singing (a
 every syllable prefers frames where cuenet hears a note start (onset). Lines whose syllables are torn apart by more
 than a second are closed again (close_line_gaps). Ported from dev/timing_baseline_ctc.py and dev/ctc_models.py with
 the defaults evaluated on the validation songs (--align-act 2 --align-onset 4 --line-gap 1 --line-gap-max-move 1).
+
+Two additions of version 2.2.0 (align with wildcard and skip_cost; lyrics_match.py uses them):
+  - a wildcard before, between and after the lines takes up what is sung but not in the lyrics (ad-libs, a repeat that
+    is not written out). Without it the letters of the lyrics have to cover all singing, which pulled lines away from
+    their place. With it cuenet's activity counts half as much. On the 249 validation songs the words more than half a
+    second off went from 2.00 to 1.32 %;
+  - a line can be left out at a cost per letter, for lyrics with lines that are not sung in the recording.
 """
 
 import json
@@ -21,6 +28,8 @@ import unicodedata
 from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
+
+from .lyrics import LyricsError
 
 logger = logging.getLogger(__name__)
 
@@ -33,6 +42,11 @@ CUENET_FRAME_S = 0.01           # cuenet frames
 # with 129 frames or more 10 MiB (measured 2026-12-17, onnxruntime 1.31.1, 16 GiB GPU; the last chunk of a song can be
 # that short); on the CPU these inputs take a fraction of a second
 MIN_GPU_SAMPLES = 48000
+# weights of the cuenet terms: activity (without and with the wildcard) and onset
+ACT_WEIGHT, ACT_WEIGHT_WILDCARD, ACT_FLOOR, ACT_DILATE_S = 2.0, 1.0, 0.05, 0.1
+ONSET_WEIGHT, ONSET_FLOOR, ONSET_DILATE_S = 4.0, 0.02, 0.04
+WILDCARD_COST = 1.0             # a frame of the wildcard costs what the blank costs there, but at most this
+SKIP_COST = 9.0                 # cost per letter of leaving out a line
 
 
 def log_softmax(x: np.ndarray) -> np.ndarray:
@@ -146,11 +160,13 @@ class CtcModel:
 
 
 def ctc_viterbi(emission: np.ndarray, targets: List[int], entry_mask: Optional[np.ndarray] = None,
-                entry_bonus: Optional[np.ndarray] = None, blank: int = 0) -> List[Tuple[int, int]]:
+                entry_bonus: Optional[np.ndarray] = None, blank: int = 0,
+                jumps: Sequence[Tuple[int, int, float]] = ()) -> List[Tuple[int, int]]:
     """ CTC forced alignment (Viterbi over blank, t1, blank, t2, ..., blank; the topology of
         torchaudio.functional.forced_align): [start, end) frames of every target; entry_mask [n_targets] marks the
         targets whose first frame gets entry_bonus[frame] added (the first character of a syllable and the cuenet
-        onset probability); blank: the emission column of the CTC blank """
+        onset probability); blank: the emission column of the CTC blank; jumps: (from target, to target, cost), the
+        path may leave out the targets between the two, they get (-1, -1) (every target is reached by one jump at most) """
     T, S = emission.shape[0], len(targets)
     n = 2 * S + 1
     ext = np.full(n, blank, dtype=np.int64)
@@ -160,6 +176,9 @@ def ctc_viterbi(emission: np.ndarray, targets: List[int], entry_mask: Optional[n
     bonus_state = np.zeros(n, dtype=bool)
     if entry_mask is not None and entry_bonus is not None:
         bonus_state[1::2] = entry_mask
+    jump_from = np.array([2 * a + 1 for a, _, _ in jumps], dtype=np.int64)
+    jump_to = np.array([2 * b + 1 for _, b, _ in jumps], dtype=np.int64)
+    jump_cost = np.array([c for _, _, c in jumps], dtype=np.float64)
     em = emission.astype(np.float64)
     neg = -1e30
     score = np.full(n, neg)
@@ -173,14 +192,23 @@ def ctc_viterbi(emission: np.ndarray, targets: List[int], entry_mask: Optional[n
         enter = np.maximum(one, two)
         if entry_bonus is not None:
             enter = enter + np.where(bonus_state, entry_bonus[t], 0.0)
-        choice = np.where(score >= enter, 0, np.where(one >= two, 1, 2)).astype(np.int8)
+        source = np.where(one >= two, 1, 2)
+        if len(jump_to):
+            jumped = score[jump_from] - jump_cost
+            better = jumped > enter[jump_to]
+            enter[jump_to[better]] = jumped[better]
+            source[jump_to[better]] = 3
+        back[t] = np.where(score >= enter, 0, source)
         score = np.maximum(score, enter) + em[t, ext]
-        back[t] = choice
     s = n - 1 if n == 1 or score[n - 1] >= score[n - 2] else n - 2
+    if score[s] <= neg / 2:
+        raise LyricsError("the audio is too short for these lyrics ({0} frames, {1} letters)".format(T, S))
+    origin = dict(zip(jump_to.tolist(), jump_from.tolist()))
     states = np.zeros(T, dtype=np.int64)
     for t in range(T - 1, -1, -1):
         states[t] = s
-        s -= int(back[t, s])
+        step = int(back[t, s])
+        s = origin[s] if step == 3 else s - step
     spans = [(-1, -1)] * S
     for t, st in enumerate(states):
         if st % 2 == 1:
@@ -196,37 +224,56 @@ def _max_filter(x: np.ndarray, d: int) -> np.ndarray:
     return np.max(np.lib.stride_tricks.sliding_window_view(pad, 2 * d + 1), axis=1)
 
 
+def log_cue(p: np.ndarray, floor: float, dilate_s: float, n_frames: int, hop: int) -> np.ndarray:
+    """ a cuenet probability (10 ms frames) for the n_frames frames of the emission: maximum within +-dilate_s, at
+        least floor, as logarithm """
+    x = _max_filter(p.astype(np.float64), int(round(dilate_s / CUENET_FRAME_S)))
+    idx = np.minimum((np.arange(n_frames) * (hop / SR / CUENET_FRAME_S)).astype(int), len(x) - 1)
+    return np.log(np.maximum(x[idx], floor))
+
+
+def letter_columns(model: CtcModel, n_columns: int, star: Optional[int] = None) -> np.ndarray:
+    """ mask of the emission columns that are letters (not blank, word separator or wildcard) """
+    letters = np.ones(n_columns, bool)
+    for k in (model.blank, model.sep, star):
+        if k is not None:
+            letters[k] = False
+    return letters
+
+
 def align(emission: np.ndarray, sylls: List[dict], model: CtcModel, act: np.ndarray, onset: np.ndarray,
-          act_weight: float = 2.0, act_floor: float = 0.05, act_dilate_s: float = 0.1, onset_weight: float = 4.0,
-          onset_floor: float = 0.02, onset_dilate_s: float = 0.04) -> List[Tuple[float, float]]:
+          act_weight: float = ACT_WEIGHT, act_floor: float = ACT_FLOOR, act_dilate_s: float = ACT_DILATE_S,
+          onset_weight: float = ONSET_WEIGHT, onset_floor: float = ONSET_FLOOR, onset_dilate_s: float = ONSET_DILATE_S,
+          wildcard: Optional[float] = None, skip_cost: Optional[float] = None) -> List[Optional[Tuple[float, float]]]:
     """ (start, end) in seconds of every syllable. act: the cuenet activity (10 ms frames), which adds
         act_weight * log(max(activity, act_floor)) to the letter tokens (not to blank and word separator), after a
         maximum filter of +-act_dilate_s, so letters avoid passages where cuenet hears no singing; onset: the cuenet
         onset probability: the first character of every syllable gets onset_weight * log(max(onset, onset_floor))
         at its first frame (maximum filter +-onset_dilate_s), so syllables start where cuenet hears a note start.
-        Syllables without known characters (punctuation) are put directly after the previous one """
+        Syllables without known characters (punctuation) are put directly after the previous one.
+        wildcard: a token before, between and after the lines whose frames cost at most this much (WILDCARD_COST), None
+        for none; skip_cost (only with the wildcard): a line may be left out at this cost per letter (SKIP_COST), its
+        syllables get None instead of a time """
     index = model.index
-    step = model.hop / SR / CUENET_FRAME_S              # cuenet frames per CTC frame
-    special = [model.blank, model.sep, model.star]
-    if act_weight > 0:
-        a = _max_filter(act.astype(np.float64), int(round(act_dilate_s / CUENET_FRAME_S)))
-        idx = np.minimum((np.arange(emission.shape[0]) * step).astype(int), len(a) - 1)
-        pen = act_weight * np.log(np.maximum(a[idx], act_floor))
-        letters = np.ones(emission.shape[1], bool)
-        for k in special:
-            if k is not None:
-                letters[k] = False
-        emission = emission.copy()
-        emission[:, letters] += pen[:, None].astype(emission.dtype)
-    targets, owner = [], []
     sep, star = model.sep, model.star
+    if wildcard is not None:
+        star = emission.shape[1]
+        emission = np.concatenate([emission, np.maximum(emission[:, [model.blank]], -wildcard)], axis=1)
+    if act_weight > 0:
+        pen = act_weight * log_cue(act, act_floor, act_dilate_s, len(emission), model.hop)
+        emission = emission.copy()
+        emission[:, letter_columns(model, emission.shape[1], star)] += pen[:, None].astype(emission.dtype)
+    targets, owner = [], []
+    stars, lines = [], []                               # position of every wildcard, number of every line
     prev_line = None
     for si, s in enumerate(sylls):
         if s["line"] != prev_line:
             if star is not None:
+                stars.append(len(targets))
                 targets.append(star)
                 owner.append(-1)
             prev_line = s["line"]
+            lines.append(prev_line)
         elif s["word_start"] and sep is not None and targets and owner[-1] != -1:
             targets.append(sep)
             owner.append(-1)
@@ -235,21 +282,26 @@ def align(emission: np.ndarray, sylls: List[dict], model: CtcModel, act: np.ndar
                 targets.append(index[c])
                 owner.append(si)
     if star is not None:
+        stars.append(len(targets))
         targets.append(star)
         owner.append(-1)
-    o = _max_filter(onset.astype(np.float64), int(round(onset_dilate_s / CUENET_FRAME_S)))
-    idx = np.clip((np.arange(emission.shape[0]) * step).astype(int), 0, len(o) - 1)
-    bonus = onset_weight * np.log(np.maximum(o[idx], onset_floor))
+    bonus = onset_weight * log_cue(onset, onset_floor, onset_dilate_s, len(emission), model.hop)
     first = np.zeros(len(targets), dtype=bool)
     seen = set()
     for j, si in enumerate(owner):
         if si >= 0 and si not in seen:
             first[j] = True
             seen.add(si)
-    frames = ctc_viterbi(emission, targets, first, bonus, blank=model.blank)
+    jumps = []
+    if skip_cost is not None and star is not None:
+        for a, b in zip(stars[:-1], stars[1:]):
+            jumps.append((a, b, skip_cost * sum(si >= 0 for si in owner[a + 1:b])))
+    frames = ctc_viterbi(emission, targets, first, bonus, blank=model.blank, jumps=jumps)
+    left_out = {line for line, a, b in zip(lines, stars[:-1], stars[1:])
+                if any(si >= 0 for si in owner[a + 1:b]) and all(f0 < 0 for f0, _ in frames[a + 1:b])}
     times: List[Optional[Tuple[float, float]]] = [None] * len(sylls)
     for (f0, f1), si in zip(frames, owner):
-        if si < 0:
+        if si < 0 or f0 < 0:
             continue
         t0, t1 = f0 * model.hop / SR, f1 * model.hop / SR
         if times[si] is None:
@@ -258,6 +310,8 @@ def align(emission: np.ndarray, sylls: List[dict], model: CtcModel, act: np.ndar
             times[si] = (times[si][0], t1)
     last = 0.0
     for i, t in enumerate(times):
+        if sylls[i]["line"] in left_out:
+            continue
         if t is None:
             times[i] = (last, last)
         last = times[i][1]

@@ -21,14 +21,15 @@ reranker and the syllable dictionary are part of the package.
 import logging
 import os
 import tempfile
-from typing import Callable, List, NamedTuple, Optional, Sequence
+from typing import Callable, List, NamedTuple, Optional, Sequence, Tuple
 
 import numpy as np
 
 from . import lyrics as lyrics_mod
 from . import rmvpe as rmvpe_mod
-from .ctc_aligner import CtcModel, align, close_line_gaps
+from .ctc_aligner import CtcModel, close_line_gaps
 from .cuenet import COMBO_MODEL_NAME, KINDS_MODEL_NAME, CueNet, binary_path
+from .lyrics_match import match_lyrics
 from .model_files import CTC_MODEL_ENV_VAR, CTC_MODEL_FILE_NAME, find_model
 from .note_timing import (estimate_grid, make_notes, note_kinds, pause_convention, rap_song, refine_segments,
                           render_note_file)
@@ -40,6 +41,10 @@ logger = logging.getLogger(__name__)
 
 SR = 16000
 VOICED_CONF = 0.15              # RMVPE voicing threshold
+# share of the lines left out from which lyrics_report asks whether the lyrics belong to the song: none of 226
+# validation songs with its own complete lyrics, 5 of 188 with lyrics from the web, 73 % with those of another song
+MANY_LEFT_OUT = 0.15
+SHORT_LINE = 36                 # characters of a line in a report with a limit
 
 
 class TimingModelError(Exception):
@@ -51,6 +56,42 @@ class TimingResult(NamedTuple):
     beat_ms: float
     gap_ms: float
     notes: List[dict]
+    left_out: Sequence[Tuple[float, str]] = ()      # (time in s, text) of the lines that are not sung ...
+    added: Sequence[Tuple[float, str]] = ()         # ... and of the repeats that the lyrics do not write out
+    labels: int = 0                                 # what lyrics.clean_lyrics took out of the text ...
+    written_out: int = 0                            # ... and the lines it added for "x2" and "[Chorus]"
+
+
+def lyrics_report(result: TimingResult, limit: int = 0) -> List[str]:
+    """ what differs between the lyrics and the note file, as text lines for the user: labels and counts that were
+        resolved, lines that were left out or added. limit: at most so many of each, shortened (for a small window) """
+    def clock(seconds: float) -> str:
+        return "{0}:{1:02d}".format(int(seconds) // 60, int(seconds) % 60)
+
+    def count(n: int) -> str:
+        return "1 line" if n == 1 else "{0} lines".format(n)
+
+    out = []
+    if result.labels:
+        out.append("lyrics: {0} without singing taken out (labels, tags)".format(count(result.labels)))
+    if result.written_out:
+        out.append("lyrics: {0} written out for repeats (\"x2\", \"[Chorus]\")".format(count(result.written_out)))
+    n_lines = max(1, len({s["line"] for s in result.sylls}) - len(result.added) + len(result.left_out))
+    for head, word, lines in (
+            ("left out, not found in the singing ({0} of {1} lines):".format(len(result.left_out), n_lines), "after",
+             result.left_out),
+            ("added, sung once more ({0}):".format(count(len(result.added))), "at", result.added)):
+        shown = lines
+        if limit:
+            shown = [(t, text if len(text) <= SHORT_LINE else text[:SHORT_LINE - 4] + " ...") for t, text in lines[:limit]]
+        if lines:
+            out += [head] + ["  {0} {1}  {2}".format(word, clock(t), text) for t, text in shown]
+        if len(shown) < len(lines):
+            out.append("  ... and {0} more".format(len(lines) - len(shown)))
+    if len(result.left_out) >= MANY_LEFT_OUT * n_lines:
+        out.append("warning: {0:.0f} % of the lines were not found in the singing, are these the lyrics of this song and "
+                   "this version of it?".format(100 * len(result.left_out) / n_lines))
+    return out
 
 
 def default_ctc_path() -> Optional[str]:
@@ -73,12 +114,14 @@ def rmvpe_midi(rmvpe: rmvpe_mod.Rmvpe, vocals: np.ndarray) -> np.ndarray:
 
 
 def notes_from_features(sylls: List[dict], emission: np.ndarray, ctc: CtcModel, probs: np.ndarray,
-                        kind_probs: Optional[np.ndarray], midi: np.ndarray,
-                        reranker: Optional[Reranker]) -> TimingResult:
+                        kind_probs: Optional[np.ndarray], midi: np.ndarray, reranker: Optional[Reranker],
+                        exact_lyrics: bool = False, wildcard: bool = True) -> TimingResult:
     """ steps 3 (alignment) and 4 from the computed features: the CTC emission of the vocals, the cuenet
-        probabilities (probs: activity, onset, offset; kind_probs: the note kind model) and the RMVPE track """
-    times = align(emission, sylls, ctc, act=probs[0], onset=probs[1])
-    times = close_line_gaps(sylls, times)
+        probabilities (probs: activity, onset, offset; kind_probs: the note kind model) and the RMVPE track.
+        exact_lyrics, wildcard: see TimingPipeline """
+    match = match_lyrics(emission, sylls, ctc, probs[0], probs[1], wildcard=wildcard, exact=exact_lyrics)
+    sylls = match.sylls
+    times = close_line_gaps(sylls, match.times)
     segments = refine_segments(sylls, times, midi, probs, reranker)
     segments = pause_convention(sylls, segments, voiced=midi > 0)
     beat_ms, gap_ms, _period_ms = estimate_grid(probs[1])
@@ -86,7 +129,7 @@ def notes_from_features(sylls: List[dict], emission: np.ndarray, ctc: CtcModel, 
     if kind_probs is not None and kind_probs.shape[0] >= 6:
         kinds = rap_song(segments, note_kinds(segments, kind_probs))
     gap_ms, notes = make_notes(sylls, segments, beat_ms, gap_ms, kinds)
-    return TimingResult(sylls, beat_ms, gap_ms, notes)
+    return TimingResult(sylls, beat_ms, gap_ms, notes, match.left_out, match.added)
 
 
 def header_lines(artist: str, title: str, language: str, audio_name: str) -> List[str]:
@@ -97,17 +140,25 @@ def header_lines(artist: str, title: str, language: str, audio_name: str) -> Lis
 
 class TimingPipeline:
     """ lyrics + audio -> note file. Only one model is in memory at a time: it is loaded for its step and dropped when
-        the next one is loaded (all of them together need more than 8 GB of graphics memory) """
+        the next one is loaded (all of them together need more than 8 GB of graphics memory).
+
+        The lyrics may differ from the singing: labels like "[Chorus]" and counts like "x2" are resolved
+        (lyrics.clean_lyrics), a line that is not sung is left out, a repeat that is not written out is added
+        (lyrics_match.py). exact_lyrics: none of this, every line is sung once and in this order, a hyphen in a word
+        separates its syllables. wildcard=False: in addition all singing belongs to the lyrics, the alignment of
+        version 2.1.0 """
 
     def __init__(self, ctc_model: Optional[str] = None, vocal_model: Optional[str] = None,
                  rmvpe_model: Optional[str] = None, gpu: Optional[bool] = None, use_reranker: bool = True,
-                 num_threads: int = 0):
+                 num_threads: int = 0, exact_lyrics: bool = False, wildcard: bool = True):
         self.ctc_model = ctc_model or default_ctc_path()
         self.vocal_model = vocal_model or default_vocal_path()
         self.rmvpe_model = rmvpe_model or rmvpe_mod.default_model_path()
         self.gpu = gpu_available() if gpu is None else gpu
         self.use_reranker = use_reranker
         self.num_threads = num_threads
+        self.exact_lyrics = exact_lyrics or not wildcard
+        self.wildcard = wildcard
         self._models = {}
         self.cpu_fallbacks: List[str] = []      # models that failed on the GPU and run on the CPU since
 
@@ -162,16 +213,19 @@ class TimingPipeline:
     def analyse(self, audio_path: str, lyrics_text: str, language: str, mode: str = "dict",
                 progress: Optional[Callable[[int, int], None]] = None,
                 status: Optional[Callable[[str], None]] = None):
-        """ steps 1 - 4 for one song: (TimingResult, mix, vocals), mix and vocals as 16 kHz 16 bit samples.
-            progress(done, total) reports the separation, status(text) the steps """
+        """ steps 1 - 4 for one song: (TimingResult, mix, vocals), mix and vocals as 16 kHz 16 bit samples. mode: see
+            lyrics.syllables; progress(done, total) reports the separation, status(text) the steps """
         missing = self.missing_models()
         if missing:
             raise TimingModelError("the automatic timing needs these downloads: {0} (ultrastar-pitch "
                                    "--download-models)".format(", ".join(missing)))
         say = status or (lambda text: None)
-        sylls = lyrics_mod.syllables(lyrics_text, language, mode)
+        cleaned = lyrics_mod.CleanLyrics(lyrics_text, 0, 0)
+        if not self.exact_lyrics and mode == "dict":
+            cleaned = lyrics_mod.clean_lyrics(lyrics_text, language)
+        sylls = lyrics_mod.syllables(cleaned.text, language, mode, split_compounds=not self.exact_lyrics)
         if not sylls:
-            raise ValueError("the lyrics contain no words")
+            raise lyrics_mod.LyricsError("the lyrics contain no words")
         parser = ProjectParser()
         say("decoding the audio")
         mix = np.asarray(parser.decode_audio_file(audio_path, SR), dtype=np.int16)
@@ -188,8 +242,9 @@ class TimingPipeline:
         ctc = self._model("ctc")
         say("notes")
         reranker = self._model("reranker") if self.use_reranker else None
-        result = notes_from_features(sylls, emission, ctc, probs, kind_probs, midi, reranker)
-        return result, mix, vocals
+        result = notes_from_features(sylls, emission, ctc, probs, kind_probs, midi, reranker, self.exact_lyrics,
+                                     self.wildcard)
+        return result._replace(labels=cleaned.labels, written_out=cleaned.written_out), mix, vocals
 
     def create(self, audio_path: str, lyrics_text: str, language: str, artist: str, title: str, output: str,
                detection_pipeline=None, postproc: bool = True,

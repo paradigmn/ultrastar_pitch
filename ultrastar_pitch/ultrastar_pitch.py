@@ -128,8 +128,8 @@ def artist_title(args, parser: argparse.ArgumentParser) -> tuple:
 def create_notes(args, parser: argparse.ArgumentParser, detection_pipeline: DetectionPipeline) -> int:
     """ --lyrics: the automatic timing, a complete note file from the audio file and its lyrics; returns the
         exit code """
-    from .lyrics import read_lyrics_file
-    from .timing_pipeline import TimingModelError, TimingPipeline
+    from .lyrics import LyricsError, read_lyrics_file
+    from .timing_pipeline import TimingModelError, TimingPipeline, lyrics_report
 
     audio = args.input
     if not os.path.isfile(audio):
@@ -144,7 +144,8 @@ def create_notes(args, parser: argparse.ArgumentParser, detection_pipeline: Dete
     output = args.output or os.path.splitext(audio)[0] + ".txt"
     if os.path.exists(output) and not args.force:
         sys.exit("error: {0} exists, nothing written (--force overwrites it)".format(output))
-    pipeline = TimingPipeline(ctc_model=args.ctc_model, vocal_model=args.vocal_model, rmvpe_model=args.rmvpe_model)
+    pipeline = TimingPipeline(ctc_model=args.ctc_model, vocal_model=args.vocal_model, rmvpe_model=args.rmvpe_model,
+                              exact_lyrics=args.exact_lyrics, wildcard=args.wildcard)
     missing = pipeline.missing_models()
     if missing:
         sys.exit("error: the automatic timing needs these models: {0}; download them with: ultrastar-pitch "
@@ -162,8 +163,12 @@ def create_notes(args, parser: argparse.ArgumentParser, detection_pipeline: Dete
         result = pipeline.create(audio, read_lyrics_file(args.lyrics), args.language, artist, title, output,
                                  detection_pipeline=detection_pipeline, postproc=args.no_postproc,
                                  progress=progress, status=status)
-    except TimingModelError as err:
+    except (TimingModelError, LyricsError) as err:
         sys.exit("error: {0}".format(err))
+    for line in lyrics_report(result):
+        print(line)
+    if result.left_out or result.added:
+        print("check these passages (--exact-lyrics takes every line exactly as it is written)")
     notes = result.notes
     kinds = collections.Counter(n["kind"] for n in notes)
     print("wrote {0}: {1} lines, {2} notes ({3} golden, {4} freestyle, {5} rap), #BPM {6:.2f}, #GAP {7:.0f} ms "
@@ -289,9 +294,26 @@ def main():
         default=None,
         metavar="FILE",
         help="automatic timing: write a complete note file for the audio file (the first argument) and these "
-        "lyrics (plain text, one line per sung phrase, repetitions written out, words may be pre-hyphenated); "
-        "needs --language and the models lyrics, vocals and rmvpe (--download-models). The note file is written "
-        "next to the audio file as <audio name>.txt (or -o), an existing file only with --force",
+        "lyrics (plain text, one line per sung phrase; lyrics from the web work as they are: labels like [Chorus] and "
+        "counts like x2 are resolved, lines that are not sung are left out, repeats that are not written out are "
+        "added, and the program lists them); needs --language and the models lyrics, vocals and rmvpe "
+        "(--download-models). The note file is written next to the audio file as <audio name>.txt (or -o), an "
+        "existing file only with --force",
+    )
+    parser.add_argument(
+        "--exact-lyrics",
+        default=False,
+        action="store_true",
+        help="with --lyrics: take the lyrics exactly as they are written: every line once and in this order, a hyphen "
+        "in a word separates its syllables",
+    )
+    parser.add_argument(
+        "--no-wildcard",
+        dest="wildcard",
+        default=True,
+        action="store_false",
+        help="with --lyrics: like --exact-lyrics, and all singing belongs to the lyrics (without room for ad-libs "
+        "before, between and after the lines), the alignment of version 2.1.0",
     )
     parser.add_argument(
         "--language",
