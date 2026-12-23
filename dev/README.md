@@ -9,6 +9,7 @@ The package itself lives in `ultrastar_pitch/`; everything here is for developme
 | `dev/lists/` | song lists (e.g. `exclude.txt`, the song selections of the evaluation runs) | no |
 | `dev/results/` | measurement results (`scores.csv` of `label_quality.py`, batch CSVs and logs) | no |
 | `dev/testdata/` | test audio and note files (`song.mp3`, `notes.txt`, ...) | no |
+| `tests/` (repo root) | automatic tests of the package (pytest, see "tests" in the main README), no songs or large models needed | yes |
 | `models/` (repo root) | large ONNX models: `rmvpe.onnx` (Hugging Face `Scicom-intl/rmvpe-onnx`), `htdemucs_vocals_nostft_2026_12_15.onnx` (the separation model without STFT of models-v3, `export_demucs_vocals.py --vocals-only --no-stft` + `onnx_fp16_storage.py --exact`), `htdemucs_vocals.onnx` (the float16 storage version of models-v1, `onnx_fp16_storage.py --constants` of the `export_demucs_vocals.py --vocals-only` export, which is kept as `htdemucs_vocals.fp32.onnx`), `ctc_lyrics_2026_12_14.onnx` + `.json` (the lyrics alignment model of models-v3) | no |
 | `songs/` (repo root) | the karaoke song database | no |
 
