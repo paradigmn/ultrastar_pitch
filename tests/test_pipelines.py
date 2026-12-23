@@ -13,6 +13,7 @@ from conftest import needs_ffmpeg, read, write, write_wav
 from ultrastar_pitch import detection_pipeline, rmvpe, timing_pipeline
 from ultrastar_pitch.audio_preprocessor import AudioPreprocessor
 from ultrastar_pitch.detection_pipeline import DetectionPipeline
+from ultrastar_pitch.line_confidence import RISK_LIMIT
 from ultrastar_pitch.lyrics import LyricsError
 from ultrastar_pitch.note_timing import render_note_file
 from ultrastar_pitch.pitch_classifier import PitchClassifier
@@ -155,6 +156,29 @@ def test_separation_and_rmvpe_are_never_loaded_together(tmp_path, monkeypatch):
     assert len(counts) == 0
 
 
+@needs_ffmpeg
+@pytest.mark.parametrize("given", [False, True])
+def test_mix_and_vocals_get_their_own_salience(tmp_path, monkeypatch, given):
+    """from RMVPE, or from the automatic timing, which has it already"""
+    notes = synth.sing(synth.ENGLISH[:2])
+    seconds = notes[-1].end + 1.0
+    old, new = song_folder(tmp_path, notes)
+    mix = np.round(synth.tones(notes, seconds) * 20000).astype(np.int16)
+    saliences = [FakeRmvpe([n._replace(pitch=n.pitch + k) for n in notes], seconds).sal for k in (0, 1)]
+    pipe, seen = detection(), []
+    original = pipe.note_scores
+
+    class Model:
+        def salience(self, audio):
+            assert not given, "RMVPE runs although its output is known"
+            return saliences[int(np.abs(audio).max() < np.abs(mix).max() / 65536)]          # the vocals are quieter
+    monkeypatch.setattr(pipe, "_get_rmvpe", Model)
+    monkeypatch.setattr(pipe, "note_scores", lambda *args: seen.append(args[-1]) or original(*args))
+    pipe.transform(old, new, use_vocals=True, audio=(mix, mix // 4), saliences=tuple(saliences) if given else None)
+    assert len(seen) == 2 and all(np.allclose(a, b) for a, b in zip(seen, saliences))
+    assert pipe.last_models == "pitchnet+rmvpe+context" and pipe.last_sources == "mix+vocals"
+
+
 # ------------------------------------------------------------------------------------------------ automatic timing
 class FakeModels:
     """the models of the automatic timing for one timeline; keeps a list of what was loaded"""
@@ -162,6 +186,10 @@ class FakeModels:
     def __init__(self, notes, tail=4.0):
         self.notes, self.duration = notes, notes[-1].end + tail
         self.alive, self.loaded, self.fail_on_gpu, self.level = weakref.WeakSet(), [], set(), 8.0
+        self.gain = 1                       # the vocals are the mix times this
+
+    def salience(self, _audio):
+        return FakeRmvpe(self.notes, self.duration).sal
 
     def install(self, monkeypatch, tmp_path, meta):
         fake = self
@@ -182,13 +210,13 @@ class FakeModels:
             def separate(self, wav, progress=None):
                 if progress:
                     progress(1, 1)
-                return wav
+                return wav if fake.gain == 1 else (wav * fake.gain).astype(wav.dtype)
 
             def probs(self, _vocals, _mix):
                 return synth.cuenet(fake.notes, fake.duration)[:3 if self.name == "combo" else 6]
 
-            def salience(self, _audio):
-                return FakeRmvpe(fake.notes, fake.duration).sal
+            def salience(self, audio):
+                return fake.salience(audio)
 
             def emission(self, _audio):
                 return synth.emission(fake.notes, fake.duration, level=fake.level)
@@ -275,6 +303,66 @@ def test_exact_lyrics(timing, tmp_path, monkeypatch, options, weight):
 
 
 @needs_ffmpeg
+def test_uncertain_lines(timing, tmp_path, monkeypatch):
+    """a line that is not sung has to go somewhere with exact lyrics; the note file is the same as without the list"""
+    fake, paths, audio, text = timing
+    fake.level = 15.0
+    lines = text.splitlines(True)
+    text, pipe = "".join(lines[:3] + ["Win-ter comes and stays a while\n"] + lines[3:]), TimingPipeline(
+        gpu=False, exact_lyrics=True, **paths)
+    result = pipe.create(audio, text, "en", "a", "b", str(tmp_path / "out.txt"))
+    [(start, line, risk)] = result.uncertain
+    first = next(n for n in result.notes if n["line"] == 3)
+    # a line whose start is given is not listed: the user has seen to it
+    given = text.replace("Win-ter", "@0:{0:04.1f} Win-ter".format(start))
+    assert pipe.create(audio, given, "en", "a", "b", str(tmp_path / "given.txt")).uncertain == []
+    assert line == "Winter comes and stays a while" and RISK_LIMIT <= risk <= 1
+    assert start == pytest.approx((first["beat"] * result.beat_ms + result.gap_ms) / 1000)
+    monkeypatch.setattr(timing_pipeline, "line_risks", lambda *_args: {})
+    assert pipe.create(audio, text, "en", "a", "b", str(tmp_path / "same.txt")).uncertain == []
+    assert read(tmp_path / "same.txt") == read(tmp_path / "out.txt")
+
+
+@needs_ffmpeg
+def test_added_repeats_are_not_listed_as_uncertain(timing, tmp_path, monkeypatch):
+    fake, paths, audio, text = timing
+    fake.notes = synth.sing(synth.ENGLISH + synth.ENGLISH[4:])
+    fake.duration, fake.level = fake.notes[-1].end + 4.0, 15.0
+    monkeypatch.setattr(timing_pipeline, "line_risks", lambda _emission, sylls, *_args: {s["line"]: 0.9 for s in sylls})
+    result = TimingPipeline(gpu=False, **paths).create(audio, text, "en", "a", "b", str(tmp_path / "out.txt"))
+    assert [x for _, x, _ in result.uncertain] == [x.replace("-", "") for x, _ in synth.ENGLISH]
+    assert len(result.added) == 2 and len({n["line"] for n in result.notes}) == 8
+
+
+@needs_ffmpeg
+def test_the_pitch_detection_gets_the_output_of_rmvpe(timing, tmp_path, monkeypatch):
+    """it runs once per source; the sung pitch comes from the vocals, one semitone higher than the mix in this test"""
+    fake, paths, audio, text = timing
+    fake.gain, heard, seen = 0.25, [], {}
+
+    def salience(samples):
+        heard.append(float(np.abs(samples).max()))
+        up = int(heard[-1] < 0.6 * heard[0])
+        return FakeRmvpe([n._replace(pitch=n.pitch + up) for n in fake.notes], fake.duration).sal
+    monkeypatch.setattr(fake, "salience", salience)
+
+    class Pitches:
+        def release_models(self):
+            pass
+
+        def transform(self, *_files, **options):
+            seen.update(options)
+    pipe = TimingPipeline(gpu=False, **paths)
+    analysis = pipe.analyse(audio, text, "en")[2]
+    assert len(heard) == 2 and 0 < heard[1] < 0.3 * heard[0]
+    assert sorted({round(float(m)) - 61 for m in analysis.midi if m > 0}) == sorted({n.pitch for n in fake.notes})
+    pipe.create(audio, text, "en", "a", "b", str(tmp_path / "out.txt"), detection_pipeline=Pitches())
+    assert [np.abs(x).max() for x in seen["audio"]] == [np.abs(seen["audio"][0]).max(), np.abs(analysis.vocals).max()]
+    assert np.array_equal(seen["saliences"][0], analysis.salience_mix) and np.array_equal(
+        seen["saliences"][1], analysis.salience_vocals) and not np.array_equal(*seen["saliences"])
+
+
+@needs_ffmpeg
 def test_one_large_model_at_a_time(timing, tmp_path):
     """with all models in memory the last step failed on graphics cards with 8 GB (2.1.0)"""
     fake, paths, audio, text = timing
@@ -283,6 +371,28 @@ def test_one_large_model_at_a_time(timing, tmp_path):
     assert [x[0] for x in fake.loaded] == ["separator", "combo", "kinds", "rmvpe", "ctc"]
     assert all(gpu for _, gpu, _ in fake.loaded) and all(others == 0 for _, _, others in fake.loaded)
     assert pipe._models == {} and pipe.cpu_fallbacks == []
+
+
+@needs_ffmpeg
+def test_second_run_with_other_lyrics(timing, tmp_path, monkeypatch):
+    """the networks run once per song, the second run needs only their results"""
+    fake, paths, audio, text = timing
+    out = [str(tmp_path / name) for name in ("first.txt", "again.txt", "shorter.txt", "without.txt")]
+    first = TimingPipeline(gpu=False, cache=True, **paths).create(audio, text, "en", "a", "b", out[0], detection())
+    loaded, steps = len(fake.loaded), []
+    assert [x[0] for x in fake.loaded] == ["separator", "combo", "kinds", "rmvpe", "ctc"]
+    again = TimingPipeline(gpu=False, cache=True, **paths).create(audio, text, "en", "a", "b", out[1], detection(),
+                                                                  status=steps.append)
+    assert [x[0] for x in fake.loaded[loaded:]] == ["ctc"]              # only its alphabet
+    assert "separating the vocals" not in steps and "using the analysis of the last run" in steps
+    assert again == first and read(out[1]) == read(out[0])
+    lines = text.splitlines(True)[1:]
+    shorter = TimingPipeline(gpu=False, cache=True, **paths).create(audio, "".join(lines), "en", "a", "b", out[2])
+    assert len({n["line"] for n in shorter.notes}) == 5 and [x[0] for x in fake.loaded[loaded + 1:]] == ["ctc"]
+    # not kept and not used without the option, the result is the same
+    loaded = len(fake.loaded)
+    TimingPipeline(gpu=False, **paths).create(audio, text, "en", "a", "b", out[3], detection())
+    assert len(fake.loaded) == loaded + 5 and read(out[3]) == read(out[0])
 
 
 @needs_ffmpeg

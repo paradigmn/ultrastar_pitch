@@ -32,6 +32,7 @@ from .model_download import (
     obsolete_files,
     remove_files,
 )
+from .analysis_cache import KEEP_SONGS, cache_dir
 from .model_files import CTC_MODEL_ENV_VAR, user_model_dir
 from .onnx_providers import package_conflict
 from . import note_hygiene
@@ -146,7 +147,7 @@ def create_notes(args, parser: argparse.ArgumentParser, detection_pipeline: Dete
     if os.path.exists(output) and not args.force:
         sys.exit("error: {0} exists, nothing written (--force overwrites it)".format(output))
     pipeline = TimingPipeline(ctc_model=args.ctc_model, vocal_model=args.vocal_model, rmvpe_model=args.rmvpe_model,
-                              exact_lyrics=args.exact_lyrics, wildcard=args.wildcard)
+                              exact_lyrics=args.exact_lyrics, wildcard=args.wildcard, cache=args.cache)
     missing = pipeline.missing_models()
     if missing:
         sys.exit("error: the automatic timing needs these models: {0}; download them with: ultrastar-pitch "
@@ -168,8 +169,11 @@ def create_notes(args, parser: argparse.ArgumentParser, detection_pipeline: Dete
         sys.exit("error: {0}".format(err))
     for line in lyrics_report(result):
         print(line)
+    if result.left_out or result.added or result.uncertain:
+        print("check these passages. To correct a line, write its start in front of it in the lyrics (\"@1:15 the text of "
+              "the line\")\nand run again with --force" + (", which is much faster than the first time" if args.cache else ""))
     if result.left_out or result.added:
-        print("check these passages (--exact-lyrics takes every line exactly as it is written)")
+        print("(--exact-lyrics takes every line exactly as it is written)")
     notes = result.notes
     kinds = collections.Counter(n["kind"] for n in notes)
     print("wrote {0}: {1} lines, {2} notes ({3} golden, {4} freestyle, {5} rap), #BPM {6:.2f}, #GAP {7:.0f} ms "
@@ -297,7 +301,8 @@ def main():
         help="automatic timing: write a complete note file for the audio file (the first argument) and these "
         "lyrics (plain text, one line per sung phrase; lyrics from the web work as they are: labels like [Chorus] and "
         "counts like x2 are resolved, lines that are not sung are left out, repeats that are not written out are "
-        "added, and the program lists them); needs --language and the models lyrics, vocals and rmvpe "
+        "added, and the program lists them, also lines that may be in the wrong place; \"@1:15\" in front of a line or "
+        "word says when it starts); needs --language and the models lyrics, vocals and rmvpe "
         "(--download-models). The note file is written next to the audio file as <audio name>.txt (or -o), an "
         "existing file only with --force",
     )
@@ -343,6 +348,14 @@ def main():
         default=False,
         action="store_true",
         help="with --lyrics: overwrite an existing note file",
+    )
+    parser.add_argument(
+        "--no-cache",
+        dest="cache",
+        default=True,
+        action="store_false",
+        help="with --lyrics: do not keep the analysis of the song (the last {0} songs stay in {1}, so another run with "
+        "corrected lyrics is fast) and do not use a kept one".format(KEEP_SONGS, cache_dir().replace("%", "%%")),
     )
     parser.add_argument(
         "--download-models",

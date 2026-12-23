@@ -91,13 +91,14 @@ def filled(window, monkeypatch, tmp_path):
     calls = []
 
     def create(self, audio, text, language, artist, title, output, **options):
-        calls.append(dict(text=text, language=language, artist=artist, title=title, exact=self.exact_lyrics, **options))
+        calls.append(dict(text=text, language=language, artist=artist, title=title, exact=self.exact_lyrics,
+                          cache=self.cache, **options))
         options["status"]("notes")
         with open(output, "w", encoding="utf-8") as file:
             file.write("new")
         sylls = [dict(line=k, text="la", word_start=True) for k in range(3)]
         return TimingResult(sylls, 25.0, 0.0, [dict(kind="*", beat=0, length=4, pitch=0, text="la", line=0)],
-                            [(83.0, "Never sung")], [(130.5, "Once more")])
+                            [(83.0, "Never sung")], [(130.5, "Once more")], [(75.2, "Where is it", 0.4)])
     monkeypatch.setattr(timing_pipeline.TimingPipeline, "create", create)
     monkeypatch.setattr(timing_pipeline.TimingPipeline, "missing_models", lambda self: [])
     (tmp_path / "song.mp3").write_bytes(b"")
@@ -118,7 +119,8 @@ def test_note_file_from_lyrics(window, filled, tmp_path):
     assert read(tmp_path / "out.txt") == "new"
     kind, _, message = window.shown[-1]
     assert kind == "showinfo" and "1 lines, 1 notes (1 golden)" in message
-    assert "after 1:23  Never sung" in message and "at 2:10  Once more" in message
+    assert "after 1:23  Never sung" in message and "at 2:10  Once more" in message and "at 1:15  Where is it" in message
+    assert "@1:15" in message and filled.calls[0]["cache"]
 
 
 def test_exact_lyrics(window, filled):

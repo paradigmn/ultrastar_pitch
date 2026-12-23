@@ -78,6 +78,17 @@ The program lists the lines it left out or added with their times, so that they 
 complete, `--exact-lyrics` (gui: "Lyrics are exact") is slightly better: every line is used once and in this order,
 exactly as it is written. `--no-wildcard` also expects all singing to be in the lyrics, like version 2.1.0.
 
+The program also lists the lines that may be in the wrong place, about two per song. If one of them is, write the right
+time in front of it in the lyrics and run the program again with `--force` (gui: "Create" once more):
+
+    @1:15 Where is it now
+
+The time may be a second off, and it can also stand in front of a word in the middle of a line ("Where is @1:17.5 it
+now"). The word then starts there, the other lines are placed around it, and its line is not left out. The second run
+takes seconds instead of minutes, because the analysis of the last five songs is kept (about 30 MB per song, in
+`~/.cache/ultrastar_pitch`, on windows `%LOCALAPPDATA%\ultrastar_pitch\cache`; the folder can be deleted at any time,
+`--no-cache` keeps nothing).
+
 How it works: the vocals are separated; a small note model (cuenet, part of the package) reads vocals and mix and
 finds per 10 ms where notes start, sound and end and which notes are golden or freestyle; the lyrics are split into
 syllables (the splits the community note files use most for a word, else the hyphenation patterns of
@@ -110,6 +121,11 @@ chosen as well, so expect a little less on other songs:
 | | words found within 100 ms (missing and additional words count as errors) | 79.4 % | 81.8 % |
 | text of the note file (249 songs) | words more than half a second off | 2.0 % | 1.5 % (`--exact-lyrics`: 1.3 %) |
 | | lines that start within 100 ms | 86.0 % | 87.1 % |
+
+The list of uncertain lines was checked on the same songs. With the text of the note file 3.4 % of the lines are listed;
+they hold 65 % of the words that are more than half a second off, and 59 % of them really have such a word. With lyrics
+from the web 5.0 % are listed, 46 % and 39 %. Correcting them once with `@1:15` removed 38 % of the words that are more
+than half a second off (web: 25 %), simulated with times that are up to half a second off themselves.
 
 The result is a first draft to check and correct in an editor: first the lines the program lists, then ad-libs and
 backing vocals that are as loud as the lead, which can still pull a syllable away from its place. With the lyrics of
@@ -201,6 +217,7 @@ Command line options for non-graphical execution:
 | --artist, --title | with --lyrics: #ARTIST and #TITLE (default: from the file name "Artist - Title") |
 | --ctc-model | with --lyrics: path of the lyrics alignment model (ctc_lyrics_2026_12_14.onnx) |
 | --force | with --lyrics: overwrite an existing note file |
+| --no-cache | with --lyrics: do not keep the analysis of the song for a faster second run, and use none that was kept |
 | -a   | show prediction accuracy (debug flag) |
 | -l   | set logging level (debug flag)        |
   
@@ -274,6 +291,8 @@ The software consists of various modules:
 | cuenet                  | note activity, start, end and note kinds per 10 ms (automatic timing) |
 | ctc_aligner             | align the letters of the lyrics to the vocals (CTC model)  |
 | lyrics_match            | leave out lines that are not sung, add repeats that are not written out |
+| line_confidence         | which lines may be in the wrong place                      |
+| analysis_cache          | keep the output of the networks for another run with corrected lyrics |
 | onset_reranker          | choose the start of every syllable among the note starts   |
 | note_timing             | notes, melisma, pauses, tempo grid, note kinds, line breaks |
 | TimingPipeline          | lyrics + audio -> complete note file                       |
@@ -284,7 +303,7 @@ Each module can be used in your own project. Just import it like this:
 ### changelog
 | version | changelog                                                                             |
 |---------|---------------------------------------------------------------------------------------|
-| next    | automatic timing with lyrics from the web: lines that are not sung are left out, repeats that are not written out are added, "[Chorus]" and "x2" are resolved, and the program lists what it changed (`--exact-lyrics` or the checkbox in the gui switch it off); singing that is not in the lyrics no longer pulls the lines away from their place (`--no-wildcard` for the alignment of 2.1.0); the words of a compound ("ammonia-scented") get their syllables; numbers like "1,250" are no longer read as a year; unusable lyrics give a message instead of a traceback; automatic tests; automatic timing and vocal separation on smaller graphics cards: the models are loaded one after the other, 3.5 GB of free graphics memory are enough (with 8 GB or less the automatic timing of 2.1.0 stopped at the last step without a note file); the Python package installs the CPU package of ONNX Runtime (28 instead of 251 MB on linux, 17 instead of 159 MB on windows), so an NVIDIA graphics card needs one more step (see installation, also for updates with pip); the telemetry of ONNX Runtime is switched off; the binaries contain only the hyphenation dictionaries the tool uses (English and German); written note files get the usual permissions on linux and macOS (those of the file they replace, else the umask default) instead of 0600 |
+| next    | automatic timing with lyrics from the web: lines that are not sung are left out, repeats that are not written out are added, "[Chorus]" and "x2" are resolved, and the program lists what it changed (`--exact-lyrics` or the checkbox in the gui switch it off); lines that may be in the wrong place are listed as well, and a time in the lyrics ("@1:15" in front of a line or word) corrects them; another run for one of the last five songs takes seconds instead of minutes (`--no-cache` keeps nothing); singing that is not in the lyrics no longer pulls the lines away from their place (`--no-wildcard` for the alignment of 2.1.0); the words of a compound ("ammonia-scented") get their syllables; numbers like "1,250" are no longer read as a year; unusable lyrics give a message instead of a traceback; automatic tests; automatic timing and vocal separation on smaller graphics cards: the models are loaded one after the other, 3.5 GB of free graphics memory are enough (with 8 GB or less the automatic timing of 2.1.0 stopped at the last step without a note file); the Python package installs the CPU package of ONNX Runtime (28 instead of 251 MB on linux, 17 instead of 159 MB on windows), so an NVIDIA graphics card needs one more step (see installation, also for updates with pip); the telemetry of ONNX Runtime is switched off; the binaries contain only the hyphenation dictionaries the tool uses (English and German); written note files get the usual permissions on linux and macOS (those of the file they replace, else the umask default) instead of 0600 |
 | 2.1.0   | automatic timing: complete note files from audio and lyrics (`--lyrics`, gui "Create from lyrics..."); pitch model pitchnet_2026_12_12 and note context network trained without the notes whose labels four other votes contradict; vocal separation without the STFT in the model file (91 MB) and with chunks that overlap by 0.16 s (about a quarter faster); new downloads in the pre-release models-v3; linux binary (AppImage); the binaries contain an audio-only FFmpeg 9.0.3 (LGPL); gui layout that adapts to the system fonts; old model files are deleted on request (gui, `--remove-old-models`); python 3.10 or newer; the CPU package of onnxruntime where no GPU package exists (e.g. macOS) |
 | 2.0.0   | new pitch model pitchnet_2026_11_13 (per frame, tuning corrected) and note context network (197 test songs 78.8 % -> 83.8 % of the notes exact), note file format v1/v2, optional RMVPE ensemble and vocal separation, timing check, repetition pooling and soft key prior, note file checks and fixes (rules of ultrastar-scripts) also without the pitch detection for whole folders, pitches keep their octave, evaluation scripts in dev/ |
 | 1.0.1   | fixed encoding issues and enforce python version                                      |

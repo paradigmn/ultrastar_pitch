@@ -15,6 +15,8 @@ Every word is split into syllables (the notes of the file):
     (binaries/syllable_dict.json, English and German, made by dev/syllable_dict.py from the training files);
   - any other word is split by pyphen (hyphenation patterns of LibreOffice).
 Digits in English and German lyrics become words (expand_numbers), so they can be aligned and get notes.
+A time in front of a word ("@1:23.5 Where is it") is not sung: it says where this word starts, for a passage that the
+alignment put in the wrong place. A second more or less does not matter.
 Ported from dev/timing_baseline_ctc.py (read_syllables, --syllables dict / hyph, --numbers expand).
 """
 
@@ -61,6 +63,8 @@ _LABEL_COUNTS = (re.compile(r"(?:" + _IN_BRACKETS + r"|(?<!\S)" + _TIMES + r")\s
 _MAX_COUNT = 20
 _TIME_STAMP_RE = re.compile(r"\[\d{1,3}:\d{2}(?:[.:]\d{1,3})?\]|<\d{1,3}:\d{2}(?:[.:]\d{1,3})?>")
 _AND = {"en": "and", "de": "und"}
+# "@1:23.5": the word after it starts at this time
+_START_RE = re.compile(r"(?<!\S)@(\d{1,3}):([0-5]?\d(?:[.,]\d{1,3})?)(?!\S)")
 
 
 class LyricsError(ValueError):
@@ -110,34 +114,50 @@ def _label(line: str) -> Optional[Tuple[str, int]]:
     return {"ref": "refrain"}.get(name, name) + number, count
 
 
+def _without_starts(lines: Sequence[str]) -> List[str]:
+    """ for the repeats of a line: a given start ("@1:23") is only true for the first time """
+    return [" ".join(_START_RE.sub("", line).split()) if "@" in line else line for line in lines]
+
+
 def clean_lyrics(text: str, language: str = "en") -> CleanLyrics:
     """ lyrics from the web as they are sung: section labels, tags and time stamps (LRC files) taken out, a line or a
         part with a count ("x2") written that often, a label without a text replaced by the text of this part further
         up; "&" as a word, other words without letters or digits ("-", "♪") taken out. Only clear cases, any other
-        line stays: the alignment can leave out what is not sung (lyrics_match.py) """
-    items = []                                          # (kind, text, count), kind: label, line, count or empty
+        line stays: the alignment can leave out what is not sung (lyrics_match.py). Given starts ("@1:23") stay """
+    # (kind, text, count, start), kind: label, line, count or empty, start: "@1:23" in front of it
+    items = []
+    start = ""
     for raw in text.splitlines():
         line = _TIME_STAMP_RE.sub("", raw).strip()
+        match = _START_RE.match(line)
+        if match:
+            start, line = match.group(0), line[match.end():].strip()
+            if not line:
+                continue                                # the start of the next line
         label = _label(line)
         if label is not None:
-            items.append(("label",) + label)
+            items.append(("label",) + label + (start,))
+            start = ""
             continue
         match = _PART_AND_LINE_RE.fullmatch(line)
         if match:
-            items.append(("label",) + (_label(match.group("part") + ":") or ("", 1)))
+            items.append(("label",) + (_label(match.group("part") + ":") or ("", 1)) + ("",))
             line = match.group("line")
         line, count = _take_count(line, _LINE_COUNTS)
         line = re.sub(r"\s+([.,;:!?…]+)(?=\s|$)", r"\1", line)      # "wait ..." -> "wait..."
         words = [_AND.get(language, w) if w == "&" else w for w in line.split()]
         words = [w for w in words if any(c.isalnum() for c in w)]
-        items.append(("line" if words else "count" if count > 1 else "empty", " ".join(words) or raw.strip(), count))
+        kind = "line" if words else "count" if count > 1 else "empty"
+        items.append((kind, " ".join(words) or line, count, start if words else ""))
+        start = "" if words else start
 
     def block(k: int) -> Tuple[List[str], int]:
         """ the lines from item k on up to an empty line or a label; the number of the item after them """
         lines: List[str] = []
         while k < len(items) and items[k][0] in ("line", "count"):
-            kind, line, count = items[k]
-            lines = lines * count if kind == "count" else lines + [line] * count
+            kind, line, count, begin = items[k]
+            new = lines if kind == "count" else [(begin + " " + line).strip()]
+            lines = (lines if kind != "count" else []) + new + _without_starts(new) * (count - 1)
             k += 1
         return lines, k
 
@@ -146,27 +166,34 @@ def clean_lyrics(text: str, language: str = "en") -> CleanLyrics:
 
     out: List[str] = []
     parts: Dict[str, List[str]] = {}                    # name -> its text, also under the name without the number
-    k = 0
+    k, start = 0, ""
     while k < len(items):
-        kind, name, count = items[k]
+        kind, name, count, begin = items[k]
         lines, after = block(k + (kind != "line"))      # a text belongs to the label directly above it
         k = max(after, k + 1)
         base = re.fullmatch(r"(?:" + _VERSES + r")(.*)", name) if kind == "label" else None
+        new: List[str] = []
         if kind != "label" or not name:
-            out += lines
+            new = lines
         elif lines:
-            parts.setdefault(name, lines)
+            again = _without_starts(lines)
+            parts.setdefault(name, again)
             if not base:
-                parts.setdefault(name.rstrip("0123456789"), lines)
-            out += lines * count
+                parts.setdefault(name.rstrip("0123456789"), again)
+            new = lines + again * (count - 1)
         elif not base or base.group(1):                 # a label without a text ("[Verse]" could be any of them)
             known = parts.get(name) or (None if base else parts.get(name.rstrip("0123456789")))
             below = next((i for i in range(k, len(items)) if items[i][0] != "empty"), len(items))
             following = block(below)[0]
             if known and not (following and letters(following[0]) == letters(known[0])):
-                out += known * count                    # else its text follows after an empty line
-    n_lines = sum(kind == "line" for kind, _, _ in items)
-    n_labels = sum(kind in ("label", "count") or (kind == "empty" and bool(line)) for kind, line, _ in items)
+                new = known * count                     # else its text follows after an empty line
+        if kind == "label" and begin:                   # "@1:23 [Chorus]": its first line starts there
+            start = begin
+        if start and new:
+            new, start = [start + " " + new[0]] + new[1:], ""
+        out += new
+    n_lines = sum(kind == "line" for kind, *_ in items)
+    n_labels = sum(kind in ("label", "count") or (kind == "empty" and bool(line)) for kind, line, *_ in items)
     return CleanLyrics("".join(line + "\n" for line in out), n_labels, len(out) - n_lines)
 
 
@@ -320,12 +347,10 @@ def syllables(text: str, language: str, mode: str = "dict", numbers: bool = True
         rules of the module docstring; "hyph": the words are already split by "-" (the syllables of a note file,
         for evaluations; numbers are not expanded there). split_compounds: the parts of a word with a hyphen are split
         further if they are words themselves. Of 13,680 words written with their syllables ("to-ge-ther", validation
-        songs) this changes 0.1 %, of 580 such words in lyrics from the web 15 % """
+        songs) this changes 0.1 %, of 580 such words in lyrics from the web 15 %. The first syllable of a word with
+        a given start ("@1:23.5") has this time in seconds as "start" """
     if mode not in ("dict", "hyph"):
         raise ValueError("unknown syllable mode {0!r}".format(mode))
-    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
-    if numbers and mode != "hyph":
-        lines = [expand_numbers(ln, language) for ln in lines]
     hyph, sdict = None, {}
     if mode == "dict":
         import pyphen
@@ -346,15 +371,29 @@ def syllables(text: str, language: str, mode: str = "dict", numbers: bool = True
         inner = split(part) if len(letters(part)) >= 4 else [part]
         return inner if all(any(c in VOWELS for c in p.lower()) for p in inner) else [part]
 
-    out = []
-    for li, line in enumerate(lines):
-        for word in line.split():
-            if mode == "hyph" or re.search(r"[^\W\d_]-[^\W\d_]", word):
-                parts = [p for p in word.split("-") if p] or [word]     # pre-hyphenated ("Lie-be") has priority
-                if mode != "hyph" and split_compounds and letters(word) not in sdict:
-                    parts = [q for p in parts for q in split_further(p)]
-            else:
-                parts = split(word)
-            for k, part in enumerate(parts):
-                out.append({"text": part, "word_start": k == 0, "line": li})
+    out: List[dict] = []
+    li, start, last = 0, None, -1.0
+    for line in text.splitlines():
+        pieces, size = _START_RE.split(line), len(out)          # text, minutes, seconds, text, minutes, ...
+        for k in range(0, len(pieces), 3):
+            if k:
+                start = 60 * int(pieces[k - 2]) + float(pieces[k - 1].replace(",", "."))
+                if start <= last:
+                    raise LyricsError("the times in the lyrics must increase: @{0}:{1}".format(*pieces[k - 2:k]))
+                last = start
+            wrong = re.search(r"(?<!\S)@\d+:\S*", pieces[k])
+            if wrong:
+                raise LyricsError("{0} is not a time like @1:23.5".format(wrong.group(0)))
+            piece = expand_numbers(pieces[k].strip(), language) if numbers and mode != "hyph" else pieces[k]
+            for word in piece.split():
+                if mode == "hyph" or re.search(r"[^\W\d_]-[^\W\d_]", word):
+                    parts = [p for p in word.split("-") if p] or [word]     # pre-hyphenated ("Lie-be") has priority
+                    if mode != "hyph" and split_compounds and letters(word) not in sdict:
+                        parts = [q for p in parts for q in split_further(p)]
+                else:
+                    parts = split(word)
+                out += [{"text": part, "word_start": j == 0, "line": li} for j, part in enumerate(parts)]
+                if start is not None:
+                    out[-len(parts)]["start"], start = start, None
+        li += len(out) > size
     return out

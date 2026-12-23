@@ -29,7 +29,7 @@ from . import note_hygiene
 # characters, gaps in pixels.
 ENTRY_WIDTH = 50
 GAP = 10
-MAX_LYRICS_LINES = 8            # left out and added lines of the lyrics in a message
+MAX_LYRICS_LINES = 6            # left out, added and uncertain lines of the lyrics in a message, of each kind
 
 
 def status_label(parent: tk.Misc) -> tk.Label:
@@ -486,7 +486,7 @@ class LyricsDialog(tk.Toplevel):
         self.gui.apply_settings()
         pipe = self.gui.detection_pipeline
         timing = TimingPipeline(vocal_model=pipe.vocal_model, rmvpe_model=pipe.rmvpe_model,
-                                exact_lyrics=self.exact_chk_state.get())
+                                exact_lyrics=self.exact_chk_state.get(), cache=True)
         missing = timing.missing_models()
         if missing:
             messagebox.showerror("models missing", "the automatic timing needs these models: {0}\n\nUse "
@@ -533,6 +533,10 @@ class LyricsDialog(tk.Toplevel):
                     golden = sum(n["kind"] in ("*", "G") for n in result.notes)
                     self.status_lbl.configure(text="done: {0} notes".format(len(result.notes)))
                     report = lyrics_report(result, limit=MAX_LYRICS_LINES)
+                    if result.left_out or result.added or result.uncertain:
+                        report += ["", "To correct a line, write its start in front of it in the lyrics file "
+                                       "(\"@1:15 the text of the line\") and create the file again. This is much "
+                                       "faster than the first time."]
                     messagebox.showinfo("done", "wrote {0}\n{1} lines, {2} notes ({3} golden)\n\nThe note file names "
                                         "the audio file (#MP3), keep it next to it.{4}".format(
                                             output, len({n["line"] for n in result.notes}), len(result.notes),

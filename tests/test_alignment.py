@@ -105,6 +105,8 @@ def test_a_syllable_torn_off_its_line_moves_back():
     times = [(1.0, 1.2), (5.0, 5.2), (5.3, 5.5), (9.0, 9.3)]
     closed = close_line_gaps(sylls, times)
     assert closed[0] == pytest.approx((4.75, 4.95)) and closed[1:] == times[1:]
+    # not if the user gave the start: then the pause is real
+    assert close_line_gaps([dict(sylls[0], start=1.0)] + sylls[1:], times) == times
     # two syllables on each side: a real pause inside the line stays
     sylls = [{"line": 0}] * 4
     times = [(1.0, 1.2), (1.3, 1.5), (5.0, 5.2), (5.3, 5.5)]

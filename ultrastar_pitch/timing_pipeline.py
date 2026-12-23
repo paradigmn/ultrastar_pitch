@@ -12,8 +12,11 @@ Steps (the defaults of the development pipeline dev/timing_baseline_ctc.py as ev
      note kinds; RMVPE on the vocals: the sung pitch per 10 ms;
   3. the CTC model (ctc_aligner.py) on the vocals, the lyrics split into syllables (lyrics.py) and aligned to it;
   4. the notes (note_timing.py): starts chosen among the cuenet onsets (onset_reranker.py), melisma notes, pauses,
-     #BPM / #GAP from the tempo, golden and freestyle notes, line breaks;
+     #BPM / #GAP from the tempo, golden and freestyle notes, line breaks; which lines may be in the wrong place
+     (line_confidence.py);
   5. the pitches with the pitch detection of the tool (DetectionPipeline) on the mix and the vocals.
+What the networks compute for a song (steps 1 to 3) is kept, so a second run with corrected lyrics is fast
+(analysis_cache.py).
 The models: the CTC model, the separation model and RMVPE are downloads (--download-models), cuenet, the onset
 reranker and the syllable dictionary are part of the package.
 """
@@ -25,17 +28,20 @@ from typing import Callable, List, NamedTuple, Optional, Sequence, Tuple
 
 import numpy as np
 
+from . import analysis_cache
 from . import lyrics as lyrics_mod
 from . import rmvpe as rmvpe_mod
 from .ctc_aligner import CtcModel, close_line_gaps
 from .cuenet import COMBO_MODEL_NAME, KINDS_MODEL_NAME, CueNet, binary_path
-from .lyrics_match import match_lyrics
+from .line_confidence import RISK_LIMIT, line_risks
+from .lyrics_match import line_text, match_lyrics
 from .model_files import CTC_MODEL_ENV_VAR, CTC_MODEL_FILE_NAME, find_model
 from .note_timing import (estimate_grid, make_notes, note_kinds, pause_convention, rap_song, refine_segments,
                           render_note_file)
 from .onnx_providers import CPU, CUDA, gpu_available
 from .onset_reranker import Reranker
 from .project_parser import ProjectParser, set_output_mode
+from .version import __version__
 from .vocal_separator import VocalSeparator, default_model_path as default_vocal_path
 
 logger = logging.getLogger(__name__)
@@ -59,13 +65,26 @@ class TimingResult(NamedTuple):
     notes: List[dict]
     left_out: Sequence[Tuple[float, str]] = ()      # (time in s, text) of the lines that are not sung ...
     added: Sequence[Tuple[float, str]] = ()         # ... and of the repeats that the lyrics do not write out
+    uncertain: Sequence[Tuple[float, str, float]] = ()  # (start in s, text, risk) of the lines with a doubtful place
     labels: int = 0                                 # what lyrics.clean_lyrics took out of the text ...
     written_out: int = 0                            # ... and the lines it added for "x2" and "[Chorus]"
 
 
+class Analysis(NamedTuple):
+    """ what the networks compute for a song; it does not depend on the lyrics """
+    vocals: np.ndarray          # 16 kHz, 16 bit
+    probs: np.ndarray           # cuenet: note activity, onset, offset
+    kind_probs: np.ndarray      # cuenet: the note kinds
+    midi: np.ndarray            # the sung pitch (rmvpe_midi)
+    emission: np.ndarray        # CTC model, float16
+    salience_mix: np.ndarray    # RMVPE, float16, for the pitch detection
+    salience_vocals: np.ndarray
+
+
 def lyrics_report(result: TimingResult, limit: int = 0) -> List[str]:
-    """ what differs between the lyrics and the note file, as text lines for the user: labels and counts that were
-        resolved, lines that were left out or added. limit: at most so many of each, shortened (for a small window) """
+    """ what the user should know about the lines of the note file, as text lines: labels and counts that were resolved,
+        lines that were left out or added, lines whose place is uncertain. limit: at most so many of each (of the
+        uncertain ones those with the highest risk), shortened (for a small window) """
     def clock(seconds: float) -> str:
         return "{0}:{1:02d}".format(int(seconds) // 60, int(seconds) % 60)
 
@@ -77,11 +96,16 @@ def lyrics_report(result: TimingResult, limit: int = 0) -> List[str]:
         out.append("lyrics: {0} without singing taken out (labels, tags)".format(count(result.labels)))
     if result.written_out:
         out.append("lyrics: {0} written out for repeats (\"x2\", \"[Chorus]\")".format(count(result.written_out)))
-    n_lines = max(1, len({s["line"] for s in result.sylls}) - len(result.added) + len(result.left_out))
+    written = len({s["line"] for s in result.sylls})
+    n_lines = max(1, written - len(result.added) + len(result.left_out))
+    uncertain = sorted(result.uncertain, key=lambda x: -x[2])
+    uncertain = sorted(uncertain[:limit or None]) + sorted(uncertain[limit:] if limit else [])
     for head, word, lines in (
             ("left out, not found in the singing ({0} of {1} lines):".format(len(result.left_out), n_lines), "after",
              result.left_out),
-            ("added, sung once more ({0}):".format(count(len(result.added))), "at", result.added)):
+            ("added, sung once more ({0}):".format(count(len(result.added))), "at", result.added),
+            ("uncertain, perhaps in the wrong place ({0} of {1} lines):".format(len(uncertain), written), "at",
+             [(t, text) for t, text, _ in uncertain])):
         shown = lines
         if limit:
             shown = [(t, text if len(text) <= SHORT_LINE else text[:SHORT_LINE - 4] + " ...") for t, text in lines[:limit]]
@@ -101,10 +125,9 @@ def default_ctc_path() -> Optional[str]:
     return find_model(CTC_MODEL_FILE_NAME, CTC_MODEL_ENV_VAR)
 
 
-def rmvpe_midi(rmvpe: rmvpe_mod.Rmvpe, vocals: np.ndarray) -> np.ndarray:
-    """ the sung pitch per 10 ms as MIDI number (float32, 0 = unvoiced) from 16 bit vocals """
-    sal = rmvpe.salience(np.asarray(vocals).astype(np.float32) / 32768.0)
-    f0, _conf = rmvpe_mod.decode_salience(sal, threshold=VOICED_CONF)
+def rmvpe_midi(salience: np.ndarray) -> np.ndarray:
+    """ the sung pitch per 10 ms as MIDI number (float32, 0 = unvoiced) from the RMVPE salience of the vocals """
+    f0, _conf = rmvpe_mod.decode_salience(salience, threshold=VOICED_CONF)
     midi = np.where(f0 > 0, 69.0 + 12.0 * np.log2(np.maximum(f0, 1e-6) / 440.0), 0.0)
     return midi.astype(np.float32)
 
@@ -125,7 +148,14 @@ def notes_from_features(sylls: List[dict], emission: np.ndarray, ctc: CtcModel, 
     if kind_probs is not None and kind_probs.shape[0] >= 6:
         kinds = rap_song(segments, note_kinds(segments, kind_probs))
     gap_ms, notes = make_notes(sylls, segments, beat_ms, gap_ms, kinds)
-    return TimingResult(sylls, beat_ms, gap_ms, notes, match.left_out, match.added)
+    # the repeats that were added are reported anyway, and the user has seen to the lines with a given start
+    known = set(match.added_lines) | {s["line"] for s in sylls if "start" in s}
+    risks = line_risks(emission, sylls, match.times, ctc, probs[0], probs[1])
+    uncertain = []
+    for line in sorted(k for k, risk in risks.items() if risk >= RISK_LIMIT and k not in known):
+        start = next(n["beat"] for n in notes if n["line"] == line) * beat_ms + gap_ms
+        uncertain.append((start / 1000.0, line_text([s for s in sylls if s["line"] == line]), risks[line]))
+    return TimingResult(sylls, beat_ms, gap_ms, notes, match.left_out, match.added, uncertain)
 
 
 def header_lines(artist: str, title: str, language: str, audio_name: str) -> List[str]:
@@ -142,11 +172,11 @@ class TimingPipeline:
         (lyrics.clean_lyrics), a line that is not sung is left out, a repeat that is not written out is added
         (lyrics_match.py). exact_lyrics: none of this, every line is sung once and in this order, a hyphen in a word
         separates its syllables. wildcard=False: in addition all singing belongs to the lyrics, the alignment of
-        version 2.1.0 """
+        version 2.1.0. cache: keep the analysis of the song for another run, or use the one kept by an earlier run """
 
     def __init__(self, ctc_model: Optional[str] = None, vocal_model: Optional[str] = None,
                  rmvpe_model: Optional[str] = None, gpu: Optional[bool] = None, use_reranker: bool = True,
-                 num_threads: int = 0, exact_lyrics: bool = False, wildcard: bool = True):
+                 num_threads: int = 0, exact_lyrics: bool = False, wildcard: bool = True, cache: bool = False):
         self.ctc_model = ctc_model or default_ctc_path()
         self.vocal_model = vocal_model or default_vocal_path()
         self.rmvpe_model = rmvpe_model or rmvpe_mod.default_model_path()
@@ -155,6 +185,7 @@ class TimingPipeline:
         self.num_threads = num_threads
         self.exact_lyrics = exact_lyrics or not wildcard
         self.wildcard = wildcard
+        self.cache = cache
         self._models = {}
         self.cpu_fallbacks: List[str] = []      # models that failed on the GPU and run on the CPU since
 
@@ -206,11 +237,45 @@ class TimingPipeline:
             self.cpu_fallbacks.append(name)
             return fn(self._model(name, gpu=False))
 
+    def _run_networks(self, audio_path: str, mix: np.ndarray, progress: Optional[Callable[[int, int], None]],
+                      say: Callable[[str], None]) -> Analysis:
+        """ all networks on one song """
+        say("separating the vocals")
+        vocals = np.asarray(ProjectParser().separate_audio_file(audio_path, SR, self._model("separator"), progress),
+                            dtype=np.int16)
+        say("note starts and kinds (cuenet)")
+        probs = self._run("combo", lambda net: net.probs(vocals, mix))
+        kind_probs = self._run("kinds", lambda net: net.probs(vocals, mix))
+        say("sung pitch (RMVPE)")
+        # no variable for the model, it would keep it in memory during the next step
+        salience_mix, salience = [self._model("rmvpe").salience(x.astype(np.float32) / 32768.0) for x in (mix, vocals)]
+        midi = rmvpe_midi(salience)
+        say("lyrics alignment")
+        emission = self._run("ctc", lambda model: model.emission(vocals.astype(np.float32) / 32768.0))
+        # float16: the emission is rounded to it already, the salience loses nothing that matters for a pitch
+        return Analysis(vocals, probs, kind_probs, midi, emission.astype(np.float16), salience_mix.astype(np.float16),
+                        salience.astype(np.float16))
+
+    def _analysis(self, audio_path: str, mix: np.ndarray, progress: Optional[Callable[[int, int], None]],
+                  say: Callable[[str], None]) -> Analysis:
+        """ the analysis kept by an earlier run, else that of the networks """
+        if not self.cache:
+            return self._run_networks(audio_path, mix, progress, say)
+        key = analysis_cache.song_key(audio_path, (self.vocal_model, self.rmvpe_model, self.ctc_model), COMBO_MODEL_NAME,
+                                      KINDS_MODEL_NAME, __version__)
+        kept = analysis_cache.load(key)
+        if kept is not None and set(kept) == set(Analysis._fields):
+            say("using the analysis of the last run")
+            return Analysis(**kept)
+        analysis = self._run_networks(audio_path, mix, progress, say)
+        analysis_cache.save(key, analysis._asdict())
+        return analysis
+
     def analyse(self, audio_path: str, lyrics_text: str, language: str, mode: str = "dict",
                 progress: Optional[Callable[[int, int], None]] = None,
-                status: Optional[Callable[[str], None]] = None):
-        """ steps 1 - 4 for one song: (TimingResult, mix, vocals), mix and vocals as 16 kHz 16 bit samples. mode: see
-            lyrics.syllables; progress(done, total) reports the separation, status(text) the steps """
+                status: Optional[Callable[[str], None]] = None) -> Tuple[TimingResult, np.ndarray, Analysis]:
+        """ steps 1 - 4 for one song: the result, the mix as 16 kHz 16 bit samples and what the networks computed. mode:
+            see lyrics.syllables; progress(done, total) reports the separation, status(text) the steps """
         missing = self.missing_models()
         if missing:
             raise TimingModelError("the automatic timing needs these downloads: {0} (ultrastar-pitch "
@@ -222,25 +287,15 @@ class TimingPipeline:
         sylls = lyrics_mod.syllables(cleaned.text, language, mode, split_compounds=not self.exact_lyrics)
         if not sylls:
             raise lyrics_mod.LyricsError("the lyrics contain no words")
-        parser = ProjectParser()
         say("decoding the audio")
-        mix = np.asarray(parser.decode_audio_file(audio_path, SR), dtype=np.int16)
-        say("separating the vocals")
-        vocals = np.asarray(parser.separate_audio_file(audio_path, SR, self._model("separator"), progress),
-                            dtype=np.int16)
-        say("note starts and kinds (cuenet)")
-        probs = self._run("combo", lambda net: net.probs(vocals, mix))
-        kind_probs = self._run("kinds", lambda net: net.probs(vocals, mix))
-        say("sung pitch (RMVPE)")
-        midi = rmvpe_midi(self._model("rmvpe"), vocals)
-        say("lyrics alignment")
-        emission = self._run("ctc", lambda model: model.emission(vocals.astype(np.float32) / 32768.0))
-        ctc = self._model("ctc")
+        mix = np.asarray(ProjectParser().decode_audio_file(audio_path, SR), dtype=np.int16)
+        analysis = self._analysis(audio_path, mix, progress, say)
+        ctc = self._model("ctc")                        # its alphabet; the network itself is not loaded for this
         say("notes")
         reranker = self._model("reranker") if self.use_reranker else None
-        result = notes_from_features(sylls, emission, ctc, probs, kind_probs, midi, reranker, self.exact_lyrics,
-                                     self.wildcard)
-        return result._replace(labels=cleaned.labels, written_out=cleaned.written_out), mix, vocals
+        result = notes_from_features(sylls, analysis.emission.astype(np.float32), ctc, analysis.probs,
+                                     analysis.kind_probs, analysis.midi, reranker, self.exact_lyrics, self.wildcard)
+        return result._replace(labels=cleaned.labels, written_out=cleaned.written_out), mix, analysis
 
     def create(self, audio_path: str, lyrics_text: str, language: str, artist: str, title: str, output: str,
                detection_pipeline=None, postproc: bool = True,
@@ -252,7 +307,7 @@ class TimingPipeline:
         say = status or (lambda text: None)
         if detection_pipeline is not None:
             detection_pipeline.release_models()     # an earlier song may have loaded them (window)
-        result, mix, vocals = self.analyse(audio_path, lyrics_text, language, progress=progress, status=status)
+        result, mix, analysis = self.analyse(audio_path, lyrics_text, language, progress=progress, status=status)
         text = render_note_file(header_lines(artist, title, language, os.path.basename(audio_path)),
                                 result.beat_ms, result.gap_ms, result.notes)
         output = os.path.abspath(output)
@@ -265,7 +320,9 @@ class TimingPipeline:
             else:
                 say("pitches")
                 self._models.clear()                # the pitch detection loads its own models
-                detection_pipeline.transform(timed, output, postproc, use_vocals=True, audio=(mix, vocals))
+                detection_pipeline.transform(
+                    timed, output, postproc, use_vocals=True, audio=(mix, analysis.vocals),
+                    saliences=(analysis.salience_mix.astype(np.float32), analysis.salience_vocals.astype(np.float32)))
         return result
 
 

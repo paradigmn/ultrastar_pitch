@@ -32,6 +32,7 @@ def isolated(monkeypatch, tmp_path_factory):
     for name in ENV_VARS:
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("XDG_DATA_HOME", str(home))
+    monkeypatch.setenv("XDG_CACHE_HOME", str(home / "cache"))
     monkeypatch.setenv("LOCALAPPDATA", str(home))
     monkeypatch.setattr(model_files, "model_candidates",
                         lambda file_name: [os.path.join(model_files.user_model_dir(), file_name)])

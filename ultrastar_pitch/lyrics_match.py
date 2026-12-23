@@ -13,7 +13,8 @@ pushes its neighbours away. match_lyrics therefore
   2. looks at every passage with singing that no line covers: there a second pass may put any line of the lyrics, as
      often as it fits (find_repeats). A line has to beat the wildcard clearly, a line that follows the one before it in
      the lyrics more easily than any other one, so whole choruses come back in one piece.
-Every line that was left out or added is reported, the result is meant to be checked.
+Every line that was left out or added is reported, the result is meant to be checked. A start given by the user
+("@1:23.5 Where is it", lyrics.syllables) keeps a word within a second of it, and its line is never left out.
 
 Measured on 188 validation songs with lyrics from the web against the note files of the community (hit rate: words
 within 100 ms, missing and additional words count as errors): 79.4 -> 81.8 %, German songs 76.7 -> 82.4 %, words more
@@ -47,6 +48,7 @@ class LyricsMatch(NamedTuple):
     times: List[Tuple[float, float]]            # (start, end) of every syllable in seconds
     left_out: List[Tuple[float, str]]           # (end of the line before it in seconds, text) of the lines not sung
     added: List[Tuple[float, str]]              # (start in seconds, text) of the repeats
+    added_lines: Sequence[int] = ()             # their numbers in sylls
 
 
 def line_text(sylls: Sequence[dict]) -> str:
@@ -214,8 +216,13 @@ def match_lyrics(emission: np.ndarray, sylls: List[dict], model: CtcModel, act: 
     added = [(found[0][0], line_text([sylls[i] for i in members])) for members, found in repeats]
     if not sung and not repeats:
         raise LyricsError("no line of the lyrics fits the singing: are they the lyrics of this song?")
-    new_sylls, new_times = [], []
-    for k, (members, found) in enumerate(sorted(sung + repeats, key=lambda x: x[1][0][0])):
+    new_sylls, new_times, added_lines = [], [], []
+    for k, (members, found, repeat) in enumerate(sorted(
+            [(*x, False) for x in sung] + [(*x, True) for x in repeats], key=lambda x: x[1][0][0])):
         new_sylls += [dict(sylls[i], line=k) for i in members]
         new_times += found
-    return LyricsMatch(new_sylls, new_times, left_out, added)
+        if repeat:
+            added_lines.append(k)
+            for s in new_sylls[-len(members):]:
+                s.pop("start", None)                    # it is the start of the written line
+    return LyricsMatch(new_sylls, new_times, left_out, added, added_lines)

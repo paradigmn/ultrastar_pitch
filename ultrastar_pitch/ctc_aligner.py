@@ -25,7 +25,7 @@ Two additions of version 2.2.0 (align with wildcard and skip_cost; lyrics_match.
 import json
 import logging
 import unicodedata
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Dict, List, NamedTuple, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -47,6 +47,8 @@ ACT_WEIGHT, ACT_WEIGHT_WILDCARD, ACT_FLOOR, ACT_DILATE_S = 2.0, 1.0, 0.05, 0.1
 ONSET_WEIGHT, ONSET_FLOOR, ONSET_DILATE_S = 4.0, 0.02, 0.04
 WILDCARD_COST = 1.0             # a frame of the wildcard costs what the blank costs there, but at most this
 SKIP_COST = 9.0                 # cost per letter of leaving out a line
+GIVEN_START_S = 1.0             # a line whose start is given in the lyrics starts at most this far from it ...
+NOT_HERE_COST = 1e3             # ... else every frame costs this
 
 
 def log_softmax(x: np.ndarray) -> np.ndarray:
@@ -241,19 +243,24 @@ def letter_columns(model: CtcModel, n_columns: int, star: Optional[int] = None) 
     return letters
 
 
-def align(emission: np.ndarray, sylls: List[dict], model: CtcModel, act: np.ndarray, onset: np.ndarray,
-          act_weight: float = ACT_WEIGHT, act_floor: float = ACT_FLOOR, act_dilate_s: float = ACT_DILATE_S,
-          onset_weight: float = ONSET_WEIGHT, onset_floor: float = ONSET_FLOOR, onset_dilate_s: float = ONSET_DILATE_S,
-          wildcard: Optional[float] = None, skip_cost: Optional[float] = None) -> List[Optional[Tuple[float, float]]]:
-    """ (start, end) in seconds of every syllable. act: the cuenet activity (10 ms frames), which adds
-        act_weight * log(max(activity, act_floor)) to the letter tokens (not to blank and word separator), after a
-        maximum filter of +-act_dilate_s, so letters avoid passages where cuenet hears no singing; onset: the cuenet
-        onset probability: the first character of every syllable gets onset_weight * log(max(onset, onset_floor))
-        at its first frame (maximum filter +-onset_dilate_s), so syllables start where cuenet hears a note start.
-        Syllables without known characters (punctuation) are put directly after the previous one.
-        wildcard: a token before, between and after the lines whose frames cost at most this much (WILDCARD_COST), None
-        for none; skip_cost (only with the wildcard): a line may be left out at this cost per letter (SKIP_COST), its
-        syllables get None instead of a time """
+class Graph(NamedTuple):
+    """ what the path search gets (build_graph) """
+    emission: np.ndarray        # [frames, columns] with the activity term, more columns: wildcard, given starts
+    targets: List[int]          # the column of every letter, word separator and wildcard in the order of the lyrics
+    owner: List[int]            # the syllable of every target, -1 for word separators and wildcards
+    stars: List[int]            # the targets that are wildcards: before, between and after the lines
+    lines: List[int]            # the numbers of the lines in their order
+    first: np.ndarray           # [targets] True for the first letter of a syllable: its first frame gets the ...
+    bonus: np.ndarray           # ... [frames] onset term
+    given: Sequence[Tuple[int, float]] = ()     # (target, start in s) of the words whose start is in the lyrics
+
+
+def build_graph(emission: np.ndarray, sylls: Sequence[dict], model: CtcModel, act: np.ndarray, onset: np.ndarray,
+                act_weight: float = ACT_WEIGHT, act_floor: float = ACT_FLOOR, act_dilate_s: float = ACT_DILATE_S,
+                onset_weight: float = ONSET_WEIGHT, onset_floor: float = ONSET_FLOOR,
+                onset_dilate_s: float = ONSET_DILATE_S, wildcard: Optional[float] = None) -> Graph:
+    """ the letters of the lyrics as targets of the path search and the emission with the terms from cuenet; the
+        arguments are those of align """
     index = model.index
     sep, star = model.sep, model.star
     if wildcard is not None:
@@ -265,6 +272,7 @@ def align(emission: np.ndarray, sylls: List[dict], model: CtcModel, act: np.ndar
         emission[:, letter_columns(model, emission.shape[1], star)] += pen[:, None].astype(emission.dtype)
     targets, owner = [], []
     stars, lines = [], []                               # position of every wildcard, number of every line
+    given, start = [], None                             # see Graph
     prev_line = None
     for si, s in enumerate(sylls):
         if s["line"] != prev_line:
@@ -277,14 +285,26 @@ def align(emission: np.ndarray, sylls: List[dict], model: CtcModel, act: np.ndar
         elif s["word_start"] and sep is not None and targets and owner[-1] != -1:
             targets.append(sep)
             owner.append(-1)
+        start = s.get("start", start)
         for c in model.normalise(s["text"]):
             if c in index:
+                if start is not None:
+                    given.append((len(targets), start))
+                    start = None
                 targets.append(index[c])
                 owner.append(si)
     if star is not None:
         stars.append(len(targets))
         targets.append(star)
         owner.append(-1)
+    # the first letter of a word whose start is given has a column of its own that is only open near this time
+    columns = [emission]
+    for j, start in given:
+        away = np.abs(np.arange(len(emission)) * model.hop / SR - start) > GIVEN_START_S
+        columns.append(emission[:, targets[j], None] - np.where(away, NOT_HERE_COST, 0.0)[:, None])
+        targets[j] = emission.shape[1] + len(columns) - 2
+    if given:
+        emission = np.concatenate(columns, axis=1, dtype=emission.dtype)
     bonus = onset_weight * log_cue(onset, onset_floor, onset_dilate_s, len(emission), model.hop)
     first = np.zeros(len(targets), dtype=bool)
     seen = set()
@@ -292,11 +312,36 @@ def align(emission: np.ndarray, sylls: List[dict], model: CtcModel, act: np.ndar
         if si >= 0 and si not in seen:
             first[j] = True
             seen.add(si)
+    return Graph(emission, targets, owner, stars, lines, first, bonus, given)
+
+
+def align(emission: np.ndarray, sylls: List[dict], model: CtcModel, act: np.ndarray, onset: np.ndarray,
+          act_weight: float = ACT_WEIGHT, act_floor: float = ACT_FLOOR, act_dilate_s: float = ACT_DILATE_S,
+          onset_weight: float = ONSET_WEIGHT, onset_floor: float = ONSET_FLOOR, onset_dilate_s: float = ONSET_DILATE_S,
+          wildcard: Optional[float] = None, skip_cost: Optional[float] = None) -> List[Optional[Tuple[float, float]]]:
+    """ (start, end) in seconds of every syllable. act: the cuenet activity (10 ms frames), which adds
+        act_weight * log(max(activity, act_floor)) to the letter tokens (not to blank and word separator), after a
+        maximum filter of +-act_dilate_s, so letters avoid passages where cuenet hears no singing; onset: the cuenet
+        onset probability: the first character of every syllable gets onset_weight * log(max(onset, onset_floor))
+        at its first frame (maximum filter +-onset_dilate_s), so syllables start where cuenet hears a note start.
+        Syllables without known characters (punctuation) are put directly after the previous one.
+        wildcard: a token before, between and after the lines whose frames cost at most this much (WILDCARD_COST), None
+        for none; skip_cost (only with the wildcard): a line may be left out at this cost per letter (SKIP_COST), its
+        syllables get None instead of a time. A syllable with a "start" (lyrics.syllables) starts at most GIVEN_START_S
+        from it, and its line is not left out """
+    graph = build_graph(emission, sylls, model, act, onset, act_weight, act_floor, act_dilate_s, onset_weight,
+                        onset_floor, onset_dilate_s, wildcard)
+    owner, stars, lines = graph.owner, graph.stars, graph.lines
     jumps = []
-    if skip_cost is not None and star is not None:
+    if skip_cost is not None:
         for a, b in zip(stars[:-1], stars[1:]):
-            jumps.append((a, b, skip_cost * sum(si >= 0 for si in owner[a + 1:b])))
-    frames = ctc_viterbi(emission, targets, first, bonus, blank=model.blank, jumps=jumps)
+            if not any(a < j < b for j, _ in graph.given):
+                jumps.append((a, b, skip_cost * sum(si >= 0 for si in owner[a + 1:b])))
+    frames = ctc_viterbi(graph.emission, graph.targets, graph.first, graph.bonus, blank=model.blank, jumps=jumps)
+    for j, start in graph.given:
+        if abs(frames[j][0] * model.hop / SR - start) > GIVEN_START_S + 0.1:
+            raise LyricsError("the text at @{0}:{1:04.1f} does not fit there: check the times in the lyrics".format(
+                int(start) // 60, start % 60))
     left_out = {line for line, a, b in zip(lines, stars[:-1], stars[1:])
                 if any(si >= 0 for si in owner[a + 1:b]) and all(f0 < 0 for f0, _ in frames[a + 1:b])}
     times: List[Optional[Tuple[float, float]]] = [None] * len(sylls)
@@ -330,6 +375,8 @@ def close_line_gaps(sylls: List[dict], times: List[Tuple[float, float]], max_gap
     for i, s in enumerate(sylls):
         lines.setdefault(s["line"], []).append(i)
     for idx in lines.values():
+        if any("start" in sylls[i] for i in idx):       # given by the user, who knows about the pause
+            continue
         for _ in range(5):
             gaps = [(times[idx[k + 1]][0] - times[idx[k]][1], k) for k in range(len(idx) - 1)]
             big = [(g, k) for g, k in gaps if g > max_gap_s and

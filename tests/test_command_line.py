@@ -83,7 +83,7 @@ def song(monkeypatch, tmp_path):
 
     def create(self, audio, text, language, artist, title, output, **options):
         calls.append(dict(audio=audio, text=text, language=language, artist=artist, title=title, output=output, **options))
-        calls[-1].update(exact=self.exact_lyrics, wildcard=self.wildcard)
+        calls[-1].update(exact=self.exact_lyrics, wildcard=self.wildcard, cache=self.cache)
         with open(output, "w", encoding="utf-8") as file:
             file.write("new")
         note = dict(kind=":", beat=0, length=4, pitch=0, text="la", line=0)
@@ -116,16 +116,36 @@ def test_how_the_lyrics_are_matched(run, song, flags, exact, wildcard):
     assert (song[0]["exact"], song[0]["wildcard"]) == (exact, wildcard)
 
 
-def test_changed_lyrics_are_reported(run, song, monkeypatch):
+@pytest.fixture
+def report(run, song, monkeypatch):
+    """what is printed for a result with other lyrics or uncertain lines"""
     original = timing_pipeline.TimingPipeline.create
 
-    def create(self, *args, **options):
-        return original(self, *args, **options)._replace(
-            left_out=[(83.0, "Never sung")], added=[(130.5, "Once more")], labels=2)
-    monkeypatch.setattr(timing_pipeline.TimingPipeline, "create", create)
-    code, out = run(*ARGS)
-    assert code == 0 and "  after 1:23  Never sung" in out and "  at 2:10  Once more" in out
-    assert "2 lines without singing" in out and "--exact-lyrics" in out
+    def printed(**changes):
+        monkeypatch.setattr(timing_pipeline.TimingPipeline, "create",
+                            lambda self, *args, **options: original(self, *args, **options)._replace(**changes))
+        code, out = run(*(ARGS + ["--force"]))
+        assert code == 0
+        return out
+    return printed
+
+
+def test_changed_lyrics_are_reported(report):
+    out = report(left_out=[(83.0, "Never sung")], added=[(130.5, "Once more")], labels=2)
+    assert "  after 1:23  Never sung" in out and "  at 2:10  Once more" in out
+    assert "2 lines without singing" in out and "--exact-lyrics" in out and "@1:15" in out
+
+
+def test_uncertain_lines_are_reported(report):
+    out = report(uncertain=[(75.2, "Where is it", 0.4)])
+    assert "uncertain, perhaps in the wrong place (1 of " in out and "  at 1:15  Where is it" in out
+    assert "check these passages" in out and "@1:15" in out and "--exact-lyrics" not in out
+    assert "check these passages" not in report()
+
+
+@pytest.mark.parametrize("flags, cache", [([], True), (["--no-cache"], False)])
+def test_the_analysis_is_kept(run, song, flags, cache):
+    assert run(*(ARGS + flags))[0] == 0 and song[0]["cache"] == cache
 
 
 @pytest.mark.parametrize("error", [LyricsError("the lyrics contain no words"), timing_pipeline.TimingModelError("no model")])

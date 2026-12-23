@@ -2,7 +2,8 @@
 
 import pytest
 
-from ultrastar_pitch.lyrics import clean_lyrics, dict_split, expand_numbers, read_lyrics_file, syllables
+from ultrastar_pitch.lyrics import (LyricsError, clean_lyrics, dict_split, expand_numbers, read_lyrics_file,
+                                    syllables)
 
 
 def split(text, language="en", **options):
@@ -114,6 +115,42 @@ def test_changes_of_the_lyrics_are_counted():
 ])
 def test_only_clear_cases_are_changed(line, expected):
     assert clean_lyrics(line, "de").text.splitlines() == [x for x in expected.split("|") if x]
+
+
+def with_starts(text, language="en", exact=False):
+    """the lines of the syllables, a given start in seconds in front of its word"""
+    lines = {}
+    for s in syllables(text if exact else clean_lyrics(text, language).text, language):
+        word = "{0}{1}".format("<{0:g}> ".format(s["start"]) if "start" in s else "", s["text"])
+        lines[s["line"]] = lines.get(s["line"], "") + (" " if s["word_start"] else "-") + word
+    return [x.strip() for x in lines.values()]
+
+
+@pytest.mark.parametrize("text, expected", [
+    ("@1:23.5 Where is it\nla la", ["<83.5> Where is it", "la la"]),
+    ("Where @1:23 is it @01:25,25 now", ["Where <83> is it <85.25> now"]),
+    ("@0:20\nhey you\n\n@0:30\n\nmy friend", ["<20> hey you", "<30> my friend"]),       # on a line of its own
+    ("@0:20 24/7 all day", ["<20> twen-ty four se-ven all day"]),
+    # the time belongs to the first of several repeats, or to the first line of a chorus
+    ("@0:20 la la (x2)\n(x2)", ["<20> la la", "la la", "la la", "la la"]),
+    ("[Chorus]\n@0:20 hey you\nmy friend\n\n[Chorus]\n\n@1:10 [Chorus] x2", [
+        "<20> hey you", "my friend", "hey you", "my friend", "<70> hey you", "my friend", "hey you", "my friend"]),
+    ("@0:20 [Chorus]\n\n[Verse]\nhey you", ["<20> hey you"]),
+    ("me@home at 1:20", ["me@home at one twen-ty"]),
+])
+def test_given_starts(text, expected):
+    assert with_starts(text) == expected
+    if "x2" not in text and "[" not in text:
+        assert with_starts(text, exact=True) == expected
+
+
+@pytest.mark.parametrize("text, message", [
+    ("@1:23 la\n@1:20 la", "must increase: @1:20"), ("@1:23 la @1:23 la", "must increase"),
+    ("@1:75 la", "@1:75 is not a time"), ("@1:23.5la la", "is not a time")])
+def test_wrong_given_starts(text, message):
+    for exact in (False, True):
+        with pytest.raises(LyricsError, match=message):
+            with_starts(text, exact=exact)
 
 
 def test_a_split_keeps_the_punctuation():

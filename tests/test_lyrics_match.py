@@ -15,11 +15,15 @@ ONE, TWO, THREE, FOUR, FIVE, SIX = synth.ENGLISH
 AD_LIB = ("Whoa yeah ev-ery-bod-y sing it now", [7, 7, 5, 5, 4, 4, 2, 2, 0])
 
 
-def match(ctc, sung, written, tail=4.0, language="en", level=15.0, **options):
-    """the lyrics "written" matched to a song that sings the lines "sung": (notes of the song, result)"""
+def match(ctc, sung, written, tail=4.0, language="en", level=15.0, starts=None, **options):
+    """the lyrics "written" matched to a song that sings the lines "sung": (notes of the song, result); starts: number
+    of a written line -> its start in seconds, given in the lyrics"""
     notes = synth.sing(sung)
     duration = notes[-1].end + tail
-    sylls = lyrics.syllables(synth.lyrics_of(synth.sing(written), hyphens=True), language)
+    lines = synth.lyrics_of(synth.sing(written), hyphens=True).splitlines()
+    for k, start in (starts or {}).items():
+        lines[k] = "@{0}:{1:05.2f} {2}".format(int(start) // 60, start % 60, lines[k])
+    sylls = lyrics.syllables("\n".join(lines), language)
     probs = synth.cuenet(notes, duration)
     return notes, match_lyrics(synth.emission(notes, duration, level=level), sylls, ctc, probs[0], probs[1], **options)
 
@@ -131,6 +135,55 @@ def test_a_line_without_letters(ctc):
     result = match_lyrics(synth.emission(notes, 12.0), sylls, ctc, probs[0], probs[1])
     k = [s["text"] for s in result.sylls].index("♪")
     assert result.left_out == [] and result.times[k][0] == result.times[k][1] == result.times[k - 1][1]
+
+
+@pytest.mark.parametrize("copy", [0, 1, 2])
+@pytest.mark.parametrize("error", [-0.9, 0.0, 0.9])
+def test_a_given_start_decides_between_repeats(ctc, copy, error):
+    """the line is sung three times and written once; the time is only right within a second"""
+    at = [n.start for n in synth.sing([ONE, TWO, ONE, THREE, ONE]) if n.line == 2 * copy]
+    _, result = match(ctc, [ONE, TWO, ONE, THREE, ONE], [ONE], starts={0: at[0] + error}, exact=True)
+    assert [t for t, _ in result.times] == pytest.approx(at, abs=0.03)
+    _, result = match(ctc, [ONE, TWO, ONE, THREE, ONE], [ONE], starts={0: at[0] + error}, wildcard=False)
+    assert abs(result.times[0][0] - at[0] - error) <= 1.0
+
+
+@pytest.mark.parametrize("copy", [1, 2])
+def test_a_given_start_in_the_middle_of_a_line(ctc, copy):
+    """the end of the line is sung twice, for example by another voice first"""
+    begin, end = ("Down the ri-ver", [5, 4, 2, 0]), ("to the sea", [2, 4, 0])
+    notes = synth.sing([begin, end, end])
+    at = [n.start for n in notes if n.line in (0, copy)]
+    sylls = lyrics.syllables("Down the ri-ver @0:{0:04.1f} to the sea".format(at[4] + 0.4), "en")
+    probs = synth.cuenet(notes, 12.0)
+    result = match_lyrics(synth.emission(notes, 12.0, level=15.0), sylls, ctc, probs[0], probs[1])
+    assert [t for t, _ in result.times[:7]] == pytest.approx(at, abs=0.03)
+
+
+def test_a_line_with_a_given_start_is_not_left_out(ctc):
+    notes = synth.sing([ONE, TWO, THREE])
+    start = notes[len(ONE[1])].start - 0.8                  # in the pause before the second line
+    _, without = match(ctc, [ONE, TWO, THREE], [ONE, FIVE, TWO, THREE])
+    assert [x for _, x in without.left_out] == [text(FIVE)]
+    _, result = match(ctc, [ONE, TWO, THREE], [ONE, FIVE, TWO, THREE], starts={1: start})
+    assert result.left_out == [] and len(result.sylls) == len(notes) + len(FIVE[1])
+    assert abs(result.times[len(ONE[1])][0] - start) <= 1.0
+
+
+def test_an_added_repeat_has_no_given_start(ctc):
+    notes, result = match(ctc, [ONE, TWO, ONE], [ONE, TWO], starts={0: 2.0})
+    check(notes, result)
+    assert [x for _, x in result.added] == [text(ONE)] and list(result.added_lines) == [2]
+    assert [s["line"] for s in result.sylls if "start" in s] == [0]
+
+
+@pytest.mark.parametrize("starts, message", [
+    ({1: 60.0}, "@1:00.0 does not fit"), ({k: 2 + k / 100 for k in range(6)}, "@0:02.0 does not fit")])
+def test_given_starts_that_are_not_possible(ctc, starts, message):
+    """after the end of the song, or no room for the text between two of them"""
+    for options in (dict(), dict(exact=True), dict(wildcard=False)):
+        with pytest.raises(LyricsError, match=message):
+            match(ctc, synth.ENGLISH, synth.ENGLISH, starts=starts, **options)
 
 
 def test_lyrics_of_another_song(ctc):

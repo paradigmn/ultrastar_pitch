@@ -375,11 +375,11 @@ class DetectionPipeline:
     def note_scores(self, samples: np.ndarray, bounds, segments, salience: Optional[np.ndarray] = None) -> np.ndarray:
         """ combined log scores of one audio source: pitchnet, plus RMVPE if available (salience:
             precomputed RMVPE salience of these samples) """
-        rmvpe = self._get_rmvpe()
-        tuning = None
-        if rmvpe is not None:
-            if salience is None:
-                salience = self.salience(rmvpe, samples)
+        rmvpe = tuning = None
+        if salience is None:
+            rmvpe = self._get_rmvpe()
+            salience = self.salience(rmvpe, samples) if rmvpe is not None else None
+        if salience is not None:
             tuning = self.estimate_tuning(salience, segments)
         if self.pitch_classifier.frame_based:
             cents = self.frame_tuning(tuning)
@@ -390,7 +390,7 @@ class DetectionPipeline:
             scores = self.pitchnet_scores(samples, bounds)
         name = "pitchnet" if self.pitch_classifier.model_name == pitch_classifier_mod.MODEL_NAME else \
             os.path.splitext(self.pitch_classifier.model_name)[0]
-        if rmvpe is None:
+        if salience is None:
             self.last_models = name
             return scores
         self.last_models = name + "+rmvpe"
@@ -409,6 +409,7 @@ class DetectionPipeline:
         progress: Optional[Callable[[int, int], None]] = None,
         use_vocals: Optional[bool] = None,
         audio: Optional[Tuple[np.ndarray, Optional[np.ndarray]]] = None,
+        saliences: Optional[Tuple[np.ndarray, Optional[np.ndarray]]] = None,
     ) -> (np.ndarray, np.ndarray):
         """ load note file, extract audio, detect pitches, and write to new notes.txt.
             separate_vocals isolates the vocals first (slow) and saves them as vocals.wav next to the
@@ -420,8 +421,9 @@ class DetectionPipeline:
             repetition pooling and the context network (both work on the sequence of the singable notes, which
             stays exactly as without them); a file may consist of freestyle / rap notes only. audio: the
             mix and the vocals (or None) already decoded (16 kHz mono, 16 bit samples, as ProjectParser
-            decodes them), used instead of the audio files of the song (the automatic timing). Returns the
-            old and new pitches of the singable notes """
+            decodes them), used instead of the audio files of the song (the automatic timing); saliences:
+            what RMVPE returns for the two, then it does not run again. Returns the old and new pitches of
+            the singable notes """
         parser = self.project_parser
         parser.load_note_file(notes_org)
         # structure of the note file (and style rules on request), reported before the analysis
@@ -447,10 +449,12 @@ class DetectionPipeline:
             logger.warning("some notes lie beyond the end of the audio file, check #GAP and the audio file!")
         # timing check on the RMVPE voicing of the mix; a clear offset is used for the analysis
         self.last_timing = None
-        salience = None
-        rmvpe = self._get_rmvpe()
-        if rmvpe is not None:
-            salience = self.salience(rmvpe, mix)
+        salience, vocal_salience = saliences if saliences is not None and self.use_rmvpe else (None, None)
+        rmvpe = None
+        if salience is None:
+            rmvpe = self._get_rmvpe()
+            salience = self.salience(rmvpe, mix) if rmvpe is not None else None
+        if salience is not None:
             # the singable notes, or the freestyle / rap notes of a song without singable notes
             check = timing_check.check_timing(salience.max(axis=1), segments or free_segments,
                                               correct=self.correct_timing)
@@ -489,10 +493,14 @@ class DetectionPipeline:
             if source in ("#VOCALS", "vocals.wav", "separated"):
                 logger.info("vocals from %s", source)
                 v = self.ensemble_weights()[1]
+                if vocal_salience is None:
+                    rmvpe = self._get_rmvpe()
+                    vocal_salience = self.salience(rmvpe, vocals) if rmvpe is not None else None
                 if segments:
-                    scores = (1 - v) * scores + v * self.note_scores(vocals, bounds, segments)
+                    scores = (1 - v) * scores + v * self.note_scores(vocals, bounds, segments, vocal_salience)
                 if free_scores is not None:
-                    free_scores = (1 - v) * free_scores + v * self.note_scores(vocals, free_bounds, free_segments)
+                    free_scores = (1 - v) * free_scores + v * self.note_scores(vocals, free_bounds, free_segments,
+                                                                               vocal_salience)
                 self.last_sources = "mix+vocals"
         key = None
         if postproc and segments:
