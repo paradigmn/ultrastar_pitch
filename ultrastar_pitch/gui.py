@@ -14,6 +14,7 @@ import threading
 import tkinter as tk
 from tkinter import filedialog
 from tkinter import messagebox
+from tkinter import ttk
 from subprocess import CalledProcessError
 import logging
 
@@ -22,6 +23,7 @@ from .vocal_separator import default_model_path
 from .rmvpe import default_model_path as default_rmvpe_path
 from .model_download import MODELS, describe_obsolete, download_models, obsolete_files, remove_files
 from .model_files import user_model_dir
+from .lyrics import LANGUAGE_NAMES
 from . import note_hygiene
 
 # The windows use the grid layout: the cells take the sizes of the texts in the fonts of the system, which differ
@@ -409,12 +411,9 @@ class LyricsDialog(tk.Toplevel):
         self.exact_chk_state = tk.BooleanVar(value=False)
         tk.Checkbutton(self, text="Lyrics are exact (leave no line out, add no repeats)",
                        variable=self.exact_chk_state).grid(row=6, column=1, sticky="w")
-        self.language = tk.StringVar(value="en")
-        languages = tk.Frame(self)
-        languages.grid(row=2, column=1, sticky="w")
-        tk.Radiobutton(languages, text="English", variable=self.language, value="en").grid(row=0, column=0)
-        tk.Radiobutton(languages, text="German", variable=self.language, value="de").grid(row=0, column=1,
-                                                                                            padx=(GAP, 0))
+        self.language = ttk.Combobox(self, values=list(LANGUAGE_NAMES.values()), state="readonly")
+        self.language.current(0)
+        self.language.grid(row=2, column=1, sticky="w")
         # create button and status
         bottom = tk.Frame(self)
         bottom.grid(row=7, column=1, columnspan=2, sticky="ew", pady=(GAP, 0))
@@ -493,7 +492,7 @@ class LyricsDialog(tk.Toplevel):
                                  "\"Download models\" in the main window.".format(", ".join(missing)), parent=self)
             return
         text = read_lyrics_file(values["lyrics"])
-        language = self.language.get()                  # the worker thread must not read the widgets
+        language = list(LANGUAGE_NAMES)[self.language.current()]        # the worker thread must not read the widgets
         postproc = self.gui.postproc_chk_state.get()
         self.create_btn.configure(state=tk.DISABLED)
         self.status_lbl.configure(text="working ...")

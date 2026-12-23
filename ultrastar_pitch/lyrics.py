@@ -3,7 +3,7 @@
 
 """
 @file          lyrics.py
-@brief         lyrics -> syllables for the automatic timing (numbers as words, syllable dictionary, pyphen)
+@brief         lyrics -> syllables for the automatic timing (numbers as words, syllable dictionary, pyphen, rules)
 @author        paradigm
 
 The lyrics: plain text, one line per sung phrase. clean_lyrics takes out what is not sung in lyrics from the web
@@ -13,7 +13,8 @@ Every word is split into syllables (the notes of the file):
     words in a compound are split further ("ammonia-scented");
   - a word of the syllable dictionary gets the split the community note files use most for it
     (binaries/syllable_dict.json, English and German, made by dev/syllable_dict.py from the training files);
-  - any other word is split by pyphen (hyphenation patterns of LibreOffice).
+  - any other word is split by pyphen (hyphenation patterns of LibreOffice);
+  - the words of the other languages are split by the rules of syllable_rules.py, English words between them as above.
 Digits in English and German lyrics become words (expand_numbers), so they can be aligned and get notes.
 A time in front of a word ("@1:23.5 Where is it") is not sung: it says where this word starts, for a passage that the
 alignment put in the wrong place. A second more or less does not matter.
@@ -24,20 +25,28 @@ import json
 import os
 import re
 import sys
+import unicodedata
 from typing import Dict, List, NamedTuple, Optional, Sequence, Tuple
 
+from . import syllable_rules
+
 PYPHEN_LANG = {"en": "en_US", "de": "de_DE"}
-LANGUAGE_NAMES = {"en": "English", "de": "German"}
+# the languages of --language and their names in #LANGUAGE; all but the first two are split by syllable_rules.py
+LANGUAGE_NAMES = {"en": "English", "de": "German", "es": "Spanish", "fi": "Finnish", "fr": "French", "it": "Italian",
+                  "ja": "Japanese (romanized)", "ko": "Korean (romanized)", "nl": "Dutch", "pl": "Polish",
+                  "pt": "Portuguese", "sv": "Swedish"}
 SYLLABLE_DICT_NAME = "syllable_dict.json"
-VOWELS = "aeiouyäöüàáâèéêëìíîïòóôùúû"
+VOWELS = "aeiouyäöüàáâèéêëìíîïòóôùúûãõåąęœāīūēō"
 _SYL_DICT: Dict[str, dict] = {}
 
 
 # ------------------------------------------------------------------------------------------------ lyrics from the web
 # the names of the parts of a song: "[Chorus]" without a text stands for the text it had before, a verse only if its
 # number is the same; the others are never sung
-_REPEATED_PARTS = r"(?:pre|post)[ -]?chorus|chorus|refrain|ref\.?|kehrreim|hook|bridge"
-_VERSES = r"verse|vers|strophe"
+_CHORUS = r"chorus|refrain|refräng|refrein|refren|refrão|estribillo|coro|ritornello|kertosäe"
+_REPEATED_PARTS = (r"(?:pr[eé]|post)[ -]?(?:" + _CHORUS + ")|esikertosäe|" + _CHORUS +
+                   r"|ref\.?|kehrreim|hook|bridge|puente|ponte|pont")
+_VERSES = r"verse|verso|vers|strophe|couplet|estrofa|estrofe|strofa|zwrotka|säkeistö"
 _OTHER_PARTS = r"intro|outro|interlude|instrumental|solo|break|coda|vorspiel|zwischenspiel|nachspiel"
 # a line that is only such a name, with its number and "repeat": "Verse 1", "2. Strophe", "Repeat Chorus"
 _PART_RE = re.compile(
@@ -48,7 +57,8 @@ _UNCLEAR_PARTS = ("ref", "hook", "solo", "break", "coda")
 # other labels only in square brackets, where some texts also have sung background vocals: the tags of an LRC file and
 # up to three words with a clear name ("[Guitar solo]")
 _TAG_RE = re.compile(r"(?:ti|ar|al|au|by|la|re|ve|id|length|offset|tool|encoding|#)\s*:.*", re.I)
-_CLEAR_PARTS_RE = re.compile(r"\b(?:chorus|refrain|verse|strophe|intro|outro|interlude|instrumental|solo)\b", re.I)
+_CLEAR_PARTS_RE = re.compile(r"\b(?:" + _CHORUS + r"|verse|strophe|couplet|intro|outro|interlude|instrumental|solo)\b",
+                             re.I)
 # "Refrain: first line of the refrain"
 _PART_AND_LINE_RE = re.compile(r"(?P<part>(?:\d{1,2}\s?\.\s?)?(?:" + _REPEATED_PARTS + "|" + _VERSES +
                                r")(?:\s*\d{1,2})?)\s*:\s*(?P<line>\S.*)", re.I)
@@ -62,7 +72,11 @@ _LABEL_COUNTS = (re.compile(r"(?:" + _IN_BRACKETS + r"|(?<!\S)" + _TIMES + r")\s
                  re.compile(r"^\s*(?:" + _IN_BRACKETS + r"|" + _TIMES + r"(?!\S))", re.I))
 _MAX_COUNT = 20
 _TIME_STAMP_RE = re.compile(r"\[\d{1,3}:\d{2}(?:[.:]\d{1,3})?\]|<\d{1,3}:\d{2}(?:[.:]\d{1,3})?>")
-_AND = {"en": "and", "de": "und"}
+_AND = {"en": "and", "de": "und", "es": "y", "fi": "ja", "fr": "et", "it": "e", "nl": "en", "pl": "i", "pt": "e",
+        "sv": "och"}
+# "(bis)" in these languages: sung twice
+_BIS = ("es", "fr", "it", "pt")
+_BIS_RE = re.compile(r"[(\[{]\s*bis\s*[)\]}]", re.I)
 # "@1:23.5": the word after it starts at this time
 _START_RE = re.compile(r"(?<!\S)@(\d{1,3}):([0-5]?\d(?:[.,]\d{1,3})?)(?!\S)")
 
@@ -105,7 +119,7 @@ def _label(line: str) -> Optional[Tuple[str, int]]:
     part = _PART_RE.fullmatch(text.strip())
     if part is None:
         return ("", 1) if square and len(text.split()) <= 3 and _CLEAR_PARTS_RE.search(text) else None
-    name = re.sub(r"[^a-z]", "", part.group("name").lower())
+    name = re.sub(r"[\W_]", "", part.group("name").lower())
     number = (part.group("before") or part.group("after") or "").strip().lower()
     if name in _UNCLEAR_PARTS and not (match or number):
         return None
@@ -129,6 +143,8 @@ def clean_lyrics(text: str, language: str = "en") -> CleanLyrics:
     start = ""
     for raw in text.splitlines():
         line = _TIME_STAMP_RE.sub("", raw).strip()
+        if language in _BIS:
+            line = _BIS_RE.sub("(x2)", line)
         match = _START_RE.match(line)
         if match:
             start, line = match.group(0), line[match.end():].strip()
@@ -341,6 +357,17 @@ def read_lyrics_file(path: str) -> str:
         return raw.decode("cp1252", errors="replace")
 
 
+def latin(char: str) -> bool:
+    """ a letter of the Latin script, also with accents """
+    return char.isalpha() and unicodedata.name(char, "").startswith(("LATIN", "FULLWIDTH LATIN"))
+
+
+def other_script(text: str) -> float:
+    """ the share of the letters that are not Latin ones (0 for a text without letters) """
+    letters = [c for c in text if c.isalpha()]
+    return sum(not latin(c) for c in letters) / max(1, len(letters))
+
+
 def syllables(text: str, language: str, mode: str = "dict", numbers: bool = True,
               split_compounds: bool = False) -> List[dict]:
     """ syllables of lyrics: dicts with text, word_start, line (index of the non-empty line). mode "dict": the
@@ -351,17 +378,20 @@ def syllables(text: str, language: str, mode: str = "dict", numbers: bool = True
         a given start ("@1:23.5") has this time in seconds as "start" """
     if mode not in ("dict", "hyph"):
         raise ValueError("unknown syllable mode {0!r}".format(mode))
+    known = language if language in PYPHEN_LANG else "en"       # for English words in the lyrics of other languages
     hyph, sdict = None, {}
     if mode == "dict":
         import pyphen
-        hyph = pyphen.Pyphen(lang=PYPHEN_LANG.get(language, "en_US"))
-        sdict = syllable_dict(language)
+        hyph = pyphen.Pyphen(lang=PYPHEN_LANG[known])
+        sdict = syllable_dict(known)
 
     def letters(word: str) -> str:
         return "".join(c for c in word.lower() if c.isalpha())
 
     def split(word: str) -> List[str]:
         """ the syllables of a word without a hyphen between letters """
+        if language in syllable_rules.RULES and not syllable_rules.is_foreign(letters(word), language):
+            return dict_split(word, "-".join(syllable_rules.split(letters(word), language)))
         if letters(word) in sdict:
             return dict_split(word, sdict[letters(word)][0])
         return [p for p in hyph.inserted(word).split("-") if p] or [word]

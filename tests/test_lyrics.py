@@ -2,8 +2,8 @@
 
 import pytest
 
-from ultrastar_pitch.lyrics import (LyricsError, clean_lyrics, dict_split, expand_numbers, read_lyrics_file,
-                                    syllables)
+from ultrastar_pitch.lyrics import (LyricsError, clean_lyrics, dict_split, expand_numbers, other_script,
+                                    read_lyrics_file, syllables)
 
 
 def split(text, language="en", **options):
@@ -33,6 +33,8 @@ def test_syllables(text, language, expected):
     ("to-geth-er T-shirt rock-'n'-roll", "en", "to-geth-er T-shirt rock-'n'-roll"),     # these are its syllables
     ("Mer-ry e-very-one, o-vens", "en", "Mer-ry e-very-one, o-vens"),
     ("Dei-ne Lie-be ge-lang-weilt", "de", "Dei-ne Lie-be ge-lang-weilt"),
+    ("celui-là a-mour", "fr", "ce-lui-là a-mour"),
+    ("manhã-manhã", "pt", "ma-nhã-ma-nhã"),
 ])
 def test_the_words_in_a_compound(text, language, expected):
     assert split(text, language, split_compounds=True) == expected
@@ -115,6 +117,27 @@ def test_changes_of_the_lyrics_are_counted():
 ])
 def test_only_clear_cases_are_changed(line, expected):
     assert clean_lyrics(line, "de").text.splitlines() == [x for x in expected.split("|") if x]
+
+
+@pytest.mark.parametrize("line, language, expected", [
+    ("[Couplet 1]", "fr", ""), ("[Refrain x2]", "fr", ""), ("Pré-refrain", "fr", ""), ("[Estribillo]", "es", ""), ("(Coro)", "es", ""),
+    ("Verso 2:", "es", ""), ("[Ritornello]", "it", ""), ("[Strofa 1]", "it", ""), ("[Refrão]", "pt", ""), ("[Zwrotka 2]", "pl", ""),
+    ("Refren", "pl", ""), ("[Refrein]", "nl", ""), ("[Refräng]", "sv", ""), ("[Säkeistö 1]", "fi", ""), ("Kertosäe", "fi", ""),
+    ("toi & moi (bis)", "fr", "toi et moi|toi et moi"), ("tú & yo [Bis]", "es", "tú y yo|tú y yo"),
+    ("bis morgen (bis)", "de", "bis morgen (bis)"), ("la la bis", "fr", "la la bis"),
+])
+def test_labels_in_other_languages(line, language, expected):
+    assert clean_lyrics(line, language).text.splitlines() == [x for x in expected.split("|") if x]
+
+
+def test_labels_with_accents_name_a_part():
+    text = "[Refräng]\nhej hej\n\n[Vers 1]\nen dag\n\n[Refräng]\n\n[Säkeistö 1]\nyksi\n\n[Säkeistö 2]\nkaksi\n\n[Säkeistö 1]\n\n[Säkeistö]"
+    assert clean_lyrics(text, "sv").text.splitlines() == ["hej hej", "en dag", "hej hej", "yksi", "kaksi", "yksi"]
+
+
+def test_letters_of_other_scripts():
+    assert other_script("Łódź, œuvre, señor, İstanbul, ß 1999!") == 0 and other_script("99 - ?") == 0
+    assert other_script("любовь моя") == 1 and other_script("愛 ai") == pytest.approx(1 / 3)
 
 
 def with_starts(text, language="en", exact=False):

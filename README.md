@@ -61,10 +61,15 @@ Besides the pitches of an existing note file, the tool can write a complete note
 lyrics:  
 `ultrastar-pitch "Artist - Title.mp3" --lyrics lyrics.txt --language en`  
 (gui: "Create from lyrics..."). The lyrics are plain text with one line per sung phrase (the lines of the note
-file); a word can be pre-hyphenated ("Lie-be") to set its syllables, digits are sung as words. The note file is
+file); a word can be pre-hyphenated ("Lie-be") to set its syllables. The note file is
 written next to the audio file as `<audio name>.txt` (`-o` for another name; an existing file is only replaced with
-`--force`), artist and title come from the file name "Artist - Title" or from `--artist` / `--title`. Supported
-languages: English and German (`--language en|de`).
+`--force`), artist and title come from the file name "Artist - Title" or from `--artist` / `--title`.
+
+Languages (`--language`): English (en), German (de), Spanish (es), Finnish (fi), French (fr), Italian (it), Japanese
+(ja), Korean (ko), Dutch (nl), Polish (pl), Portuguese (pt) and Swedish (sv). English words between the lines of
+another language keep their own syllables. The program reads Latin letters only, so Japanese and Korean lyrics have to
+be romanized ("sakura no hana"), like lyrics in any other script. Digits are read as words in English and German, in
+the other languages write numbers as words.
 
 Lyrics from the web work as they are, although they rarely match the recording line by line:
 
@@ -91,11 +96,11 @@ takes seconds instead of minutes, because the analysis of the last five songs is
 
 How it works: the vocals are separated; a small note model (cuenet, part of the package) reads vocals and mix and
 finds per 10 ms where notes start, sound and end and which notes are golden or freestyle; the lyrics are split into
-syllables (the splits the community note files use most for a word, else the hyphenation patterns of
-[Pyphen](https://github.com/Kozea/Pyphen)) and the character model aligns their letters to the vocals, helped by
-the note model, with a wildcard between the lines for singing that is not in the lyrics; passages with singing that
-no line covers are then searched for lines that are sung once more. The start of every syllable is chosen among the
-note starts nearby by a small learned scorer.
+syllables (in English and German the splits the community note files use most for a word, else the hyphenation
+patterns of [Pyphen](https://github.com/Kozea/Pyphen), in the other languages written rules) and the character model
+aligns their letters to the vocals, helped by the note model, with a wildcard between the lines for singing that is
+not in the lyrics; passages with singing that no line covers are then searched for lines that are sung once more. The
+start of every syllable is chosen among the note starts nearby by a small learned scorer.
 Melisma notes (`~`) come from pitch changes inside a syllable (RMVPE), `#BPM` and `#GAP` from the tempo of the note
 starts, the pauses between notes and the line breaks follow the conventions of the community files (line breaks by
 the rules of [ultrastar-scripts](https://github.com/barbeque-squared/ultrastar-scripts)), and the pitches come from
@@ -109,8 +114,14 @@ of the lines start within 100 ms (German 54 / 85 / 1.7 / 82 %, English 46 / 82 /
 the tool itself (dictionary, else Pyphen) was not part of this measurement. On 249 validation songs, with the text of
 their note files, it moved these measures by at most 0.12 points in English and German compared with the syllables of
 the note files (mean differences; within the 95 % intervals English line starts could lose up to 0.37 points), and
-slightly fewer note starts match the file within 50 ms (F1 -0.2 / -0.4 points). Lyrics in other languages, run as
-English, are split clearly worse (23 songs: words within 100 ms -1.0, note starts -4.8 points).
+slightly fewer note starts match the file within 50 ms (F1 -0.2 / -0.4 points).
+
+Version 2.1.0 split the words of all other languages as if they were English. With the rules of their own language
+59.9 % instead of 55.7 % of the note starts match the file within 50 ms (F1), 60.4 % with the syllables of the note
+files (338 songs in the ten languages, 319 of them training songs measured with models that did not hear them). The
+rules find the number of syllables of the note files for 91 to 98 % of the words, in Japanese for 87 %, because the
+files follow two customs there ("hon-tou" and "ho-n-to-u"); this was measured on 357 songs whose words were not looked
+at while the rules were written.
 
 The wildcard and the search for repeats are newer. They were measured on validation songs, on which their settings were
 chosen as well, so expect a little less on other songs:
@@ -211,7 +222,7 @@ Command line options for non-graphical execution:
 | --download-models | download the optional models (rmvpe, vocals, lyrics or all) and exit |
 | --remove-old-models | list the model files this version no longer needs, delete them after a question and exit |
 | --lyrics | automatic timing: write a note file for the audio file (first argument) and these lyrics |
-| --language | with --lyrics: language of the lyrics (en, de) |
+| --language | with --lyrics: language of the lyrics (en, de, es, fi, fr, it, ja, ko, nl, pl, pt, sv) |
 | --exact-lyrics | with --lyrics: every line once, in this order and as it is written (no line left out or added) |
 | --no-wildcard | with --lyrics: like --exact-lyrics, and all singing is in the lyrics (alignment of version 2.1.0) |
 | --artist, --title | with --lyrics: #ARTIST and #TITLE (default: from the file name "Artist - Title") |
@@ -288,6 +299,7 @@ The software consists of various modules:
 | note_hygiene            | check and fix the structure of the note file (not the pitches) |
 | DetectionPipeline       | execute the models above in one pipeline                   |
 | lyrics                  | lyrics -> syllables (labels and counts, syllable dictionary, pyphen, numbers as words) |
+| syllable_rules          | syllables of the languages other than English and German   |
 | cuenet                  | note activity, start, end and note kinds per 10 ms (automatic timing) |
 | ctc_aligner             | align the letters of the lyrics to the vocals (CTC model)  |
 | lyrics_match            | leave out lines that are not sung, add repeats that are not written out |
@@ -303,7 +315,7 @@ Each module can be used in your own project. Just import it like this:
 ### changelog
 | version | changelog                                                                             |
 |---------|---------------------------------------------------------------------------------------|
-| next    | automatic timing with lyrics from the web: lines that are not sung are left out, repeats that are not written out are added, "[Chorus]" and "x2" are resolved, and the program lists what it changed (`--exact-lyrics` or the checkbox in the gui switch it off); lines that may be in the wrong place are listed as well, and a time in the lyrics ("@1:15" in front of a line or word) corrects them; another run for one of the last five songs takes seconds instead of minutes (`--no-cache` keeps nothing); singing that is not in the lyrics no longer pulls the lines away from their place (`--no-wildcard` for the alignment of 2.1.0); the words of a compound ("ammonia-scented") get their syllables; numbers like "1,250" are no longer read as a year; unusable lyrics give a message instead of a traceback; automatic tests; automatic timing and vocal separation on smaller graphics cards: the models are loaded one after the other, 3.5 GB of free graphics memory are enough (with 8 GB or less the automatic timing of 2.1.0 stopped at the last step without a note file); the Python package installs the CPU package of ONNX Runtime (28 instead of 251 MB on linux, 17 instead of 159 MB on windows), so an NVIDIA graphics card needs one more step (see installation, also for updates with pip); the telemetry of ONNX Runtime is switched off; the binaries contain only the hyphenation dictionaries the tool uses (English and German); written note files get the usual permissions on linux and macOS (those of the file they replace, else the umask default) instead of 0600 |
+| next    | automatic timing with lyrics from the web: lines that are not sung are left out, repeats that are not written out are added, "[Chorus]" and "x2" are resolved, and the program lists what it changed (`--exact-lyrics` or the checkbox in the gui switch it off); lines that may be in the wrong place are listed as well, and a time in the lyrics ("@1:15" in front of a line or word) corrects them; another run for one of the last five songs takes seconds instead of minutes (`--no-cache` keeps nothing); ten more languages: Dutch, Finnish, French, Italian, Japanese and Korean in Latin letters, Polish, Portuguese, Spanish and Swedish; singing that is not in the lyrics no longer pulls the lines away from their place (`--no-wildcard` for the alignment of 2.1.0); the words of a compound ("ammonia-scented") get their syllables; numbers like "1,250" are no longer read as a year; unusable lyrics give a message instead of a traceback; automatic tests; automatic timing and vocal separation on smaller graphics cards: the models are loaded one after the other, 3.5 GB of free graphics memory are enough (with 8 GB or less the automatic timing of 2.1.0 stopped at the last step without a note file); the Python package installs the CPU package of ONNX Runtime (28 instead of 251 MB on linux, 17 instead of 159 MB on windows), so an NVIDIA graphics card needs one more step (see installation, also for updates with pip); the telemetry of ONNX Runtime is switched off; the binaries contain only the hyphenation dictionaries the tool uses (English and German); written note files get the usual permissions on linux and macOS (those of the file they replace, else the umask default) instead of 0600 |
 | 2.1.0   | automatic timing: complete note files from audio and lyrics (`--lyrics`, gui "Create from lyrics..."); pitch model pitchnet_2026_12_12 and note context network trained without the notes whose labels four other votes contradict; vocal separation without the STFT in the model file (91 MB) and with chunks that overlap by 0.16 s (about a quarter faster); new downloads in the pre-release models-v3; linux binary (AppImage); the binaries contain an audio-only FFmpeg 9.0.3 (LGPL); gui layout that adapts to the system fonts; old model files are deleted on request (gui, `--remove-old-models`); python 3.10 or newer; the CPU package of onnxruntime where no GPU package exists (e.g. macOS) |
 | 2.0.0   | new pitch model pitchnet_2026_11_13 (per frame, tuning corrected) and note context network (197 test songs 78.8 % -> 83.8 % of the notes exact), note file format v1/v2, optional RMVPE ensemble and vocal separation, timing check, repetition pooling and soft key prior, note file checks and fixes (rules of ultrastar-scripts) also without the pitch detection for whole folders, pitches keep their octave, evaluation scripts in dev/ |
 | 1.0.1   | fixed encoding issues and enforce python version                                      |
@@ -339,8 +351,7 @@ fine-tuning of [facebook/wav2vec2-base](https://huggingface.co/facebook/wav2vec2
 [THIRD_PARTY_NOTICES.md](https://github.com/paradigmn/ultrastar_pitch/blob/master/THIRD_PARTY_NOTICES.md).
 
 ### todo
-* automatic timing for more languages (the alignment model reads Latin letters; the syllable dictionary and the
-  number words exist for English and German only)
+* automatic timing: number words for the languages other than English and German
 
 ### citation
 The pitch detection of version 2.0 is described in a technical report. If you use ultrastar_pitch or its results in your work, please cite:

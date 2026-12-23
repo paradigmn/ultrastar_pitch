@@ -112,7 +112,8 @@ def filled(window, monkeypatch, tmp_path):
 
 
 def test_note_file_from_lyrics(window, filled, tmp_path):
-    filled.language.set("de")
+    assert "Japanese (romanized)" in filled.language.cget("values") and filled.language.get() == "English"
+    filled.language.set("German")
     filled.create()
     wait(window, filled.status_lbl, "done")
     assert (filled.calls[0]["text"], filled.calls[0]["language"], filled.calls[0]["exact"]) == ("la la\n", "de", False)

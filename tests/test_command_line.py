@@ -10,7 +10,7 @@ import synth
 from conftest import needs_ffmpeg, read, write, write_wav
 
 from ultrastar_pitch import timing_pipeline, ultrastar_pitch
-from ultrastar_pitch.lyrics import LyricsError
+from ultrastar_pitch.lyrics import LANGUAGE_NAMES, LyricsError
 from ultrastar_pitch.timing_pipeline import TimingResult
 
 
@@ -114,6 +114,13 @@ def test_lyrics(run, song, tmp_path):
 def test_how_the_lyrics_are_matched(run, song, flags, exact, wildcard):
     assert run(*(ARGS + flags))[0] == 0
     assert (song[0]["exact"], song[0]["wildcard"]) == (exact, wildcard)
+
+
+def test_every_language_can_be_chosen(run, song):
+    for language in LANGUAGE_NAMES:
+        assert run(*(ARGS[:-1] + [language, "--force"]))[0] == 0 and song[-1]["language"] == language
+    code, out = run(*(ARGS[:-1] + ["xx"]))
+    assert code == 2 and "invalid choice" in out and len(song) == len(LANGUAGE_NAMES) >= 12
 
 
 @pytest.fixture

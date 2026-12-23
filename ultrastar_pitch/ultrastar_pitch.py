@@ -33,6 +33,7 @@ from .model_download import (
     remove_files,
 )
 from .analysis_cache import KEEP_SONGS, cache_dir
+from .lyrics import LANGUAGE_NAMES
 from .model_files import CTC_MODEL_ENV_VAR, user_model_dir
 from .onnx_providers import package_conflict
 from . import note_hygiene
@@ -141,7 +142,7 @@ def create_notes(args, parser: argparse.ArgumentParser, detection_pipeline: Dete
     if not os.path.isfile(args.lyrics):
         parser.error("--lyrics: no such file: {0}".format(args.lyrics))
     if not args.language:
-        parser.error("--lyrics needs --language (en or de)")
+        parser.error("--lyrics needs --language ({0})".format(", ".join(LANGUAGE_NAMES)))
     artist, title = artist_title(args, parser)
     output = args.output or os.path.splitext(audio)[0] + ".txt"
     if os.path.exists(output) and not args.force:
@@ -324,8 +325,9 @@ def main():
     parser.add_argument(
         "--language",
         default=None,
-        choices=["en", "de"],
-        help="with --lyrics: language of the lyrics (English or German)",
+        choices=list(LANGUAGE_NAMES),
+        help="with --lyrics: language of the lyrics: " + ", ".join(
+            "{0} ({1})".format(code, name.replace(" (", ", ").rstrip(")")) for code, name in LANGUAGE_NAMES.items()),
     )
     parser.add_argument(
         "--artist",

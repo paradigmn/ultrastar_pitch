@@ -14,12 +14,12 @@ from ultrastar_pitch import detection_pipeline, rmvpe, timing_pipeline
 from ultrastar_pitch.audio_preprocessor import AudioPreprocessor
 from ultrastar_pitch.detection_pipeline import DetectionPipeline
 from ultrastar_pitch.line_confidence import RISK_LIMIT
-from ultrastar_pitch.lyrics import LyricsError
+from ultrastar_pitch.lyrics import LyricsError, syllables
 from ultrastar_pitch.note_timing import render_note_file
 from ultrastar_pitch.pitch_classifier import PitchClassifier
 from ultrastar_pitch.project_parser import ProjectParser
 from ultrastar_pitch.stochastic_postprocessor import StochasticPostprocessor
-from ultrastar_pitch.timing_pipeline import TimingModelError, TimingPipeline
+from ultrastar_pitch.timing_pipeline import TimingModelError, TimingPipeline, lyrics_report
 
 BEAT_MS = 31.25
 
@@ -416,8 +416,36 @@ def test_missing_models_are_named(tmp_path):
 
 
 @needs_ffmpeg
-def test_lyrics_without_words(timing, tmp_path):
-    _, paths, audio, _ = timing
-    with pytest.raises(LyricsError, match="no words"):
-        TimingPipeline(gpu=False, **paths).create(audio, "\n \n[Chorus]\n", "en", "a", "b", str(tmp_path / "out.txt"))
-    assert not (tmp_path / "out.txt").exists()
+@pytest.mark.parametrize("text, language, message", [
+    ("\n \n[Chorus]\n", "en", "no words"),
+    ("любовь моя\nI love you\n", "en", "53 % of the letters in the lyrics are not Latin"),
+    ("愛している\n", "ja", "as they sound"),
+])
+def test_lyrics_that_cannot_be_used(timing, tmp_path, text, language, message):
+    fake, paths, audio, _ = timing
+    with pytest.raises(LyricsError, match=message):
+        TimingPipeline(gpu=False, **paths).create(audio, text, language, "a", "b", str(tmp_path / "out.txt"))
+    assert not (tmp_path / "out.txt").exists() and not fake.loaded
+
+
+def test_words_without_latin_letters_are_named():
+    sylls = syllables("don't 99, Łódź\n\u611b a\u611b", "pl")
+    assert lyrics_report(timing_pipeline.TimingResult(sylls, 25.0, 0.0, [])) == [
+        "lyrics: 2 words without Latin letters, the place in the note file is a guess (write numbers as words): 99, \u611b"]
+
+
+@needs_ffmpeg
+def test_another_language(timing, tmp_path):
+    """the name of the language in the note file, and words that the alignment cannot hear are named"""
+    fake, paths, audio, text = timing
+    lines = text.splitlines()
+    text = "\n".join([lines[0] + " 1999"] + lines[1:3] + ["1, 2, 3 \u611b"] + lines[3:])
+    result = TimingPipeline(gpu=False, exact_lyrics=True, **paths).create(audio, text, "ja", "a", "b", str(tmp_path / "out.txt"))
+    assert "#LANGUAGE:Japanese (romanized)" in read(tmp_path / "out.txt").splitlines()
+    [report] = [x for x in lyrics_report(result) if "Latin" in x]
+    assert report.startswith("lyrics: 5 words without Latin letters") and report.endswith(": 1999, 1, 2, 3, \u611b")
+    # the syllables that occur once in the song and once in the note file are where they are sung
+    starts = {n["text"].strip(): (n["beat"] * result.beat_ms + result.gap_ms) / 1000 for n in result.notes}
+    texts = [n["text"].strip() for n in result.notes] + [n.text for n in fake.notes]
+    once = [n for n in fake.notes if n.text in starts and texts.count(n.text) == 2]
+    assert len(once) > 20 and max(abs(starts[n.text] - n.start) for n in once) < 0.06

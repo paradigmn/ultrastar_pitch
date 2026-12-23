@@ -52,6 +52,10 @@ VOICED_CONF = 0.15              # RMVPE voicing threshold
 # validation songs with its own complete lyrics, 5 of 188 with lyrics from the web, 73 % with those of another song
 MANY_LEFT_OUT = 0.15
 SHORT_LINE = 36                 # characters of a line in a report with a limit
+MAX_WORDS = 5                   # examples of words without Latin letters in the report
+# share of letters of another script from which the lyrics are refused: at most 0.5 % in 249 validation songs, at least
+# 52 % in songs whose lyrics are written in Cyrillic or Chinese letters
+MAX_OTHER_SCRIPT = 0.1
 
 
 class TimingModelError(Exception):
@@ -96,6 +100,14 @@ def lyrics_report(result: TimingResult, limit: int = 0) -> List[str]:
         out.append("lyrics: {0} without singing taken out (labels, tags)".format(count(result.labels)))
     if result.written_out:
         out.append("lyrics: {0} written out for repeats (\"x2\", \"[Chorus]\")".format(count(result.written_out)))
+    words: List[str] = []
+    for s in result.sylls:
+        words = words + [s["text"]] if s["word_start"] or not words else words[:-1] + [words[-1] + s["text"]]
+    unread = [w.strip(",.;:!?\"()") for w in words if not any(map(lyrics_mod.latin, w))]
+    if unread:
+        out.append("lyrics: {0} without Latin letters, the place in the note file is a guess (write numbers as words): "
+                   "{1}".format("1 word" if len(unread) == 1 else "{0} words".format(len(unread)),
+                                ", ".join(unread[:MAX_WORDS]) + (", ..." if len(unread) > MAX_WORDS else "")))
     written = len({s["line"] for s in result.sylls})
     n_lines = max(1, written - len(result.added) + len(result.left_out))
     uncertain = sorted(result.uncertain, key=lambda x: -x[2])
@@ -287,6 +299,10 @@ class TimingPipeline:
         sylls = lyrics_mod.syllables(cleaned.text, language, mode, split_compounds=not self.exact_lyrics)
         if not sylls:
             raise lyrics_mod.LyricsError("the lyrics contain no words")
+        other = lyrics_mod.other_script(cleaned.text)
+        if other >= MAX_OTHER_SCRIPT:
+            raise lyrics_mod.LyricsError("{0:.0f} % of the letters in the lyrics are not Latin ones, and the program can "
+                                         "only read those: write the lyrics as they sound (romanized)".format(100 * other))
         say("decoding the audio")
         mix = np.asarray(ProjectParser().decode_audio_file(audio_path, SR), dtype=np.int16)
         analysis = self._analysis(audio_path, mix, progress, say)
