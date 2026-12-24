@@ -1,8 +1,10 @@
 """the two pipelines from file to file: pitches of a note file, a note file from audio and lyrics. The large models are
 replaced by simple functions, the small ones of the package are real"""
 
+import contextlib
 import gc
 import logging
+import os
 import weakref
 
 import numpy as np
@@ -10,13 +12,14 @@ import pytest
 import synth
 from conftest import needs_ffmpeg, read, write, write_wav
 
-from ultrastar_pitch import detection_pipeline, rmvpe, timing_pipeline
+from ultrastar_pitch import detection_pipeline, progress, rmvpe, timing_pipeline
 from ultrastar_pitch.audio_preprocessor import AudioPreprocessor
 from ultrastar_pitch.detection_pipeline import DetectionPipeline
 from ultrastar_pitch.line_confidence import RISK_LIMIT
 from ultrastar_pitch.lyrics import LyricsError, syllables
 from ultrastar_pitch.note_timing import render_note_file
 from ultrastar_pitch.pitch_classifier import PitchClassifier
+from ultrastar_pitch.progress import Cancelled, Progress
 from ultrastar_pitch.project_parser import ProjectParser
 from ultrastar_pitch.stochastic_postprocessor import StochasticPostprocessor
 from ultrastar_pitch.timing_pipeline import TimingModelError, TimingPipeline, lyrics_report
@@ -95,6 +98,23 @@ def test_fixes_are_written_only_on_request(tmp_path):
     assert read(new).endswith("\nE\n") and pipe.last_fixes
 
 
+@needs_ffmpeg
+def test_mark_of_the_title(tmp_path):
+    """only on request, and not in a file that replaces itself"""
+    old, new = song_folder(tmp_path, synth.sing(synth.ENGLISH[:2]))
+    pipe = detection(fixes=("structure",))
+    before = read(old)
+    pipe.transform(old, new)
+    plain = read(new)
+    assert plain.startswith("#TITLE:Test Song\n")
+    for _ in range(2):                                                      # the second time over the first file
+        pipe.transform(old, new, mark_title=True)
+        assert read(new) == plain.replace("#TITLE:Test Song\n", "#TITLE:Test Song (new)\n") and read(old) == before
+    marked = read(new)
+    pipe.transform(new, os.path.join(str(tmp_path), ".", "new.txt"), mark_title=True)
+    assert read(new) == marked
+
+
 class FakeRmvpe:
     """RMVPE that hears the timeline"""
 
@@ -104,7 +124,10 @@ class FakeRmvpe:
             midi[int(round((n.start + shift) * 100)):int(round((n.end + shift) * 100))] = 60 + n.pitch
         self.sal = np.where((midi > 0)[:, None], 0.8 * np.exp(-0.5 * ((rmvpe.BIN_MIDI[None] - midi[:, None]) / 0.2) ** 2), 0)
 
-    def salience(self, _audio):
+    def salience(self, _audio, progress=None):
+        for part in range(1, 4):
+            if progress:
+                progress(part, 3)
         return self.sal
 
 
@@ -139,8 +162,8 @@ def test_separation_and_rmvpe_are_never_loaded_together(tmp_path, monkeypatch):
             counts.append(len(alive))
             alive.add(self)
 
-        def salience(self, _audio):
-            return FakeRmvpe(notes, notes[-1].end + 1.0).sal
+        def salience(self, _audio, progress=None):
+            return FakeRmvpe(notes, notes[-1].end + 1.0).salience(None, progress)
 
         def separate(self, wav, _progress=None):
             return wav
@@ -156,6 +179,65 @@ def test_separation_and_rmvpe_are_never_loaded_together(tmp_path, monkeypatch):
     assert len(counts) == 0
 
 
+class CancelAt:
+    """a Progress that is cancelled at its n-th change; counts them"""
+
+    def __init__(self, n):
+        self.calls, self.progress = 0, Progress(self.show, gpu=False)
+        self.n = n
+
+    def show(self, progress):
+        self.calls += 1
+        if self.calls == self.n:
+            progress.cancel()
+
+
+@needs_ffmpeg
+def test_cancel_of_the_pitch_detection(tmp_path, monkeypatch):
+    """wherever it is stopped: nothing written, no model that would lie in memory next to the first one of the next run"""
+    notes = synth.sing(synth.ENGLISH[:2])
+    old, new = song_folder(tmp_path, notes)
+    temporary = tmp_path / "temporary"
+    temporary.mkdir()
+    monkeypatch.setattr(detection_pipeline.ProjectParser.load_audio.__globals__["tempfile"], "tempdir", str(temporary))
+
+    class Model:
+        SAMPLE_RATE, model_name = 44100, "fake"
+
+        def __init__(self, *_args, **_kwargs):
+            pass
+
+        def salience(self, _audio, progress=None):
+            return FakeRmvpe(notes, notes[-1].end + 1.0).salience(None, progress)
+
+        def separate(self, wav, progress=None):
+            progress(1, 2)
+            progress(2, 2)
+            return wav
+    monkeypatch.setattr(detection_pipeline, "VocalSeparator", Model)
+    monkeypatch.setattr(detection_pipeline.rmvpe_mod, "Rmvpe", Model)
+    pipe = detection(vocal_model="separator.onnx", rmvpe_model="rmvpe.onnx")
+    files = sorted(p.name for p in tmp_path.iterdir())
+    whole = CancelAt(0)
+    pipe.transform(old, new, separate_vocals=True, progress=whole.progress)
+    text = read(new)
+    for name in ("new.txt", "vocals.wav", "vocals.wav.json"):
+        (tmp_path / name).unlink()
+    separated = 1 + 3 + 1 + 1 + 2           # RMVPE and its parts, pitch model, separation and its parts
+    assert whole.calls == separated + 1 + 3 + 1
+    for n in range(1, whole.calls + 1):
+        run = CancelAt(n)
+        with pytest.raises(Cancelled):
+            pipe.transform(old, new, separate_vocals=True, progress=run.progress)
+        saved = ["vocals.wav", "vocals.wav.json"] if n >= separated else []       # complete, the next run uses them
+        assert (run.calls, sorted(p.name for p in tmp_path.iterdir())) == (n, sorted(files + saved)), n
+        assert pipe._separator is None and not list(temporary.iterdir()), n
+        for name in saved:
+            (tmp_path / name).unlink()
+    pipe.transform(old, new, separate_vocals=True)
+    assert read(new) == text
+
+
 @needs_ffmpeg
 @pytest.mark.parametrize("given", [False, True])
 def test_mix_and_vocals_get_their_own_salience(tmp_path, monkeypatch, given):
@@ -169,7 +251,7 @@ def test_mix_and_vocals_get_their_own_salience(tmp_path, monkeypatch, given):
     original = pipe.note_scores
 
     class Model:
-        def salience(self, audio):
+        def salience(self, audio, progress=None):
             assert not given, "RMVPE runs although its output is known"
             return saliences[int(np.abs(audio).max() < np.abs(mix).max() / 65536)]          # the vocals are quieter
     monkeypatch.setattr(pipe, "_get_rmvpe", Model)
@@ -188,8 +270,8 @@ class FakeModels:
         self.alive, self.loaded, self.fail_on_gpu, self.level = weakref.WeakSet(), [], set(), 8.0
         self.gain = 1                       # the vocals are the mix times this
 
-    def salience(self, _audio):
-        return FakeRmvpe(self.notes, self.duration).sal
+    def salience(self, _audio, progress=None):
+        return FakeRmvpe(self.notes, self.duration).salience(None, progress)
 
     def install(self, monkeypatch, tmp_path, meta):
         fake = self
@@ -215,10 +297,12 @@ class FakeModels:
             def probs(self, _vocals, _mix):
                 return synth.cuenet(fake.notes, fake.duration)[:3 if self.name == "combo" else 6]
 
-            def salience(self, audio):
-                return fake.salience(audio)
+            def salience(self, audio, progress=None):
+                return fake.salience(audio, progress)
 
-            def emission(self, _audio):
+            def emission(self, _audio, progress=None):
+                if progress:
+                    progress(1, 1)
                 return synth.emission(fake.notes, fake.duration, level=fake.level)
 
         gpu_of = lambda providers: bool(providers) and "CUDAExecutionProvider" in providers  # noqa: E731
@@ -249,12 +333,18 @@ def timing(monkeypatch, tmp_path, ctc):
 @needs_ffmpeg
 def test_note_file_from_audio_and_lyrics(timing, tmp_path):
     fake, paths, audio, text = timing
-    steps, chunks = [], []
+    seen = []
     output = tmp_path / "out.txt"
     pipe = TimingPipeline(gpu=False, **paths)
     result = pipe.create(audio, text, "en", "Test Artist", "Test Song", str(output), detection_pipeline=detection(),
-                         progress=lambda done, total: chunks.append((done, total)), status=steps.append)
-    assert len(result.notes) == len(fake.notes) and chunks == [(1, 1)] and "pitches" in steps
+                         progress=Progress(lambda p: seen.append((p.current, p.part_done, p.share)), gpu=False))
+    assert len(result.notes) == len(fake.notes)
+    steps = [step for step, part, _ in seen if part == 0]
+    assert steps == [step.text for step in (progress.DECODING, progress.SEPARATION, progress.NOTE_STARTS, progress.NOTE_STARTS,
+                                            progress.SUNG_PITCH, progress.SUNG_PITCH, progress.ALIGNMENT, progress.NOTES,
+                                            progress.PITCHES, progress.PITCHES)]
+    shares = [share for _, _, share in seen]
+    assert min(np.diff(shares)) > -1e-9 and shares[0] == 0 and 0.95 < shares[-1] < 1    # every step was announced
     lines = read(output).splitlines()
     assert lines[:4] == ["#TITLE:Test Song", "#ARTIST:Test Artist", "#LANGUAGE:English", "#MP3:Test Artist - Test Song.wav"]
     assert pitches(str(output)) == [n.pitch % 12 for n in fake.notes]
@@ -340,7 +430,7 @@ def test_the_pitch_detection_gets_the_output_of_rmvpe(timing, tmp_path, monkeypa
     fake, paths, audio, text = timing
     fake.gain, heard, seen = 0.25, [], {}
 
-    def salience(samples):
+    def salience(samples, _progress=None):
         heard.append(float(np.abs(samples).max()))
         up = int(heard[-1] < 0.6 * heard[0])
         return FakeRmvpe([n._replace(pitch=n.pitch + up) for n in fake.notes], fake.duration).sal
@@ -363,6 +453,43 @@ def test_the_pitch_detection_gets_the_output_of_rmvpe(timing, tmp_path, monkeypa
 
 
 @needs_ffmpeg
+def test_cancel_of_the_automatic_timing(timing, tmp_path):
+    """wherever it is stopped: nothing written; a cancel is not taken for a failure of the graphics card"""
+    fake, paths, audio, text = timing
+    fake.notes, text = synth.sing(synth.ENGLISH[:2]), "".join(text.splitlines(True)[:2])        # short: many runs
+    fake.duration = fake.notes[-1].end + 1.0
+    output = tmp_path / "out.txt"
+    files, whole = sorted(p.name for p in tmp_path.iterdir()), CancelAt(0)
+    pipe = TimingPipeline(gpu=True, **paths)
+    pipe.create(audio, text, "en", "a", "b", str(output), detection(), progress=whole.progress)
+    result = read(output)
+    output.unlink()
+    assert whole.calls == 18
+    for n in range(1, whole.calls + 1):
+        run = CancelAt(n)
+        with pytest.raises(Cancelled):
+            pipe.create(audio, text, "en", "a", "b", str(output), detection(), progress=run.progress)
+        assert run.calls == n and pipe.cpu_fallbacks == [] and sorted(p.name for p in tmp_path.iterdir()) == files
+    with pytest.raises(Cancelled):                      # without the pitch detection: in the last step, "notes"
+        pipe.create(audio, text, "en", "a", "b", str(output), progress=CancelAt(whole.calls - 2).progress)
+    assert not output.exists()
+    pipe.create(audio, text, "en", "a", "b", str(output), detection())
+    assert read(output) == result
+
+
+@needs_ffmpeg
+def test_a_cancelled_analysis_is_not_kept(timing, tmp_path):
+    fake, paths, audio, text = timing
+    for n, loaded in ((3, ["separator"]), (15, ["separator", "combo", "kinds", "rmvpe", "ctc"]), (0, ["ctc"])):
+        fake.loaded.clear()
+        run = CancelAt(n)
+        with pytest.raises(Cancelled) if n else contextlib.nullcontext():
+            TimingPipeline(gpu=False, cache=True, **paths).create(audio, text, "en", "a", "b", str(tmp_path / "out.txt"),
+                                                                  detection(), progress=run.progress)
+        assert [x[0] for x in fake.loaded] == loaded
+
+
+@needs_ffmpeg
 def test_one_large_model_at_a_time(timing, tmp_path):
     """with all models in memory the last step failed on graphics cards with 8 GB (2.1.0)"""
     fake, paths, audio, text = timing
@@ -382,7 +509,7 @@ def test_second_run_with_other_lyrics(timing, tmp_path, monkeypatch):
     loaded, steps = len(fake.loaded), []
     assert [x[0] for x in fake.loaded] == ["separator", "combo", "kinds", "rmvpe", "ctc"]
     again = TimingPipeline(gpu=False, cache=True, **paths).create(audio, text, "en", "a", "b", out[1], detection(),
-                                                                  status=steps.append)
+                                                                  progress=Progress(lambda p: steps.append(p.current)))
     assert [x[0] for x in fake.loaded[loaded:]] == ["ctc"]              # only its alphabet
     assert "separating the vocals" not in steps and "using the analysis of the last run" in steps
     assert again == first and read(out[1]) == read(out[0])

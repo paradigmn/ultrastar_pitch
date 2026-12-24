@@ -59,7 +59,7 @@ def test_separation_puts_the_chunks_together(monkeypatch, tmp_path, name, sample
     calls = []
     vocals = separator(monkeypatch, tmp_path, MODELS[name]()).separate(wav, lambda done, total: calls.append((done, total)))
     assert vocals.shape == wav.shape and np.abs(vocals - wav).max() < 1e-4
-    assert calls and calls[-1][0] == calls[-1][1] == len(calls)
+    assert calls == [(done, len(calls) - 1) for done in range(len(calls))] and len(calls) > 1
 
 
 def test_the_edges_of_a_chunk_hardly_count(monkeypatch, tmp_path):
@@ -124,6 +124,12 @@ def test_rmvpe_chunks_fit_together(seconds):
     salience = model.salience(audio)
     assert salience.shape == (len(audio) // rmvpe.HOP + 1, rmvpe.N_CLASS)
     assert np.allclose(salience, frames(audio), atol=1e-7)
+
+
+def test_rmvpe_reports_its_progress():
+    model, seen = rmvpe_stub()[0], []
+    model.salience(np.zeros(47 * rmvpe.SR), progress=lambda done, total: seen.append(done / total))
+    assert seen == pytest.approx([16 / 47, 32 / 47, 1.0])
 
 
 def salience_of(midi, height=0.8):

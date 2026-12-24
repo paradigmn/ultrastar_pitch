@@ -47,7 +47,7 @@ import contextlib
 import logging
 import os
 import re
-from typing import Callable, Dict, List, NamedTuple, Optional, Sequence, Tuple
+from typing import Dict, List, NamedTuple, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -55,6 +55,7 @@ from .project_parser import AudioSeparationError, ProjectParser, ProjectParserEr
 from .vocal_separator import SeparatorModelError, VocalSeparator
 from .audio_preprocessor import AudioPreprocessor
 from .pitch_classifier import PitchClassifier
+from .progress import PITCHES, SEPARATION, SUNG_PITCH, Progress
 from .stochastic_postprocessor import StochasticPostprocessor
 from . import context_model as context_model_mod
 from . import note_hygiene
@@ -71,6 +72,9 @@ EPS = 1e-6
 # note file hygiene without the pitch detection
 # --------------------------------------------------------------------------- #
 FIXED_SUFFIX = "_fixed.txt"
+NEW_SUFFIX = "_new.txt"             # new note files of a folder (song_folder.py)
+NEW_FILE_NAME = "notes_new.txt"     # new note file of a single song, whatever the name of the old one is
+NEW_TITLE_MARK = " (new)"           # behind the title of these files: a game lists both and shows no file names
 # a .txt file is taken for a note file if its header has #TITLE or #ARTIST (license.txt and the
 # like are skipped), utf-16 files as well (the parser rejects them, which is worth reporting)
 _NOTE_FILE_TAG_RE = re.compile(rb"^[ \t\xef\xbb\xbf]*#[ \t]*(?:TITLE|ARTIST)[ \t]*:", re.IGNORECASE | re.MULTILINE)
@@ -110,15 +114,33 @@ def fixed_file_name(note_file: str) -> str:
     return os.path.splitext(note_file)[0] + FIXED_SUFFIX
 
 
-def find_note_files(folder: str) -> Tuple[List[str], int]:
-    """ (note files in the folder and its subfolders, number of other .txt files skipped);
-        fixed copies (<name>_fixed.txt) are skipped as well """
+def new_file_name(note_file: str) -> str:
+    """ <name>_new.txt next to the note file """
+    return os.path.splitext(note_file)[0] + NEW_SUFFIX
+
+
+def backup_file_name(note_file: str, number: int = 1) -> str:
+    """ <name>_old.txt.bak next to the note file, then <name>_old2.txt.bak and so on: old note files whose place a new
+        one has taken (accept_new.py). The game lists only .txt files """
+    return "{0}_old{1}.txt.bak".format(os.path.splitext(note_file)[0], number if number > 1 else "")
+
+
+def find_note_files(folder: str, progress: Optional[Progress] = None, subfolders: bool = True) -> Tuple[List[str], int]:
+    """ (note files in the folder and its subfolders, number of other .txt files skipped); the files
+        this tool writes are left out: <name>_fixed.txt, <name>_new.txt next to <name>.txt and
+        notes_new.txt next to a note file of any name """
     files, skipped = [], 0
     for root, dirs, names in os.walk(folder):
-        dirs.sort()
+        if progress is not None:
+            progress.check()
+        dirs[:] = sorted(dirs) if subfolders else []
+        lower_names = {name.lower() for name in names}
+        found = []
         for name in sorted(names):
             lower = name.lower()
             if not lower.endswith(".txt") or lower.endswith(FIXED_SUFFIX):
+                continue
+            if lower.endswith(NEW_SUFFIX) and lower[:-len(NEW_SUFFIX)] + ".txt" in lower_names:
                 continue
             path = os.path.join(root, name)
             try:
@@ -128,14 +150,17 @@ def find_note_files(folder: str) -> Tuple[List[str], int]:
                 skipped += 1
                 continue
             if head.startswith((b"\xff\xfe", b"\xfe\xff")) or _NOTE_FILE_TAG_RE.search(head):
-                files.append(path)
+                found.append(path)
             else:
                 skipped += 1
+        if len(found) > 1:
+            found = [path for path in found if os.path.basename(path).lower() != NEW_FILE_NAME]
+        files += found
     return files, skipped
 
 
 @contextlib.contextmanager
-def _collect_warnings(logger_name: str):
+def collect_warnings(logger_name: str):
     """ the warnings of a logger as a list instead of the console """
     records = []
 
@@ -162,7 +187,7 @@ def check_note_file(note_file: str, style: bool = False, fixes: Sequence[str] = 
         changed something; the pitches stay as they are """
     parser = parser or ProjectParser()
     fixes = tuple(fixes)
-    with _collect_warnings(ProjectParser.__module__) as warnings:
+    with collect_warnings(ProjectParser.__module__) as warnings:
         try:
             parser.load_note_file(note_file)
         except ProjectParserError as err:
@@ -280,11 +305,15 @@ class DetectionPipeline:
             self._separator_path = self.vocal_model
         return self._separator
 
+    def _rmvpe_file(self) -> Optional[str]:
+        """ path of the RMVPE model or None, if it is disabled or not installed """
+        return (self.rmvpe_model or rmvpe_mod.default_model_path()) if self.use_rmvpe else None
+
     def _get_rmvpe(self) -> Optional[rmvpe_mod.Rmvpe]:
         """ the RMVPE session or None, if disabled or the model is not installed """
         if not self.use_rmvpe:
             return None
-        path = self.rmvpe_model or rmvpe_mod.default_model_path()
+        path = self._rmvpe_file()
         if not path:
             if not self._rmvpe_missing_logged:
                 logger.warning(
@@ -338,9 +367,9 @@ class DetectionPipeline:
         return scores
 
     @staticmethod
-    def salience(rmvpe: rmvpe_mod.Rmvpe, samples: np.ndarray) -> np.ndarray:
+    def salience(rmvpe: rmvpe_mod.Rmvpe, samples: np.ndarray, progress: Optional[Progress] = None) -> np.ndarray:
         """ RMVPE salience [frames, 360] of 16 bit samples """
-        return rmvpe.salience(samples.astype(np.float32) / 32768.0)
+        return rmvpe.salience(samples.astype(np.float32) / 32768.0, progress=progress.part if progress else None)
 
     def rmvpe_scores(self, rmvpe: rmvpe_mod.Rmvpe, samples: np.ndarray, segments,
                      salience: Optional[np.ndarray] = None, tuning=None) -> np.ndarray:
@@ -406,24 +435,27 @@ class DetectionPipeline:
         notes_new: str,
         postproc: bool = True,
         separate_vocals: bool = False,
-        progress: Optional[Callable[[int, int], None]] = None,
+        progress: Optional[Progress] = None,
         use_vocals: Optional[bool] = None,
         audio: Optional[Tuple[np.ndarray, Optional[np.ndarray]]] = None,
         saliences: Optional[Tuple[np.ndarray, Optional[np.ndarray]]] = None,
+        mark_title: bool = False,
     ) -> (np.ndarray, np.ndarray):
         """ load note file, extract audio, detect pitches, and write to new notes.txt.
             separate_vocals isolates the vocals first (slow) and saves them as vocals.wav next to the
             notes. use_vocals: None = a #VOCALS header or an existing vocals.wav is used when present
             (free), True = like None but separate if there is none (same as separate_vocals), False =
             never. With vocals the models run on the mix and on the vocals and both votes are
-            combined. progress(done, total) reports the separation. Freestyle / rap notes (F, R, G) get a
+            combined. A run stopped with progress.cancel() writes nothing. Freestyle / rap notes (F, R, G) get a
             pitch too, in a second pass with the same note scores and the key of the song, but without the
             repetition pooling and the context network (both work on the sequence of the singable notes, which
             stays exactly as without them); a file may consist of freestyle / rap notes only. audio: the
             mix and the vocals (or None) already decoded (16 kHz mono, 16 bit samples, as ProjectParser
             decodes them), used instead of the audio files of the song (the automatic timing); saliences:
-            what RMVPE returns for the two, then it does not run again. Returns the old and new pitches of
-            the singable notes """
+            what RMVPE returns for the two, then it does not run again. mark_title: "(new)" behind the title
+            of the new file, unless it replaces the old one. Returns the old and new pitches of the singable
+            notes """
+        progress = progress or Progress()
         parser = self.project_parser
         parser.load_note_file(notes_org)
         # structure of the note file (and style rules on request), reported before the analysis
@@ -443,17 +475,29 @@ class DetectionPipeline:
         if n_empty:
             logger.warning("%d of %d notes have zero length, check #BPM and #VERSION!", n_empty,
                            len(bounds) + len(free_bounds))
+        # vocals: a #VOCALS header or a saved vocals.wav are used whenever present (free), the
+        # separation only on request
+        given_vocals = audio is not None and audio[1] is not None
+        saved_vocals = not given_vocals and parser.has_vocal_audio()
+        if use_vocals is None:
+            use_vocals = separate_vocals or given_vocals or saved_vocals
+        salience, vocal_salience = saliences if saliences is not None and self.use_rmvpe else (None, None)
+        # what is to come: the networks on the mix, then the same on the vocals
+        steps = [SUNG_PITCH, PITCHES] if salience is None and self._rmvpe_file() else [PITCHES]
+        separation = [] if given_vocals or saved_vocals else [SEPARATION]
+        progress.plan(steps + separation + steps if use_vocals else steps)
         # the mix (never the saved vocals)
         mix = parser.load_main_audio(sample_rate) if audio is None else np.asarray(audio[0])
         if any(start >= len(mix) for start, end in bounds + free_bounds):
             logger.warning("some notes lie beyond the end of the audio file, check #GAP and the audio file!")
         # timing check on the RMVPE voicing of the mix; a clear offset is used for the analysis
         self.last_timing = None
-        salience, vocal_salience = saliences if saliences is not None and self.use_rmvpe else (None, None)
         rmvpe = None
         if salience is None:
+            if SUNG_PITCH in steps:
+                progress.step(SUNG_PITCH)
             rmvpe = self._get_rmvpe()
-            salience = self.salience(rmvpe, mix) if rmvpe is not None else None
+            salience = self.salience(rmvpe, mix, progress) if rmvpe is not None else None
         if salience is not None:
             # the singable notes, or the freestyle / rap notes of a song without singable notes
             check = timing_check.check_timing(salience.max(axis=1), segments or free_segments,
@@ -468,34 +512,36 @@ class DetectionPipeline:
                 bounds = parser.note_bounds(sample_rate, check.applied_s)
                 free_segments = [(start + check.applied_s, end + check.applied_s) for start, end in free_segments]
                 free_bounds = parser.note_bounds(sample_rate, check.applied_s, unpitched=True)
+        progress.step(PITCHES)
         scores = self.note_scores(mix, bounds, segments, salience) if segments else np.zeros((0, 12))
         free_scores = self.note_scores(mix, free_bounds, free_segments, salience) if free_segments else None
         self.last_sources = "mix"
-        # vocals: a #VOCALS header or a saved vocals.wav are used whenever present (free), the
-        # separation only on request
-        given_vocals = audio is not None and audio[1] is not None
-        if use_vocals is None:
-            use_vocals = separate_vocals or given_vocals or parser.has_vocal_audio()
         if use_vocals:
             if given_vocals:
                 vocals, source = np.asarray(audio[1]), "separated"
-            elif parser.has_vocal_audio():
-                vocals = parser.load_audio(sample_rate, progress=progress, use_vocals_file=True)
+            elif saved_vocals:
+                vocals = parser.load_audio(sample_rate, use_vocals_file=True)
                 source = parser.audio_source
             else:
+                progress.step(SEPARATION)
                 # RMVPE and the separation model one after the other: together they need about 4 GB of graphics memory
                 rmvpe = None
                 self.release_models()
-                vocals = parser.load_audio(sample_rate, separator=self._get_separator(), progress=progress,
-                                           use_vocals_file=True)
-                self.release_models()
+                try:
+                    vocals = parser.load_audio(sample_rate, separator=self._get_separator(), progress=progress.part,
+                                               use_vocals_file=True)
+                finally:                        # also after an error or a cancel: the next song begins with RMVPE
+                    self.release_models()
                 source = parser.audio_source
             if source in ("#VOCALS", "vocals.wav", "separated"):
                 logger.info("vocals from %s", source)
                 v = self.ensemble_weights()[1]
                 if vocal_salience is None:
+                    if SUNG_PITCH in steps:
+                        progress.step(SUNG_PITCH)
                     rmvpe = self._get_rmvpe()
-                    vocal_salience = self.salience(rmvpe, vocals) if rmvpe is not None else None
+                    vocal_salience = self.salience(rmvpe, vocals, progress) if rmvpe is not None else None
+                progress.step(PITCHES)
                 if segments:
                     scores = (1 - v) * scores + v * self.note_scores(vocals, bounds, segments, vocal_salience)
                 if free_scores is not None:
@@ -541,10 +587,12 @@ class DetectionPipeline:
                 free_new = free_scores.argmax(axis=1)
             parser.update_pitches([int(p) for p in free_new], keep_octave=self.keep_octave, unpitched=True)
             logger.info("freestyle / rap notes: %d estimated", len(free_new))
-        lines = parser.render_lines()
+        old, new = (os.path.normcase(os.path.realpath(path)) for path in (notes_org, notes_new))
+        lines = parser.render_lines((lambda title: title + NEW_TITLE_MARK) if mark_title and old != new else None)
         if self.fixes:
             lines, self.last_fixes = note_hygiene.fix_lines(lines, parser.body_start, parser.ms_per_beat, self.fixes)
             for what, count in self.last_fixes.items():
                 logger.info("fixed: %d %s", count, what)
+        progress.check()                            # the last moment for a cancel
         parser.save_note_file(notes_new, lines)
         return np.array(pitches_org), np.array(pitches_new)

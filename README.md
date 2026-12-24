@@ -18,6 +18,30 @@ For cli execution, just run the command in your project folder. Additional flags
 If everything went well a new file "notes_new.txt" should appear. In case a different output name is desired, it can be changed with the "-o" flag:  
 `ultrastar-pitch -o name_new.txt`  
 
+A folder instead of a file stands for all note files in it and its subfolders (gui: "Load folder"):  
+`ultrastar-pitch songs/`  
+Every song gets a new file `<name>_new.txt` next to the old one, which stays as it is. Songs that have a new file already,
+or one that was accepted (below), are left out, so a run that was stopped can be started again where it ended (`--force`
+computes them once more). A song that fails, for example because its audio file is missing, does not stop the others and
+is listed at the end.
+
+The title in `notes_new.txt` and in the `<name>_new.txt` files ends with "(new)". UltraStar Deluxe lists every note file
+of a song folder as a song of its own and shows artist and title, not the file name, so this is how you tell the two
+apart (a search for "(new)" in the game lists all new files). With "-o" the title stays as it is.
+
+When you have checked the new files, delete those you do not want. The others can take the place of the old ones, for one
+song (its note file) or for all songs of a folder:  
+`ultrastar-pitch --accept-new songs/`  
+A new file gets the name and the title of the old one, which stays next to it as `<name>_old.txt.bak`. The game does not
+list this backup; to go back, rename it to `<name>.txt`. For a folder the program lists the new files and asks before it
+changes anything. It leaves a new file alone, and says why, if artist and title do not show which note file it belongs to,
+if a song has two new files, or if the old file was changed later (`--force` accepts it then). The gui has no button for
+this. By hand: delete the old file and take "(new)" out of the `#TITLE` line of the new one.
+
+While it works, the program shows how much is done and about how much time is left. "Cancel" in the gui or Ctrl+C on the
+command line stops it within seconds: the current song gets no file, the finished songs of a folder keep theirs. Vocals
+that are separated already (`vocals.wav`) stay as well and save time in the next run.
+
 ### optional models (better accuracy, automatic timing)
 Three large models are not part of the package, because of their size. They are published in the pre-releases
 [models-v1](https://github.com/paradigmn/ultrastar_pitch/releases/tag/models-v1) and
@@ -153,12 +177,12 @@ Besides the pitches the tool checks the structure of the note file and reports p
 A new pitch is written in the octave closest to the old note, so a note whose pitch class is right stays as it is and the melody keeps its contour (until 1.x every note was written as 0 .. 11).
 Freestyle, rap and golden rap notes (`F`, `R`, `G`) get a pitch as well, although the game does not score it: the same note scores and the key of the song decide, each note on its own, so the pitches of the regular notes are exactly the same as without them. A file may consist of freestyle / rap notes only (a rap song).
 
-The checks also run alone, without the pitch detection (no audio, no models, a fraction of a second per file): `ultrastar-pitch --check-only notes.txt` checks one file, `ultrastar-pitch --check-only songs/` all note files of a folder and its subfolders (13,000 files in about 30 s) and lists only the files with findings. With `--fix` a fixed copy `<name>_fixed.txt` is written next to every file a fix changes, the originals stay as they are; `--lint` adds the style hints. In the gui the "Check" button does the same for the chosen file.
+The checks also run alone, without the pitch detection (no audio, no models, a fraction of a second per file): `ultrastar-pitch --check-only notes.txt` checks one file, `ultrastar-pitch --check-only songs/` all note files of a folder and its subfolders (13,000 files in about 30 s, without the new files that this tool has written next to them) and lists only the files with findings. With `--fix` a fixed copy `<name>_fixed.txt` is written next to every file a fix changes, the originals stay as they are; `--lint` adds the style hints. In the gui the "Check" button does the same for the chosen file.
 
 ## installation
 If you are using the [binary](https://github.com/paradigmn/ultrastar_pitch/releases), everything should run out of the box.  
 In case of an error on windows, try to install Microsoft Visual C++ Redistributable x64 (2010+2015).  
-On linux, make the AppImage executable and start it: `chmod +x ultrastar_pitch-x86_64.AppImage`, then `./ultrastar_pitch-x86_64.AppImage`. It runs on x86_64 systems with glibc 2.28 or newer (for example Ubuntu 20.04, Debian 10, AlmaLinux/RHEL 8 and newer). Where FUSE is not available (for example in containers), add `--appimage-extract-and-run`. Like the windows binary it opens the window; `--lyrics`, `--check-only` and `--download-models` also work without a window.  
+On linux, make the AppImage executable and start it: `chmod +x ultrastar_pitch-x86_64.AppImage`, then `./ultrastar_pitch-x86_64.AppImage`. It runs on x86_64 systems with glibc 2.28 or newer (for example Ubuntu 20.04, Debian 10, AlmaLinux/RHEL 8 and newer). Where FUSE is not available (for example in containers), add `--appimage-extract-and-run`. Like the windows binary it opens the window; `--lyrics`, `--check-only`, `--accept-new` and `--download-models` also work without a window.  
   
 If you want to use the Python application, install [uv](https://docs.astral.sh/uv/) first and then do the following:
 ### windows
@@ -216,6 +240,7 @@ Command line options for non-graphical execution:
 | --no-timing-correction | analyse the notes exactly at the timing of the file |
 | --no-context-model | postprocess without the note context network |
 | --pitchnet-model | path of another pitch classifier (e.g. the 1.x model pitchnet_2020_12_14.onnx) |
+| --accept-new | new files (of a song or a folder) take the place of the old ones, which stay as `<name>_old.txt.bak` |
 | --check-only | only check the note file (or all note files of a folder), no pitch detection |
 | --fix | fix the output file: structure, linebreaks, whitespace (comma separated) or all |
 | --lint | also report style hints (ultrastar-scripts conventions, missing headers and files) |
@@ -227,7 +252,7 @@ Command line options for non-graphical execution:
 | --no-wildcard | with --lyrics: like --exact-lyrics, and all singing is in the lyrics (alignment of version 2.1.0) |
 | --artist, --title | with --lyrics: #ARTIST and #TITLE (default: from the file name "Artist - Title") |
 | --ctc-model | with --lyrics: path of the lyrics alignment model (ctc_lyrics_2026_12_14.onnx) |
-| --force | with --lyrics: overwrite an existing note file |
+| --force | with --lyrics: overwrite an existing note file; with a folder: compute the songs again that have a new file already, or one that was accepted; with --accept-new: also if the old file was changed later |
 | --no-cache | with --lyrics: do not keep the analysis of the song for a faster second run, and use none that was kept |
 | -a   | show prediction accuracy (debug flag) |
 | -l   | set logging level (debug flag)        |
@@ -298,6 +323,9 @@ The software consists of various modules:
 | timing_check            | offset, fit and tempo drift between notes and singing      |
 | note_hygiene            | check and fix the structure of the note file (not the pitches) |
 | DetectionPipeline       | execute the models above in one pipeline                   |
+| song_folder             | the pipeline for all songs of a folder                     |
+| accept_new              | new note files take the place of the old ones, which stay as a backup |
+| progress                | what a run is doing, the time left, and the request to stop it |
 | lyrics                  | lyrics -> syllables (labels and counts, syllable dictionary, pyphen, numbers as words) |
 | syllable_rules          | syllables of the languages other than English and German   |
 | cuenet                  | note activity, start, end and note kinds per 10 ms (automatic timing) |
@@ -315,7 +343,7 @@ Each module can be used in your own project. Just import it like this:
 ### changelog
 | version | changelog                                                                             |
 |---------|---------------------------------------------------------------------------------------|
-| next    | automatic timing with lyrics from the web: lines that are not sung are left out, repeats that are not written out are added, "[Chorus]" and "x2" are resolved, and the program lists what it changed (`--exact-lyrics` or the checkbox in the gui switch it off); lines that may be in the wrong place are listed as well, and a time in the lyrics ("@1:15" in front of a line or word) corrects them; another run for one of the last five songs takes seconds instead of minutes (`--no-cache` keeps nothing); ten more languages: Dutch, Finnish, French, Italian, Japanese and Korean in Latin letters, Polish, Portuguese, Spanish and Swedish; singing that is not in the lyrics no longer pulls the lines away from their place (`--no-wildcard` for the alignment of 2.1.0); the words of a compound ("ammonia-scented") get their syllables; numbers like "1,250" are no longer read as a year; unusable lyrics give a message instead of a traceback; automatic tests; automatic timing and vocal separation on smaller graphics cards: the models are loaded one after the other, 3.5 GB of free graphics memory are enough (with 8 GB or less the automatic timing of 2.1.0 stopped at the last step without a note file); the Python package installs the CPU package of ONNX Runtime (28 instead of 251 MB on linux, 17 instead of 159 MB on windows), so an NVIDIA graphics card needs one more step (see installation, also for updates with pip); the telemetry of ONNX Runtime is switched off; the binaries contain only the hyphenation dictionaries the tool uses (English and German); written note files get the usual permissions on linux and macOS (those of the file they replace, else the umask default) instead of 0600 |
+| next    | automatic timing with lyrics from the web: lines that are not sung are left out, repeats that are not written out are added, "[Chorus]" and "x2" are resolved, and the program lists what it changed (`--exact-lyrics` or the checkbox in the gui switch it off); lines that may be in the wrong place are listed as well, and a time in the lyrics ("@1:15" in front of a line or word) corrects them; another run for one of the last five songs takes seconds instead of minutes (`--no-cache` keeps nothing); ten more languages: Dutch, Finnish, French, Italian, Japanese and Korean in Latin letters, Polish, Portuguese, Spanish and Swedish; singing that is not in the lyrics no longer pulls the lines away from their place (`--no-wildcard` for the alignment of 2.1.0); the words of a compound ("ammonia-scented") get their syllables; numbers like "1,250" are no longer read as a year; pitch detection for all songs of a folder (`ultrastar-pitch FOLDER`, gui "Load folder"); the title in the new files (`notes_new.txt`, `<name>_new.txt`) ends with "(new)", so that the game shows which one is new (not with `-o`), and `--accept-new` lets them take the place of the old files, which stay as a backup; a cancel button and the time left; Ctrl+C, a missing file and unusable lyrics give a message instead of a traceback; file names in other scripts no longer stop `--check-only` when its output goes into a file (windows); in python code, `progress` of the pipelines is a `Progress` object instead of a function; automatic tests; automatic timing and vocal separation on smaller graphics cards: the models are loaded one after the other, 3.5 GB of free graphics memory are enough (with 8 GB or less the automatic timing of 2.1.0 stopped at the last step without a note file); the Python package installs the CPU package of ONNX Runtime (28 instead of 251 MB on linux, 17 instead of 159 MB on windows), so an NVIDIA graphics card needs one more step (see installation, also for updates with pip); the telemetry of ONNX Runtime is switched off; the binaries contain only the hyphenation dictionaries the tool uses (English and German); written note files get the usual permissions on linux and macOS (those of the file they replace, else the umask default) instead of 0600 |
 | 2.1.0   | automatic timing: complete note files from audio and lyrics (`--lyrics`, gui "Create from lyrics..."); pitch model pitchnet_2026_12_12 and note context network trained without the notes whose labels four other votes contradict; vocal separation without the STFT in the model file (91 MB) and with chunks that overlap by 0.16 s (about a quarter faster); new downloads in the pre-release models-v3; linux binary (AppImage); the binaries contain an audio-only FFmpeg 9.0.3 (LGPL); gui layout that adapts to the system fonts; old model files are deleted on request (gui, `--remove-old-models`); python 3.10 or newer; the CPU package of onnxruntime where no GPU package exists (e.g. macOS) |
 | 2.0.0   | new pitch model pitchnet_2026_11_13 (per frame, tuning corrected) and note context network (197 test songs 78.8 % -> 83.8 % of the notes exact), note file format v1/v2, optional RMVPE ensemble and vocal separation, timing check, repetition pooling and soft key prior, note file checks and fixes (rules of ultrastar-scripts) also without the pitch detection for whole folders, pitches keep their octave, evaluation scripts in dev/ |
 | 1.0.1   | fixed encoding issues and enforce python version                                      |

@@ -18,6 +18,7 @@ from typing import List, Optional, Sequence
 CUDA = "CUDAExecutionProvider"
 CPU = "CPUExecutionProvider"
 PACKAGES = ("onnxruntime", "onnxruntime-gpu")
+_model_on_gpu = None  # type: Optional[bool]        # where the model that was loaded last runs, see log_device
 
 
 def gpu_available() -> bool:
@@ -27,14 +28,22 @@ def gpu_available() -> bool:
     return CUDA in ort.get_available_providers()
 
 
+def on_gpu() -> bool:
+    """ where the models run: like the one that was loaded last, before the first one what the package can use """
+    return gpu_available() if _model_on_gpu is None else _model_on_gpu
+
+
 def default_providers() -> List[str]:
     """ the graphics card where the package can use one, else the CPU (which prints a warning when it is asked for CUDA) """
     return [CUDA, CPU] if gpu_available() else [CPU]
 
 
 def log_device(logger, model_name: str, session, requested: Sequence) -> None:
-    """ log where a model runs; a warning only if the graphics card was asked for and is not used """
+    """ log where a model runs (and keep it for on_gpu); a warning only if the graphics card was asked for and is not
+        used """
+    global _model_on_gpu
     active = session.get_providers()
+    _model_on_gpu = CUDA in active
     names = [p if isinstance(p, str) else p[0] for p in requested]
     if CUDA in names and CUDA not in active:
         logger.warning("ONNX Runtime uses only the CPU for %s, %s could not be activated (NVIDIA driver, CUDA and cuDNN "

@@ -16,14 +16,17 @@ from tkinter import filedialog
 from tkinter import messagebox
 from tkinter import ttk
 from subprocess import CalledProcessError
+from typing import Callable, List, Optional
 import logging
 
-from .detection_pipeline import DetectionPipeline, check_note_file
+from .detection_pipeline import NEW_FILE_NAME, DetectionPipeline, check_note_file
 from .vocal_separator import default_model_path
 from .rmvpe import default_model_path as default_rmvpe_path
-from .model_download import MODELS, describe_obsolete, download_models, obsolete_files, remove_files
+from .model_download import MODELS, describe_obsolete, download_models, is_installed, obsolete_files, remove_files
 from .model_files import user_model_dir
 from .lyrics import LANGUAGE_NAMES
+from .progress import Cancelled, Progress, Step
+from .song_folder import SongResult, Songs, detect_song, find_songs, problems, song_warnings, summary
 from . import note_hygiene
 
 # The windows use the grid layout: the cells take the sizes of the texts in the fonts of the system, which differ
@@ -32,6 +35,8 @@ from . import note_hygiene
 ENTRY_WIDTH = 50
 GAP = 10
 MAX_LYRICS_LINES = 6            # left out, added and uncertain lines of the lyrics in a message, of each kind
+POLL_MS = 100                   # how often a window looks for news of its job
+STOP_TIMEOUT_S = 15             # so long a closed window waits for its job to clean up
 
 
 def status_label(parent: tk.Misc) -> tk.Label:
@@ -47,6 +52,51 @@ def status_label(parent: tk.Misc) -> tk.Label:
     return label
 
 
+class Job:
+    """ work(progress) in a thread of its own. The window hears of it in its own thread (tk is not thread safe):
+        show(text) while it runs, then end(kind, value) once: "done" and the result of work, "error" and the exception,
+        or "cancelled" and None """
+
+    def __init__(self, window: tk.Misc, work: Callable[[Progress], object], show: Callable[[str], None],
+                 end: Callable[[str, object], None]):
+        self._window, self._show, self._end = window, show, end
+        self._events = queue.Queue()
+        self._progress = Progress(lambda progress: self._events.put(("progress", progress.text())))
+
+        def run():
+            try:
+                self._events.put(("done", work(self._progress)))
+            except Cancelled:
+                self._events.put(("cancelled", None))
+            except Exception as err:  # shown by the window
+                self._events.put(("error", err))
+
+        self._thread = threading.Thread(target=run, daemon=True)
+        self._thread.start()
+        window.after(POLL_MS, self._poll)
+
+    def _poll(self):
+        try:
+            while True:
+                kind, value = self._events.get_nowait()
+                if kind != "progress":
+                    self._end(kind, value)
+                    return
+                if not self._progress.cancelled:
+                    self._show(value)
+        except queue.Empty:
+            self._window.after(POLL_MS, self._poll)
+
+    def cancel(self):
+        """ the job ends with its current step or part of a step, usually within seconds """
+        self._progress.cancel()
+        self._show("stopping ...")
+
+    def wait(self, seconds: float):
+        """ until the job has ended, but not longer than this """
+        self._thread.join(seconds)
+
+
 class Gui(tk.Frame):
     """ basic graphical interface for user interaction """
 
@@ -56,11 +106,10 @@ class Gui(tk.Frame):
         tk.Frame.__init__(self, root, padx=GAP, pady=GAP)
         self.root = root
         self.detection_pipeline = detection_pipeline
-        # messages from the worker thread (progress text or the final result)
-        self._events = queue.Queue()
-        self._worker = None
+        self.job = None  # type: Optional[Job]     # what runs (pitch detection, timing or download), one at a time
         # build window
         root.title("ultrastar_pitch")
+        root.protocol("WM_DELETE_WINDOW", self.close)
         # set icon depending on os and execution method
         if getattr(sys, "frozen", False):
             icon_path = sys._MEIPASS
@@ -75,8 +124,8 @@ class Gui(tk.Frame):
         root.columnconfigure(0, weight=1)
         root.rowconfigure(0, weight=1)
         self.columnconfigure(1, weight=1)
-        # note file: path, buttons and status
-        tk.Label(self, text="notes.txt:").grid(row=0, column=0, sticky="w", padx=(0, GAP))
+        # note file or folder: path, buttons and status
+        tk.Label(self, text="Note file or folder:").grid(row=0, column=0, sticky="w", padx=(0, GAP))
         self.path_txt = tk.Entry(self, width=ENTRY_WIDTH)
         self.path_txt.insert(0, "notes.txt")
         self.path_txt.bind("<Return>", (lambda event: self.predict_pitches()))
@@ -86,14 +135,17 @@ class Gui(tk.Frame):
         buttons = tk.Frame(self)
         buttons.grid(row=1, column=1, columnspan=2, sticky="w", pady=(GAP // 2, 0))
         load_btn = tk.Button(buttons, text="Load", command=self.load_notes)
+        folder_btn = tk.Button(buttons, text="Load folder", command=self.load_folder)
         # check the note file only (no pitch detection), see note_hygiene.py
         self.check_btn = tk.Button(buttons, text="Check", command=self.check_notes)
         self.run_btn = tk.Button(buttons, text="Run", command=self.predict_pitches)
+        self.cancel_btn = tk.Button(buttons, text="Cancel", command=self.cancel, state=tk.DISABLED)
         # automatic timing: a new note file from an audio file and its lyrics (own dialog)
         self.lyrics_btn = tk.Button(buttons, text="Create from lyrics...", command=self.open_lyrics_dialog)
-        for column, button in enumerate((load_btn, self.check_btn, self.run_btn, self.lyrics_btn)):
+        for column, button in enumerate((load_btn, folder_btn, self.check_btn, self.run_btn, self.cancel_btn,
+                                         self.lyrics_btn)):
             button.grid(row=0, column=column, sticky="ew", padx=(0, GAP))
-        buttons.columnconfigure((0, 1, 2), uniform="buttons")   # Load, Check and Run equally wide
+        buttons.columnconfigure((0, 2, 3, 4), uniform="buttons")    # all but the two long ones equally wide
         self.done_lbl = status_label(self)
         self.done_lbl.grid(row=2, column=1, columnspan=2, sticky="ew", pady=(GAP // 2, 0))
         # options in a grid of their own (the checkbuttons are wider than the labels of column 0)
@@ -176,6 +228,14 @@ class Gui(tk.Frame):
         self.path_txt.delete(0, tk.END)
         self.path_txt.insert(0, note_file.name)
 
+    def load_folder(self):
+        """ callback for the folder button, choose a folder with songs """
+        self.done_lbl.configure(text="")
+        folder = filedialog.askdirectory()
+        if folder:
+            self.path_txt.delete(0, tk.END)
+            self.path_txt.insert(0, folder)
+
     def load_model(self):
         """ callback for the model button, choose the vocal separation model """
         model_file = filedialog.askopenfile(
@@ -196,31 +256,91 @@ class Gui(tk.Frame):
         self.rmvpe_txt.delete(0, tk.END)
         self.rmvpe_txt.insert(0, model_file.name)
 
-    def download(self):
-        """ callback for the download button, loads both optional models in a worker thread """
-        if self._worker is not None and self._worker.is_alive():
-            return
-        self.download_btn.configure(state=tk.DISABLED)
+    # ----------------------------------------------------------------------- #
+    # jobs
+    # ----------------------------------------------------------------------- #
+    def start(self, work: Callable[[Progress], object], done: Callable[[object], None],
+              cancelled: Optional[Callable[[], None]] = None):
+        """ work(progress) as the job of this window, afterwards done(result) or, if it was stopped, cancelled() """
+        def end(kind: str, value: object):
+            self.job = None
+            self.run_btn.configure(state=tk.NORMAL)
+            self.download_btn.configure(state=tk.NORMAL)
+            self.cancel_btn.configure(state=tk.DISABLED)
+            if kind == "done":
+                done(value)
+            elif kind == "cancelled":
+                self.done_lbl.configure(text="cancelled")
+                if cancelled is not None:
+                    cancelled()
+            else:
+                self.done_lbl.configure(text="failed!")
+                self._show_error(value)
+
         self.run_btn.configure(state=tk.DISABLED)
+        self.download_btn.configure(state=tk.DISABLED)
+        self.cancel_btn.configure(state=tk.NORMAL)
+        self.done_lbl.configure(text="working ...")
+        self.job = Job(self.root, work, lambda text: self.done_lbl.configure(text=text), end)
 
-        def progress(file_name: str, done: int, total: int):
-            self._events.put(("progress", "{0}: {1:.0f} / {2:.0f} MB".format(file_name, done / 1e6, total / 1e6)))
+    def busy(self, window: Optional[tk.Misc] = None) -> bool:
+        """ True and a message in the window while a job runs, also that of the lyrics dialog: one at a time """
+        if self.job is not None:
+            messagebox.showinfo("busy", "wait until the running job is finished", parent=window or self.root)
+        return self.job is not None
 
-        def work():
-            try:
-                paths = download_models(sorted(MODELS), progress=progress)
-                self._events.put(("downloaded", (paths, obsolete_files())))
-            except Exception as err:  # reported in the gui thread
-                self._events.put(("error", err))
+    def cancel(self):
+        """ callback for the cancel button """
+        self.cancel_btn.configure(state=tk.DISABLED)
+        self.job.cancel()
 
-        self._worker = threading.Thread(target=work, daemon=True)
-        self._worker.start()
-        self.root.after(100, self._poll_events)
+    def close(self):
+        """ the window is closed: a running job is stopped first, so that it leaves no temporary files """
+        if self.job is not None:
+            self.job.cancel()
+            self.root.withdraw()
+            self.root.update_idletasks()
+            self.job.wait(STOP_TIMEOUT_S)
+        self.root.destroy()
+
+    def download(self):
+        """ callback for the download button, loads the optional models """
+        if self.busy():
+            return
+
+        def work(progress: Progress):
+            steps = {file.file_name: Step(file.file_name, file.size, file.size)
+                     for name in sorted(MODELS) if not is_installed(name) for file in MODELS[name]}
+
+            def loaded(file_name: str, done: int, total: int):
+                if file_name not in steps:                          # was there already
+                    return
+                if progress.current != file_name:
+                    progress.step(steps[file_name])
+                progress.part(done, total)
+
+            progress.plan(list(steps.values()))
+            download_models(sorted(MODELS), progress=loaded)
+            return obsolete_files()
+
+        def done(obsolete):
+            self.done_lbl.configure(text="models downloaded")
+            self.rmvpe_txt.delete(0, tk.END)
+            self.rmvpe_txt.insert(0, default_rmvpe_path() or "")
+            self.model_txt.delete(0, tk.END)
+            self.model_txt.insert(0, default_model_path() or "")
+            self._offer_removal(obsolete)
+
+        self.start(work, done)
 
     def check_notes(self):
         """ callback for the check button: the note file hygiene without the pitch detection (takes a
             fraction of a second), with fixes a fixed copy <name>_fixed.txt is written """
-        if self._worker is not None and self._worker.is_alive():
+        if self.busy():
+            return
+        if os.path.isdir(self.path_txt.get()):
+            messagebox.showinfo("check the note file", "Choose a single note file. A whole folder can only be checked "
+                                "with the Python package, on the command line: ultrastar-pitch --check-only FOLDER")
             return
         fixes = tuple(name for name in note_hygiene.FIXES if self.fix_chk_states[name].get())
         style = self.style_chk_state.get()
@@ -239,10 +359,6 @@ class Gui(tk.Frame):
         else:
             messagebox.showinfo("check the note file", text)
 
-    def busy(self) -> bool:
-        """ True while a worker thread (pitch detection, timing or download) runs """
-        return self._worker is not None and self._worker.is_alive()
-
     def apply_settings(self):
         """ the settings of the main window into the detection pipeline """
         self.detection_pipeline.vocal_model = self.model_txt.get().strip() or None
@@ -256,71 +372,71 @@ class Gui(tk.Frame):
         LyricsDialog(self)
 
     def predict_pitches(self):
-        """ callback for run button, predicts new pitches in a worker thread (the separation
-            takes minutes) and generates a new notes.txt """
-        if self._worker is not None and self._worker.is_alive():
+        """ callback for run button: new pitches for the note file or for all note files of the folder """
+        if self.busy():
             return
-        notes_org = self.path_txt.get()
-        notes_new = os.path.join(os.path.dirname(notes_org), "notes_new.txt")
+        path = self.path_txt.get()
         postproc = self.postproc_chk_state.get()
         separate = self.separate_chk_state.get()
         self.apply_settings()
-        logging.debug("predicting file: %s", notes_org)
-        logging.debug("postprocessing: %s, separate vocals: %s", postproc, separate)
-        self.done_lbl.configure(text="working ...")
-        self.run_btn.configure(state=tk.DISABLED)
+        logging.debug("predicting: %s, postprocessing: %s, separate vocals: %s", path, postproc, separate)
+        if os.path.isdir(path):
+            if separate and not os.path.isfile(self.detection_pipeline.vocal_model or ""):      # every song would fail
+                messagebox.showerror("model missing", "The separation model is missing. Choose it below or use "
+                                     "\"Download models\".")
+                return
+            self.start(lambda progress: find_songs(path, progress),
+                       lambda songs: self._predict_folder(path, songs, postproc, separate))
+            self.done_lbl.configure(text="looking for note files ...")
+            return
+        notes_new = os.path.join(os.path.dirname(path), NEW_FILE_NAME)
+        self.start(lambda progress: self.detection_pipeline.transform(
+            path, notes_new, postproc, separate_vocals=separate, progress=progress, mark_title=True), self._show_result)
 
-        def progress(done: int, total: int):
-            self._events.put(("progress", "separating vocals: chunk {0}/{1}".format(done, total)))
+    def _show_result(self, _pitches):
+        """ the pitch detection of a single song is done """
+        timing = self.detection_pipeline.last_timing
+        shift = ", timing {0:+.0f} ms".format(1000 * timing.applied_s) if timing and timing.applied_s else ""
+        self.done_lbl.configure(text="done! ({0}, {1}{2})".format(
+            self.detection_pipeline.last_models, self.detection_pipeline.last_sources, shift))
+        logging.info("predicted pitches successfully!")
+        self._show_report()
 
-        def work():
-            try:
-                self.detection_pipeline.transform(
-                    notes_org, notes_new, postproc, separate_vocals=separate, progress=progress
-                )
-                self._events.put(("done", None))
-            except Exception as err:  # reported in the gui thread
-                self._events.put(("error", err))
+    def _predict_folder(self, folder: str, songs: Songs, postproc: bool, separate: bool):
+        """ the note files of the folder are known: ask which of them, then the pitch detection one after the other """
+        todo = self._choose_songs(songs)
+        if not todo:
+            self.done_lbl.configure(text="nothing to do")
+            return
+        results = []  # type: List[SongResult]
 
-        self._worker = threading.Thread(target=work, daemon=True)
-        self._worker.start()
-        self.root.after(100, self._poll_events)
+        def work(progress: Progress):
+            for path in todo:
+                progress.next_song(len(todo))
+                results.append(detect_song(self.detection_pipeline, path, postproc, separate, progress))
 
-    def _poll_events(self):
-        """ show the messages of the worker thread (tk is not thread safe) """
-        try:
-            while True:
-                kind, payload = self._events.get_nowait()
-                if kind == "progress":
-                    self.done_lbl.configure(text=payload)
-                elif kind == "downloaded":
-                    self.done_lbl.configure(text="models downloaded")
-                    self.download_btn.configure(state=tk.NORMAL)
-                    self.run_btn.configure(state=tk.NORMAL)
-                    self.rmvpe_txt.delete(0, tk.END)
-                    self.rmvpe_txt.insert(0, default_rmvpe_path() or "")
-                    self.model_txt.delete(0, tk.END)
-                    self.model_txt.insert(0, default_model_path() or "")
-                    self._offer_removal(payload[1])
-                    return
-                elif kind == "done":
-                    timing = self.detection_pipeline.last_timing
-                    shift = ", timing {0:+.0f} ms".format(1000 * timing.applied_s) if timing and timing.applied_s else ""
-                    self.done_lbl.configure(text="done! ({0}, {1}{2})".format(
-                        self.detection_pipeline.last_models, self.detection_pipeline.last_sources, shift))
-                    self.run_btn.configure(state=tk.NORMAL)
-                    logging.info("predicted pitches successfully!")
-                    self._show_report(timing)
-                    return
-                else:
-                    self.done_lbl.configure(text="failed!")
-                    self.run_btn.configure(state=tk.NORMAL)
-                    self.download_btn.configure(state=tk.NORMAL)
-                    self._show_error(payload)
-                    return
-        except queue.Empty:
-            pass
-        self.root.after(100, self._poll_events)
+        def show(state: str):
+            self.done_lbl.configure(text=state + summary(results, len(todo)))
+            lines = problems(results, folder)
+            if lines:
+                FolderReport(self.root, lines)
+
+        self.start(work, lambda _: show("done! "), lambda: show("cancelled, "))
+
+    @staticmethod
+    def _choose_songs(songs: Songs) -> List[str]:
+        """ how many note files were found, and whether those with a new file are computed again """
+        if not songs.files:
+            messagebox.showinfo("folder", "There are no note files in this folder.")
+            return []
+        text = ("Note files found: {0}. The new ones are written next to them as <name>_new.txt, with \"(new)\" behind "
+                "the title.").format(len(songs.files))
+        have = len(songs.files) - len(songs.missing)
+        if not have:
+            return songs.files if messagebox.askokcancel("folder", text + "\n\nStart?") else []
+        again = messagebox.askyesnocancel("folder", text + "\n\nSongs that have a new note file already, or one that was "
+                                          "accepted: {0}. Compute them again as well?".format(have))
+        return [] if again is None else songs.files if again else songs.missing
 
     def _offer_removal(self, files):
         """ after a download: ask whether the model files that this version no longer needs (files of earlier
@@ -343,22 +459,19 @@ class Gui(tk.Frame):
             messagebox.showwarning("Old model files", "Could not delete:\n" + "\n".join(
                 "- {0}: {1}".format(path, error) for path, error in failures))
 
-    def _show_report(self, timing):
+    def _show_report(self):
         """ warnings of the timing check and the note file hygiene, style hints and fixes """
         pipe = self.detection_pipeline
-        warnings = list(timing.warnings) if timing else []
-        errors = note_hygiene.summarize(pipe.last_hygiene, note_hygiene.ERROR, pipe.fixes)
-        if errors:
-            warnings.append("note file:\n- " + "\n- ".join(errors))
+        warnings = song_warnings(pipe)
         notes = []
         if pipe.style_check:
             hints = note_hygiene.summarize(pipe.last_hygiene, note_hygiene.STYLE, pipe.fixes)
             notes.append("style hints:\n- " + "\n- ".join(hints) if hints else "style hints: none")
         if pipe.last_fixes:
-            notes.append("fixed in notes_new.txt:\n- " + "\n- ".join(
+            notes.append("fixed in " + NEW_FILE_NAME + ":\n- " + "\n- ".join(
                 "{0} {1}".format(count, what) for what, count in pipe.last_fixes.items()))
         if warnings:
-            messagebox.showwarning("check the song", "\n\n".join(warnings + notes))
+            messagebox.showwarning("check the song", "\n\n".join(["\n".join("- " + w for w in warnings)] + notes))
         elif notes:
             messagebox.showinfo("note file", "\n\n".join(notes))
 
@@ -375,6 +488,25 @@ class Gui(tk.Frame):
             messagebox.showerror("error", str(err))
 
 
+class FolderReport(tk.Toplevel):
+    """ the songs of a folder that failed or need a look, in a window of its own: the list can be long """
+
+    def __init__(self, root: tk.Tk, lines: List[str]):
+        tk.Toplevel.__init__(self, root, padx=GAP, pady=GAP)
+        self.title("Songs to check")
+        self.columnconfigure(0, weight=1)
+        self.rowconfigure(0, weight=1)
+        self.text = tk.Text(self, width=90, height=min(25, len(lines) + 1), wrap="word")
+        self.text.insert("1.0", "\n".join(lines))
+        self.text.configure(state=tk.DISABLED)
+        self.text.bind("<Button-1>", lambda event: self.text.focus_set())   # else nothing can be copied on some systems
+        self.text.grid(row=0, column=0, sticky="nsew")
+        scrollbar = tk.Scrollbar(self, command=self.text.yview)
+        scrollbar.grid(row=0, column=1, sticky="ns")
+        self.text.configure(yscrollcommand=scrollbar.set)
+        tk.Button(self, text="Close", command=self.destroy).grid(row=1, column=0, columnspan=2, pady=(GAP, 0))
+
+
 class LyricsDialog(tk.Toplevel):
     """ automatic timing: a complete note file from an audio file and its lyrics (timing_pipeline.py); the
         settings of the main window (models, postprocessing, timing correction, fixes) are used for the pitches """
@@ -384,10 +516,10 @@ class LyricsDialog(tk.Toplevel):
         self.gui = gui
         self.title("Create note file from lyrics")
         self.resizable(False, False)
-        self._events = queue.Queue()
         self._auto = {"artist": "", "title": "", "output": ""}   # values filled in from the audio file name
         self.protocol("WM_DELETE_WINDOW", self.close)
-        self._running = False
+        self._job = None  # type: Optional[Job]
+        self._closing = False                   # the window closes as soon as its job has stopped
         # grid as in the main window: labels, entries, "..." buttons for the files
         self.entries = {}
         for row, (label, key, browse) in enumerate((
@@ -414,21 +546,33 @@ class LyricsDialog(tk.Toplevel):
         self.language = ttk.Combobox(self, values=list(LANGUAGE_NAMES.values()), state="readonly")
         self.language.current(0)
         self.language.grid(row=2, column=1, sticky="w")
-        # create button and status
-        bottom = tk.Frame(self)
-        bottom.grid(row=7, column=1, columnspan=2, sticky="ew", pady=(GAP, 0))
-        bottom.columnconfigure(1, weight=1)
-        self.create_btn = tk.Button(bottom, text="Create", command=self.create)
-        self.create_btn.grid(row=0, column=0, sticky="w", padx=(0, GAP))
-        self.status_lbl = status_label(bottom)
-        self.status_lbl.grid(row=0, column=1, sticky="ew")
+        # create and cancel button, status
+        buttons = tk.Frame(self)
+        buttons.grid(row=7, column=1, columnspan=2, sticky="w", pady=(GAP, 0))
+        self.create_btn = tk.Button(buttons, text="Create", command=self.create)
+        self.create_btn.grid(row=0, column=0, padx=(0, GAP))
+        self.cancel_btn = tk.Button(buttons, text="Cancel", command=self.cancel, state=tk.DISABLED)
+        self.cancel_btn.grid(row=0, column=1)
+        self.status_lbl = status_label(self)
+        self.status_lbl.grid(row=8, column=1, columnspan=2, sticky="ew", pady=(GAP // 2, 0))
+
+    def cancel(self):
+        """ callback for the cancel button """
+        self.cancel_btn.configure(state=tk.DISABLED)
+        self._job.cancel()
 
     def close(self):
-        """ the window stays open while its note file is made (the worker reports to it) """
-        if self._running:
-            messagebox.showinfo("busy", "wait until the note file is written", parent=self)
+        """ while the note file is made, the window asks first and closes when the job has stopped """
+        if self._closing:
             return
-        self.destroy()
+        if self._job is not None and not messagebox.askyesno(
+                "stop?", "The note file is not finished. Stop and close this window?", parent=self):
+            return
+        if self._job is None:               # also if the job has ended during the question
+            self.destroy()
+            return
+        self._closing = True
+        self.cancel()
 
     def _set(self, key: str, value: str, auto: bool = False):
         entry = self.entries[key]
@@ -465,8 +609,7 @@ class LyricsDialog(tk.Toplevel):
         from .lyrics import read_lyrics_file
         from .timing_pipeline import TimingPipeline
 
-        if self.gui.busy():
-            messagebox.showinfo("busy", "wait until the running job is finished", parent=self)
+        if self.gui.busy(self):
             return
         values = {key: entry.get().strip() for key, entry in self.entries.items()}
         if not os.path.isfile(values["audio"]):
@@ -495,55 +638,37 @@ class LyricsDialog(tk.Toplevel):
         language = list(LANGUAGE_NAMES)[self.language.current()]        # the worker thread must not read the widgets
         postproc = self.gui.postproc_chk_state.get()
         self.create_btn.configure(state=tk.DISABLED)
+        self.cancel_btn.configure(state=tk.NORMAL)
         self.status_lbl.configure(text="working ...")
-        self._running = True
+        self._job = self.gui.job = Job(
+            self, lambda progress: (output, timing.create(
+                values["audio"], text, language, values["artist"], values["title"], output, detection_pipeline=pipe,
+                postproc=postproc, progress=progress)),
+            lambda status: self.status_lbl.configure(text=status), self._end)
 
-        def progress(done: int, total: int):
-            self._events.put(("progress", "separating the vocals: chunk {0}/{1}".format(done, total)))
-
-        def status(text_: str):
-            self._events.put(("progress", text_))
-
-        def work():
-            try:
-                result = timing.create(values["audio"], text, language, values["artist"], values["title"], output,
-                                       detection_pipeline=pipe, postproc=postproc, progress=progress, status=status)
-                self._events.put(("done", (output, result)))
-            except Exception as err:  # reported in the gui thread
-                self._events.put(("error", err))
-
-        self.gui._worker = threading.Thread(target=work, daemon=True)
-        self.gui._worker.start()
-        self.after(100, self._poll_events)
-
-    def _poll_events(self):
+    def _end(self, kind: str, value: object):
+        """ the job has ended """
         from .timing_pipeline import lyrics_report
 
-        try:
-            while True:
-                kind, payload = self._events.get_nowait()
-                if kind == "progress":
-                    self.status_lbl.configure(text=payload)
-                    continue
-                self.create_btn.configure(state=tk.NORMAL)
-                self._running = False
-                if kind == "done":
-                    output, result = payload
-                    golden = sum(n["kind"] in ("*", "G") for n in result.notes)
-                    self.status_lbl.configure(text="done: {0} notes".format(len(result.notes)))
-                    report = lyrics_report(result, limit=MAX_LYRICS_LINES)
-                    if result.left_out or result.added or result.uncertain:
-                        report += ["", "To correct a line, write its start in front of it in the lyrics file "
-                                       "(\"@1:15 the text of the line\") and create the file again. This is much "
-                                       "faster than the first time."]
-                    messagebox.showinfo("done", "wrote {0}\n{1} lines, {2} notes ({3} golden)\n\nThe note file names "
-                                        "the audio file (#MP3), keep it next to it.{4}".format(
-                                            output, len({n["line"] for n in result.notes}), len(result.notes),
-                                            golden, "\n\n" + "\n".join(report) if report else ""), parent=self)
-                else:
-                    self.status_lbl.configure(text="failed!")
-                    Gui._show_error(payload)
-                return
-        except queue.Empty:
-            pass
-        self.after(100, self._poll_events)
+        self._job = self.gui.job = None
+        self.create_btn.configure(state=tk.NORMAL)
+        self.cancel_btn.configure(state=tk.DISABLED)
+        if self._closing:
+            self.destroy()
+        elif kind == "cancelled":
+            self.status_lbl.configure(text="cancelled, no note file was written")
+        elif kind == "error":
+            self.status_lbl.configure(text="failed!")
+            Gui._show_error(value)
+        else:
+            output, result = value
+            golden = sum(n["kind"] in ("*", "G") for n in result.notes)
+            self.status_lbl.configure(text="done: {0} notes".format(len(result.notes)))
+            report = lyrics_report(result, limit=MAX_LYRICS_LINES)
+            if result.left_out or result.added or result.uncertain:
+                report += ["", "To correct a line, write its start in front of it in the lyrics file (\"@1:15 the text of "
+                               "the line\") and create the file again. This is much faster than the first time."]
+            messagebox.showinfo("done", "wrote {0}\n{1} lines, {2} notes ({3} golden)\n\nThe note file names the audio "
+                                "file (#MP3), keep it next to it.{4}".format(
+                                    output, len({n["line"] for n in result.notes}), len(result.notes), golden,
+                                    "\n\n" + "\n".join(report) if report else ""), parent=self)

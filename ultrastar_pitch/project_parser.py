@@ -279,6 +279,11 @@ class ProjectParser:
         self._body_start = body_start
 
     @staticmethod
+    def read_header(note_file: str) -> Dict[str, object]:
+        """ the header of a note file without looking at its notes; keys as in meta, all values are texts """
+        return ProjectParser._parse_header(ProjectParser._read_lines(os.fspath(note_file))[0])[0]
+
+    @staticmethod
     def _read_lines(note_file: str) -> Tuple[List[str], str]:
         """ read the file and split it into lines (CR, LF and CRLF are line breaks) """
         try:
@@ -534,9 +539,9 @@ class ProjectParser:
         """ index of the first line after the header in file_buffer """
         return self._body_start
 
-    def render_lines(self) -> List[str]:
+    def render_lines(self, change_title: Optional[Callable[[str], str]] = None) -> List[str]:
         """ the lines of the note file with the updated pitches (only the pitch column of changed
-            pitches is replaced, everything else stays untouched) """
+            pitches is replaced, everything else stays untouched). change_title: title -> the title to write """
         self._require_loaded()
         lines = list(self.file_buffer)
         for singable in self.singable + self.unpitched:
@@ -550,10 +555,17 @@ class ProjectParser:
             for idx in range(self._body_start):
                 if _ENCODING_HEADER_RE.match(lines[idx]):
                     lines[idx] = "#ENCODING:UTF-8\n"
+        if change_title is not None:
+            for idx in range(self._body_start):
+                header = _HEADER_RE.match(lines[idx])
+                if header and header.group("key").upper() == "TITLE" and header.group("value"):
+                    begin, end = header.span("value")
+                    lines[idx] = lines[idx][:begin] + change_title(header.group("value")) + lines[idx][end:]
         return lines
 
-    def save_note_file(self, note_file: str, lines: Optional[List[str]] = None):
-        """ save updated note file under a new name; lines: the content to write (default: render_lines()) """
+    def save_note_file(self, note_file: str, lines: Optional[List[str]] = None, backup: Optional[str] = None):
+        """ save updated note file under a new name; lines: the content to write (default: render_lines());
+            backup: the note file that is replaced stays under this name """
         self._require_loaded()
         if lines is None:
             lines = self.render_lines()
@@ -567,11 +579,15 @@ class ProjectParser:
             with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as file:
                 file.writelines(lines)
             set_output_mode(tmp_path, note_file)
+            if backup is not None:
+                os.rename(note_file, backup)
             os.replace(tmp_path, note_file)
             tmp_path = None
         except OSError as err:
             raise NoteFileError("can't write '{0}': {1}".format(note_file, err)) from err
         finally:
+            if backup is not None and os.path.lexists(backup) and not os.path.lexists(note_file):
+                os.rename(backup, note_file)        # an error or Ctrl+C between the two
             if tmp_path is not None and os.path.exists(tmp_path):
                 os.remove(tmp_path)
 
@@ -760,7 +776,6 @@ class ProjectParser:
         """ write the separated vocals (raw float stereo) as vocals.wav (or vocals_<audio name>.wav,
             if vocals.wav belongs to another audio) with a json, which names the audio they come from """
         stem = os.path.splitext(os.path.basename(audio_path))[0]
-        dest = None
         try:
             with self._vocals_lock():
                 names = self._folder_files()  # after the lock: another process may just have written
@@ -776,25 +791,28 @@ class ProjectParser:
                     if not same_audio:
                         target = "vocals_{0}.wav".format(stem.lower())
                 dest = os.path.join(self.proj_dir, names.get(target, target))
-                # the json first: a vocals file without its json would be trusted for any audio of the folder
-                with open(dest + ".json.tmp", "w", encoding="utf-8") as file:
-                    json.dump({"audio": os.path.basename(audio_path), "size": os.path.getsize(audio_path),
-                               "separator": getattr(separator, "model_name", ""),
-                               "sample_rate": self.vocals_sample_rate}, file)
-                os.replace(dest + ".json.tmp", dest + ".json")
-                self._run_ffmpeg(
-                    ["-f", "f32le", "-ac", "2", "-ar", str(VocalSeparator.SAMPLE_RATE), "-i", raw_path, "-vn",
-                     "-ac", "1", "-ar", str(self.vocals_sample_rate), "-acodec", "pcm_s16le", "-f", "wav",
-                     dest + ".tmp"],
-                    audio_path,
-                )
-                os.replace(dest + ".tmp", dest)  # atomic: no other process ever sees a half written file
+                try:
+                    # the json first: a vocals file without its json would be trusted for any audio of the folder
+                    with open(dest + ".json.tmp", "w", encoding="utf-8") as file:
+                        json.dump({"audio": os.path.basename(audio_path), "size": os.path.getsize(audio_path),
+                                   "separator": getattr(separator, "model_name", ""),
+                                   "sample_rate": self.vocals_sample_rate}, file)
+                    os.replace(dest + ".json.tmp", dest + ".json")
+                    self._run_ffmpeg(
+                        ["-f", "f32le", "-ac", "2", "-ar", str(VocalSeparator.SAMPLE_RATE), "-i", raw_path, "-vn",
+                         "-ac", "1", "-ar", str(self.vocals_sample_rate), "-acodec", "pcm_s16le", "-f", "wav",
+                         dest + ".tmp"],
+                        audio_path,
+                    )
+                    os.replace(dest + ".tmp", dest)  # atomic: no other process ever sees a half written file
+                finally:                             # after an error or Ctrl+C, also a json without its vocals
+                    leftovers = [dest + ".tmp", dest + ".json.tmp"] + [dest + ".json"] * (not os.path.isfile(dest))
+                    for leftover in leftovers:
+                        if os.path.isfile(leftover):
+                            os.remove(leftover)
             logger.info("saved vocals to %s", dest)
         except (OSError, AudioError) as err:  # e.g. read-only folder, the analysis goes on without it
             logger.warning("can't save the vocals next to the note file: %s", err)
-            for leftover in ((dest + ".tmp", dest + ".json.tmp") if dest else ()):
-                if os.path.isfile(leftover):
-                    os.remove(leftover)
 
     def _separate_and_convert(
         self,

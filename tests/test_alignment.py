@@ -124,7 +124,10 @@ def test_chunks_of_a_song_fit_together(ctc, monkeypatch, seconds):
     audio = np.random.RandomState(5).normal(0, 0.1, int(seconds * SR)).astype(np.float32)
     ctc.labels = ["a", "b"]
     monkeypatch.setattr(ctc, "_forward", local_emission)
-    assert np.allclose(ctc.emission(audio, round_float16=False), local_emission(audio), atol=1e-6)
+    seen = []
+    emission = ctc.emission(audio, round_float16=False, progress=lambda done, total: seen.append(done / total))
+    assert np.allclose(emission, local_emission(audio), atol=1e-6)
+    assert len(seen) == np.ceil(seconds / CHUNK_S) and seen == sorted(seen) and seen[-1] == 1
 
 
 def test_short_inputs_run_on_the_cpu(ctc, monkeypatch):

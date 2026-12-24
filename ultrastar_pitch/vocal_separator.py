@@ -226,7 +226,8 @@ class VocalSeparator:
         self, wav: np.ndarray, progress: Optional[Callable[[int, int], None]] = None
     ) -> np.ndarray:
         """ wav: float array of shape (2, samples) at 44.1 kHz, returns the vocal stem (same shape).
-            progress(done, total) is called after every chunk, it may raise an exception to abort """
+            progress(done, total) is called before the first chunk and after every one, it may raise an exception to
+            abort """
         wav = np.asarray(wav, dtype=np.float32)
         if wav.ndim != 2 or wav.shape[0] != 2:
             raise ValueError("expected audio of shape (2, samples) at 44.1 kHz")
@@ -250,6 +251,8 @@ class VocalSeparator:
         out = np.zeros_like(wav_norm)
         total_weight = np.zeros(n_samples, dtype=np.float32)
         offsets = range(0, n_samples, stride)
+        if progress is not None:            # loading the model has taken a while
+            progress(0, len(offsets))
         for idx, offset in enumerate(offsets):
             length = min(segment, n_samples - offset)
             # a short last chunk is centered in real audio context instead of zero padding

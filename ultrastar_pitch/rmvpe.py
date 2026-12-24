@@ -20,7 +20,7 @@ The onnx model (Hugging Face "Scicom-intl/rmvpe-onnx", MIT) takes mono audio at 
 
 import logging
 import math
-from typing import List, Optional, Sequence, Tuple
+from typing import Callable, List, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -94,8 +94,10 @@ class Rmvpe:
             raise RmvpeModelError("unexpected output shape {0}, expected [1, T, 360]".format(sal.shape))
         return sal[0]
 
-    def salience(self, audio: np.ndarray, chunk_s: int = 20, margin_s: int = 2) -> np.ndarray:
-        """ salience [T, 360], T = N // 160 + 1; long audio in blocks with overlapping margins """
+    def salience(self, audio: np.ndarray, chunk_s: int = 20, margin_s: int = 2,
+                 progress: Optional[Callable[[int, int], None]] = None) -> np.ndarray:
+        """ salience [T, 360], T = N // 160 + 1; long audio in blocks with overlapping margins, progress(done, total) is
+            called after each of them and may raise an exception to abort """
         audio = np.asarray(audio, dtype=np.float32)
         n = len(audio)
         chunk, margin = chunk_s * SR, margin_s * SR       # multiples of 160
@@ -110,6 +112,8 @@ class Rmvpe:
             last = pos + core >= n
             parts.append(sal[first:] if last else sal[first:first + core // HOP])
             pos += core
+            if progress is not None:
+                progress(min(pos, n), n)
         return np.concatenate(parts, axis=0)
 
 

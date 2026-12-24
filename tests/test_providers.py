@@ -3,6 +3,7 @@ onnxruntime-gpu differ only in the providers they list, so every test runs with 
 
 import importlib.metadata
 import logging
+import types
 
 import onnxruntime
 import pytest
@@ -10,6 +11,7 @@ from conftest import FakeSession
 
 from ultrastar_pitch import onnx_providers, timing_pipeline
 from ultrastar_pitch.onnx_providers import CPU, CUDA
+from ultrastar_pitch.progress import Progress, Step
 from ultrastar_pitch.pitch_classifier import PitchClassifier
 from ultrastar_pitch.rmvpe import Rmvpe
 from ultrastar_pitch.vocal_separator import VocalSeparator
@@ -81,3 +83,22 @@ def test_both_packages_together(monkeypatch, tmp_path, installed, both):
     assert bool(text) is both and (not both or "pip uninstall -y onnxruntime onnxruntime-gpu" in text)
     monkeypatch.setattr(onnx_providers.sys, "frozen", True, raising=False)
     assert onnx_providers.package_conflict() is None        # the binaries have no packages
+
+
+def test_the_time_left_follows_the_device_that_is_used(monkeypatch):
+    """onnxruntime-gpu on a computer without a usable graphics card: the models run on the CPU"""
+    monkeypatch.setattr(onnx_providers, "gpu_available", lambda: True)
+    monkeypatch.setattr(onnx_providers, "_model_on_gpu", None)
+
+    def share():
+        progress, steps = Progress(), [Step("a", 3.0, 1.0), Step("b", 1.0, 1.0)]
+        progress.plan(steps)
+        progress.step(steps[0])
+        progress.part(1, 1)
+        return progress.share
+
+    assert share() == pytest.approx(1 / 2)
+    for active, expected in ([CPU], 3 / 4), ([CUDA, CPU], 1 / 2):
+        session = types.SimpleNamespace(get_providers=lambda: active)
+        onnx_providers.log_device(logging.getLogger("test"), "model.onnx", session, [CUDA, CPU])
+        assert share() == pytest.approx(expected)

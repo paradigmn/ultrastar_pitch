@@ -1,5 +1,6 @@
 """note files: reading, writing back, encodings, formats, errors (project_parser.py)"""
 
+import contextlib
 import os
 import stat
 
@@ -50,6 +51,23 @@ def test_only_the_pitch_column_changes(tmp_path, newline):
     out = tmp_path / "out.txt"
     parser.save_note_file(str(out))
     assert read(out) == text.replace(":  0  4   0  Hel", ":  0  4   1  Hel")
+
+
+@pytest.mark.parametrize("line, marked", [
+    ("#TITLE:Test Song", "#TITLE:Test Song (new)"),
+    (" # title : Tr\u00e4ume: 2 (Live) \t", " # title : Tr\u00e4ume: 2 (Live) (new) \t"),
+    ("#TITLE:a\n#TITLE:b", "#TITLE:a (new)\n#TITLE:b (new)"),             # the game takes the last one
+    ("#TITLE:", "#TITLE:"),
+    ("#COMMENT:#TITLE:a", "#COMMENT:#TITLE:a"),
+])
+def test_mark_behind_the_title(tmp_path, line, marked):
+    head = HEAD.replace("#TITLE:Test Song", "{0}")
+    text = head + BODY + "#TITLE:behind the end\n"
+    parser = load(tmp_path, text.format(line))
+    assert "".join(parser.render_lines(lambda title: title + " (new)")) == text.format(marked)
+    assert "".join(parser.render_lines()) == text.format(line)
+    back = load(tmp_path, text.format(marked)).render_lines(lambda title: title[:-len(" (new)")])
+    assert "".join(back) == text.format(line)
 
 
 def test_new_pitches_keep_the_octave(tmp_path):
@@ -167,6 +185,23 @@ def test_saved_vocals_belong_to_their_audio_file(tmp_path):
     assert parser.find_vocals_file() is None                              # the audio file has changed
     (tmp_path / "vocals.wav.json").write_text('{"audio": "other.mp3", "size": 5}', encoding="utf-8")
     assert parser.find_vocals_file() is None
+
+
+@pytest.mark.parametrize("error", [KeyboardInterrupt, project_parser.AudioConversionError])
+def test_an_interrupted_save_of_the_vocals_leaves_nothing(tmp_path, monkeypatch, caplog, error):
+    (tmp_path / "song.mp3").write_bytes(b"12345")
+    parser = load(tmp_path, HEAD + BODY)
+
+    def ffmpeg(args, _source):
+        with open(args[-1], "wb") as file:
+            file.write(b"half")
+        raise error("stopped")
+    monkeypatch.setattr(parser, "_run_ffmpeg", ffmpeg)
+    with pytest.raises(KeyboardInterrupt) if error is KeyboardInterrupt else contextlib.nullcontext():
+        parser._save_vocals("vocals.f32", str(tmp_path / "song.mp3"), None)
+    assert not parser.has_vocal_audio()
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["notes.txt", "song.mp3"]
+    assert ("can't save the vocals" in caplog.text) == (error is not KeyboardInterrupt)
 
 
 def test_nearest_octave():

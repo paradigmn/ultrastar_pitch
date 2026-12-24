@@ -9,6 +9,7 @@ import pytest
 
 from ultrastar_pitch import model_download, model_files
 from ultrastar_pitch.model_download import ModelDownloadError, ModelFile, download_model, obsolete_files
+from ultrastar_pitch.progress import Cancelled
 
 CONTENT = b"network" * 1000
 
@@ -55,6 +56,14 @@ def test_a_failed_download_leaves_the_old_file(server, tmp_path, content):
     with pytest.raises(ModelDownloadError):
         download_model("vocals", str(tmp_path))
     assert os.listdir(tmp_path) == ["new.onnx"] and (tmp_path / "new.onnx").read_bytes() == b"old"
+
+
+def test_a_cancelled_download_leaves_nothing(server, tmp_path):
+    def stop(*_args):
+        raise Cancelled()
+    with pytest.raises(Cancelled):                                         # not reported as an error of the connection
+        download_model("vocals", str(tmp_path), progress=stop)
+    assert os.listdir(tmp_path) == []
 
 
 def test_old_files_are_offered_only_if_their_replacement_is_there(server, tmp_path, monkeypatch):

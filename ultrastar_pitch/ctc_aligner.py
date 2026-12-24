@@ -25,7 +25,7 @@ Two additions of version 2.2.0 (align with wildcard and skip_cost; lyrics_match.
 import json
 import logging
 import unicodedata
-from typing import Dict, List, NamedTuple, Optional, Sequence, Tuple
+from typing import Callable, Dict, List, NamedTuple, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -136,9 +136,11 @@ class CtcModel:
         logits = session.run(None, {self._input: x})[0]
         return log_softmax(logits[0].astype(np.float32))
 
-    def emission(self, audio: np.ndarray, round_float16: bool = True) -> np.ndarray:
+    def emission(self, audio: np.ndarray, round_float16: bool = True,
+                 progress: Optional[Callable[[int, int], None]] = None) -> np.ndarray:
         """ log posteriors [len(audio) // hop, labels] of a song (16 kHz mono float in -1 .. 1), computed in padded
-            chunks; round_float16 rounds them to float16 (and back), as the caches of the development pipeline """
+            chunks; round_float16 rounds them to float16 (and back), as the caches of the development pipeline;
+            progress(done, total) is called after every chunk and may raise an exception to abort """
         hop = self.hop
         n_frames = len(audio) // hop
         out = np.zeros((n_frames, len(self.labels)), dtype=np.float32)
@@ -156,6 +158,8 @@ class CtcModel:
             n = min(chunk // hop, n_frames - start // hop, em.shape[0] - f0)
             if n > 0:
                 out[start // hop: start // hop + n] = em[f0: f0 + n]
+            if progress is not None:
+                progress(min(start + chunk, len(audio)), len(audio))
         if round_float16:
             out = out.astype(np.float16).astype(np.float32)
         return out

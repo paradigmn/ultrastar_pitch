@@ -24,7 +24,7 @@ reranker and the syllable dictionary are part of the package.
 import logging
 import os
 import tempfile
-from typing import Callable, List, NamedTuple, Optional, Sequence, Tuple
+from typing import List, NamedTuple, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -40,6 +40,8 @@ from .note_timing import (estimate_grid, make_notes, note_kinds, pause_conventio
                           render_note_file)
 from .onnx_providers import CPU, CUDA, gpu_available
 from .onset_reranker import Reranker
+from .progress import (ALIGNMENT, DECODING, KEPT_ANALYSIS, NOTE_STARTS, NOTES, PITCHES, SEPARATION, SUNG_PITCH,
+                       Progress)
 from .project_parser import ProjectParser, set_output_mode
 from .version import __version__
 from .vocal_separator import VocalSeparator, default_model_path as default_vocal_path
@@ -249,50 +251,52 @@ class TimingPipeline:
             self.cpu_fallbacks.append(name)
             return fn(self._model(name, gpu=False))
 
-    def _run_networks(self, audio_path: str, mix: np.ndarray, progress: Optional[Callable[[int, int], None]],
-                      say: Callable[[str], None]) -> Analysis:
+    def _run_networks(self, audio_path: str, mix: np.ndarray, progress: Progress) -> Analysis:
         """ all networks on one song """
-        say("separating the vocals")
-        vocals = np.asarray(ProjectParser().separate_audio_file(audio_path, SR, self._model("separator"), progress),
+        progress.step(SEPARATION)
+        vocals = np.asarray(ProjectParser().separate_audio_file(audio_path, SR, self._model("separator"), progress.part),
                             dtype=np.int16)
-        say("note starts and kinds (cuenet)")
+        progress.step(NOTE_STARTS)
         probs = self._run("combo", lambda net: net.probs(vocals, mix))
+        progress.step(NOTE_STARTS)
         kind_probs = self._run("kinds", lambda net: net.probs(vocals, mix))
-        say("sung pitch (RMVPE)")
-        # no variable for the model, it would keep it in memory during the next step
-        salience_mix, salience = [self._model("rmvpe").salience(x.astype(np.float32) / 32768.0) for x in (mix, vocals)]
+        saliences = []
+        for samples in (mix, vocals):
+            progress.step(SUNG_PITCH)
+            # no variable for the model, it would keep it in memory during the next step
+            saliences.append(self._model("rmvpe").salience(samples.astype(np.float32) / 32768.0, progress=progress.part))
+        salience_mix, salience = saliences
         midi = rmvpe_midi(salience)
-        say("lyrics alignment")
-        emission = self._run("ctc", lambda model: model.emission(vocals.astype(np.float32) / 32768.0))
+        progress.step(ALIGNMENT)
+        emission = self._run("ctc", lambda model: model.emission(vocals.astype(np.float32) / 32768.0,
+                                                                 progress=progress.part))
         # float16: the emission is rounded to it already, the salience loses nothing that matters for a pitch
         return Analysis(vocals, probs, kind_probs, midi, emission.astype(np.float16), salience_mix.astype(np.float16),
                         salience.astype(np.float16))
 
-    def _analysis(self, audio_path: str, mix: np.ndarray, progress: Optional[Callable[[int, int], None]],
-                  say: Callable[[str], None]) -> Analysis:
+    def _analysis(self, audio_path: str, mix: np.ndarray, progress: Progress) -> Analysis:
         """ the analysis kept by an earlier run, else that of the networks """
         if not self.cache:
-            return self._run_networks(audio_path, mix, progress, say)
+            return self._run_networks(audio_path, mix, progress)
         key = analysis_cache.song_key(audio_path, (self.vocal_model, self.rmvpe_model, self.ctc_model), COMBO_MODEL_NAME,
                                       KINDS_MODEL_NAME, __version__)
         kept = analysis_cache.load(key)
         if kept is not None and set(kept) == set(Analysis._fields):
-            say("using the analysis of the last run")
+            progress.step(KEPT_ANALYSIS)
             return Analysis(**kept)
-        analysis = self._run_networks(audio_path, mix, progress, say)
+        analysis = self._run_networks(audio_path, mix, progress)
         analysis_cache.save(key, analysis._asdict())
         return analysis
 
     def analyse(self, audio_path: str, lyrics_text: str, language: str, mode: str = "dict",
-                progress: Optional[Callable[[int, int], None]] = None,
-                status: Optional[Callable[[str], None]] = None) -> Tuple[TimingResult, np.ndarray, Analysis]:
+                progress: Optional[Progress] = None) -> Tuple[TimingResult, np.ndarray, Analysis]:
         """ steps 1 - 4 for one song: the result, the mix as 16 kHz 16 bit samples and what the networks computed. mode:
-            see lyrics.syllables; progress(done, total) reports the separation, status(text) the steps """
+            see lyrics.syllables """
         missing = self.missing_models()
         if missing:
             raise TimingModelError("the automatic timing needs these downloads: {0} (ultrastar-pitch "
                                    "--download-models)".format(", ".join(missing)))
-        say = status or (lambda text: None)
+        progress = progress or Progress()
         cleaned = lyrics_mod.CleanLyrics(lyrics_text, 0, 0)
         if not self.exact_lyrics and mode == "dict":
             cleaned = lyrics_mod.clean_lyrics(lyrics_text, language)
@@ -303,27 +307,27 @@ class TimingPipeline:
         if other >= MAX_OTHER_SCRIPT:
             raise lyrics_mod.LyricsError("{0:.0f} % of the letters in the lyrics are not Latin ones, and the program can "
                                          "only read those: write the lyrics as they sound (romanized)".format(100 * other))
-        say("decoding the audio")
+        progress.plan([SEPARATION, NOTE_STARTS, NOTE_STARTS, SUNG_PITCH, SUNG_PITCH, ALIGNMENT, NOTES, PITCHES, PITCHES])
+        progress.step(DECODING)
         mix = np.asarray(ProjectParser().decode_audio_file(audio_path, SR), dtype=np.int16)
-        analysis = self._analysis(audio_path, mix, progress, say)
+        analysis = self._analysis(audio_path, mix, progress)
         ctc = self._model("ctc")                        # its alphabet; the network itself is not loaded for this
-        say("notes")
+        progress.step(NOTES)
         reranker = self._model("reranker") if self.use_reranker else None
         result = notes_from_features(sylls, analysis.emission.astype(np.float32), ctc, analysis.probs,
                                      analysis.kind_probs, analysis.midi, reranker, self.exact_lyrics, self.wildcard)
         return result._replace(labels=cleaned.labels, written_out=cleaned.written_out), mix, analysis
 
     def create(self, audio_path: str, lyrics_text: str, language: str, artist: str, title: str, output: str,
-               detection_pipeline=None, postproc: bool = True,
-               progress: Optional[Callable[[int, int], None]] = None,
-               status: Optional[Callable[[str], None]] = None) -> TimingResult:
+               detection_pipeline=None, postproc: bool = True, progress: Optional[Progress] = None) -> TimingResult:
         """ the note file for an audio file and its lyrics, written to output (it should be next to the audio
             file, #MP3 names the audio file). With detection_pipeline the pitches come from the pitch detection
-            on the mix and the vocals (step 5), else they are the RMVPE medians of the notes """
-        say = status or (lambda text: None)
+            on the mix and the vocals (step 5), else they are the RMVPE medians of the notes. A run stopped with
+            progress.cancel() writes nothing """
+        progress = progress or Progress()
         if detection_pipeline is not None:
             detection_pipeline.release_models()     # an earlier song may have loaded them (window)
-        result, mix, analysis = self.analyse(audio_path, lyrics_text, language, progress=progress, status=status)
+        result, mix, analysis = self.analyse(audio_path, lyrics_text, language, progress=progress)
         text = render_note_file(header_lines(artist, title, language, os.path.basename(audio_path)),
                                 result.beat_ms, result.gap_ms, result.notes)
         output = os.path.abspath(output)
@@ -332,12 +336,12 @@ class TimingPipeline:
             with open(timed, "w", encoding="utf-8", newline="\n") as file:
                 file.write(text)
             if detection_pipeline is None:
+                progress.check()                    # the last moment for a cancel
                 _copy_atomic(timed, output)
             else:
-                say("pitches")
                 self._models.clear()                # the pitch detection loads its own models
                 detection_pipeline.transform(
-                    timed, output, postproc, use_vocals=True, audio=(mix, analysis.vocals),
+                    timed, output, postproc, use_vocals=True, audio=(mix, analysis.vocals), progress=progress,
                     saliences=(analysis.salience_mix.astype(np.float32), analysis.salience_vocals.astype(np.float32)))
         return result
 

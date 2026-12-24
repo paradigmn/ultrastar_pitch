@@ -13,14 +13,17 @@ import time
 import logging
 import argparse
 import collections
+import shutil
 import numpy as np
 
 from .version import __version__
-from .project_parser import ProjectParser
+from .accept_new import accept, find_new_files
+from .progress import Progress
+from .project_parser import ProjectParser, ProjectParserError
 from .audio_preprocessor import AudioPreprocessor
 from .pitch_classifier import PitchClassifier
 from .stochastic_postprocessor import StochasticPostprocessor
-from .detection_pipeline import DetectionPipeline, check_note_file, find_note_files
+from .detection_pipeline import NEW_FILE_NAME, DetectionPipeline, check_note_file, find_note_files
 from .pitch_utils import prediction_score
 from .vocal_separator import MODEL_ENV_VAR, default_model_path
 from .rmvpe import RMVPE_MODEL_ENV_VAR, default_model_path as default_rmvpe_path
@@ -36,7 +39,35 @@ from .analysis_cache import KEEP_SONGS, cache_dir
 from .lyrics import LANGUAGE_NAMES
 from .model_files import CTC_MODEL_ENV_VAR, user_model_dir
 from .onnx_providers import package_conflict
+from .song_folder import detect_song, find_songs, summary
 from . import note_hygiene
+
+
+class Console:
+    """ the progress of a run on the command line: one line that changes (only on a terminal, not in a log file), with
+        steps also a line for every step that begins """
+
+    def __init__(self):
+        self.steps = False
+        self._start, self._step = time.time(), None
+        self._live = sys.stdout is not None and sys.stdout.isatty()      # None: a windows program without console
+
+    def line(self, text: str = "") -> None:
+        """ the text of the changing line; without a text it is removed """
+        if self._live:
+            width = shutil.get_terminal_size().columns - 1
+            print(text[:width].ljust(width), end="\r", flush=True)
+
+    def show(self, progress: Progress) -> None:
+        """ callback of Progress """
+        if self.steps and progress.current != self._step:
+            self._step = progress.current
+            self.line()
+            print("{0:6.0f} s  {1}".format(time.time() - self._start, progress.current), flush=True)
+        if progress.part_done == 1:         # a warning may follow
+            self.line()
+        else:
+            self.line("         " + progress.state() if self.steps else progress.text())
 
 
 def fix_list(text: str) -> tuple:
@@ -47,9 +78,19 @@ def fix_list(text: str) -> tuple:
         raise argparse.ArgumentTypeError(str(err))
 
 
+def confirmed(question: str) -> bool:
+    """ ask on the command line; no answer (end of input, no console) is a no """
+    try:
+        reply = input(question + " [y/N] ")
+    except (EOFError, OSError, RuntimeError):
+        print()
+        reply = ""
+    return reply.strip().lower() in ("y", "yes")
+
+
 def remove_old_models() -> int:
     """ --remove-old-models: list the model files no model of this version needs and delete them after a
-        question; without an answer (end of input, no console) nothing is deleted """
+        question """
     folder = user_model_dir()
     files = obsolete_files()
     if not files:
@@ -61,12 +102,7 @@ def remove_old_models() -> int:
         print("  " + line)
     if note:
         print("note: " + note)
-    try:
-        reply = input("delete these files? [y/N] ")
-    except (EOFError, OSError, RuntimeError):
-        print()
-        reply = ""
-    if reply.strip().lower() not in ("y", "yes"):
+    if not confirmed("delete these files?"):
         print("nothing deleted")
         return 0
     failures = remove_files([path for path, _ in files])
@@ -117,6 +153,46 @@ def check_only(args, parser: argparse.ArgumentParser) -> int:
     return 0
 
 
+def accept_new_files(args, parser: argparse.ArgumentParser) -> int:
+    """ --accept-new: the new note file of a song, or those of a folder after a question, take the place of the old
+        ones; returns the exit code """
+    if not os.path.exists(args.input):
+        parser.error("no such file or folder: {0}".format(args.input))
+    found = find_new_files(args.input, args.force)
+    ready = [new for new in found if not new.problem]
+    left = [new for new in found if new.problem]
+    if not os.path.isdir(args.input):
+        if ready:
+            backup = accept(ready[0])
+            print("{0} is the new version now, the old one is {1}".format(
+                os.path.basename(ready[0].old), os.path.basename(backup)))
+            return 0
+        sys.exit("\n".join("error: {0} is left alone: {1}".format(os.path.basename(new.path), new.problem) for new in left)
+                 or "error: there is no new file (<name>_new.txt or notes_new.txt) next to {0}".format(args.input))
+    print("new note files to accept in {0}: {1}".format(args.input, len(ready)))
+    for new in ready:
+        print("  " + os.path.relpath(new.path, args.input))
+    if left:
+        print("left alone:")
+    for new in left:
+        print("  {0}: {1}".format(os.path.relpath(new.path, args.input), new.problem))
+    if not ready:
+        return 1 if left else 0
+    if not confirmed("let the {0} new files take the place of the old ones, which stay as <name>_old.txt.bak?".format(
+            len(ready))):
+        print("nothing changed")
+        return 0
+    failed = 0
+    for new in ready:
+        try:
+            accept(new)
+        except ProjectParserError as err:
+            print("error: {0}: {1}".format(os.path.relpath(new.path, args.input), err))
+            failed += 1
+    print("{0} of {1} new note files accepted".format(len(ready) - failed, len(ready)))
+    return 1 if failed or left else 0
+
+
 def artist_title(args, parser: argparse.ArgumentParser) -> tuple:
     """ --artist / --title, else from the audio file name "Artist - Title.ext" """
     stem = os.path.splitext(os.path.basename(args.input))[0]
@@ -128,7 +204,7 @@ def artist_title(args, parser: argparse.ArgumentParser) -> tuple:
     return artist, title
 
 
-def create_notes(args, parser: argparse.ArgumentParser, detection_pipeline: DetectionPipeline) -> int:
+def create_notes(args, parser: argparse.ArgumentParser, detection_pipeline: DetectionPipeline, console: Console) -> int:
     """ --lyrics: the automatic timing, a complete note file from the audio file and its lyrics; returns the
         exit code """
     from .lyrics import LyricsError, read_lyrics_file
@@ -154,20 +230,15 @@ def create_notes(args, parser: argparse.ArgumentParser, detection_pipeline: Dete
         sys.exit("error: the automatic timing needs these models: {0}; download them with: ultrastar-pitch "
                  "--download-models (or set ${1} for the lyrics model)".format(", ".join(missing), CTC_MODEL_ENV_VAR))
     start = time.time()
-
-    def status(text: str):
-        print("{0:6.0f} s  {1}".format(time.time() - start, text), flush=True)
-
-    def progress(done: int, total: int):
-        print("         separating vocals: chunk {0}/{1}".format(done, total), end="\r" if done < total else "\n",
-              flush=True)
-
+    console.steps = True
     try:
         result = pipeline.create(audio, read_lyrics_file(args.lyrics), args.language, artist, title, output,
                                  detection_pipeline=detection_pipeline, postproc=args.no_postproc,
-                                 progress=progress, status=status)
+                                 progress=Progress(console.show))
     except (TimingModelError, LyricsError) as err:
+        console.line()
         sys.exit("error: {0}".format(err))
+    console.line()
     for line in lyrics_report(result):
         print(line)
     if result.left_out or result.added or result.uncertain:
@@ -185,8 +256,65 @@ def create_notes(args, parser: argparse.ArgumentParser, detection_pipeline: Dete
     return 0
 
 
+def report_song(args, detection_pipeline: DetectionPipeline) -> None:
+    """ note file hygiene of the last song: the structure errors were logged as warnings, the style hints on request """
+    if args.lint:
+        hints = note_hygiene.summarize(detection_pipeline.last_hygiene, note_hygiene.STYLE, args.fix)
+        print("style: " + ("no hints" if not hints else "\n  " + "\n  ".join(hints)))
+    if detection_pipeline.last_fixes:
+        print("fixed: " + ", ".join(
+            "{0} {1}".format(count, what) for what, count in detection_pipeline.last_fixes.items()))
+
+
+def detect_folder(args, detection_pipeline: DetectionPipeline, console: Console) -> int:
+    """ the pitch detection for all note files of a folder; returns the exit code """
+    songs = find_songs(args.input)
+    print("{0} note files in {1} ({2} other .txt files skipped)".format(len(songs.files), args.input, songs.skipped))
+    todo = songs.files if args.force else songs.missing
+    if len(todo) < len(songs.files):
+        print("songs that have a new file already (<name>_new.txt), or one that was accepted: {0}, --force computes them "
+              "again".format(len(songs.files) - len(todo)))
+    results, code = [], 0
+    progress = Progress(console.show)
+    try:
+        for path in todo:
+            progress.next_song(len(todo))
+            print("[{0}/{1}] {2}".format(progress.song, len(todo), os.path.relpath(path, args.input)), flush=True)
+            results.append(detect_song(detection_pipeline, path, args.no_postproc, args.separate, progress))
+            console.line()
+            if results[-1].error:
+                print("error: " + results[-1].error)
+                code = 1
+            else:
+                report_song(args, detection_pipeline)
+    except KeyboardInterrupt:
+        print("\ncancelled" + ("" if args.force else ", the same command goes on with the missing songs"))
+        code = 130
+    if todo:
+        print(summary(results, len(todo)))
+    for result in results:
+        if result.error:
+            print("  failed: {0} ({1})".format(os.path.relpath(result.path, args.input), result.error))
+    return code
+
+
 def main():
     """ ultrastar-pitch entry point """
+    if hasattr(sys.stdout, "reconfigure"):      # song names with letters that a log file does not know (windows: cp1252)
+        sys.stdout.reconfigure(errors="backslashreplace")
+    console = Console()
+    try:
+        run(console)
+    except KeyboardInterrupt:               # Ctrl+C: temporary files are deleted on the way up to here
+        print("\ncancelled")
+        sys.exit(130)
+    except ProjectParserError as err:
+        console.line()
+        sys.exit("error: {0}".format(err))
+
+
+def run(console: Console):
+    """ the command line """
     print("executing ultrastar-pitch " + __version__ + "\n")
 
     # define and parse flags
@@ -195,14 +323,15 @@ def main():
         "input",
         nargs="?",
         default="notes.txt",
-        help="name of project input file (default=notes.txt); with --lyrics the audio file",
+        help="name of project input file (default=notes.txt) or a folder: all note files in it and its subfolders "
+        "get a new file <name>_new.txt next to them, with \"(new)\" behind the title; with --lyrics the audio file",
     )
     parser.add_argument(
         "-o",
         "--output",
         default=None,
-        help="name of project output file (default=notes_new.txt; with --check-only <name>_fixed.txt "
-        "next to the note file)",
+        help="name of project output file, the title stays as it is (default=notes_new.txt with \"(new)\" behind the "
+        "title; with --check-only <name>_fixed.txt next to the note file)",
     )
     parser.add_argument(
         "--check-only",
@@ -211,6 +340,15 @@ def main():
         help="only check the note file, without the pitch detection (no audio, no models); the input can "
         "also be a folder, all note files in it and its subfolders are checked. With --fix a fixed copy "
         "<name>_fixed.txt is written next to every file a fix changes, the originals stay as they are",
+    )
+    parser.add_argument(
+        "--accept-new",
+        default=False,
+        action="store_true",
+        help="let the new file of a song take the place of the old one: <name>_new.txt or notes_new.txt gets the name and "
+        "the title of the old file, which stays as <name>_old.txt.bak. The input can also be a folder: all new files in it and "
+        "its subfolders are listed and accepted after a question. A new file is left alone if its artist or title is not "
+        "that of the old file, or if the old file was changed later (--force accepts the latter)",
     )
     parser.add_argument(
         "-a",
@@ -349,7 +487,8 @@ def main():
         "--force",
         default=False,
         action="store_true",
-        help="with --lyrics: overwrite an existing note file",
+        help="with --lyrics: overwrite an existing note file; with a folder: compute the songs again that have a new "
+        "file already, or one that was accepted; with --accept-new: also if the old file was changed later",
     )
     parser.add_argument(
         "--no-cache",
@@ -424,10 +563,23 @@ def main():
         return
     if args.remove_old_models:
         sys.exit(remove_old_models())
+    if args.accept_new and (args.check_only or args.lyrics or args.output):
+        parser.error("--accept-new can't be combined with --check-only, --lyrics or -o")
     if args.check_only:
         if args.lyrics:
             parser.error("--check-only and --lyrics can't be combined")
         sys.exit(check_only(args, parser))
+    if args.accept_new:
+        sys.exit(accept_new_files(args, parser))
+    folder = os.path.isdir(args.input) and not args.lyrics
+    if folder and args.output:
+        parser.error("-o needs a single note file, in a folder the new files are named <name>_new.txt")
+    if folder and args.accuracy:
+        parser.error("--accuracy needs a single note file")
+    for option in ("vocal_model", "rmvpe_model", "pitchnet_model", "ctc_model"):
+        path = getattr(args, option)
+        if path and not os.path.isfile(path):
+            parser.error("--{0}: no such file: {1}".format(option.replace("_", "-"), path))
     vocal_model = args.vocal_model or default_model_path()
     if args.separate and not vocal_model:
         parser.error(
@@ -451,7 +603,7 @@ def main():
         style_check=args.lint,
     )
     if args.lyrics and not args.gui:
-        sys.exit(create_notes(args, parser, detection_pipeline))
+        sys.exit(create_notes(args, parser, detection_pipeline, console))
     if args.use_rmvpe and not (args.rmvpe_model or default_rmvpe_path()):
         print(
             "note: rmvpe.onnx not found, using the built-in classifier only "
@@ -464,27 +616,20 @@ def main():
         Gui(detection_pipeline)
         return
     # run command line interface for pitch detection
-    def progress(done: int, total: int):
-        print("separating vocals: chunk {0}/{1}".format(done, total), end="\r", flush=True)
-
+    if folder:
+        sys.exit(detect_folder(args, detection_pipeline, console))
     pitches_old, pitches_new = detection_pipeline.transform(
-        args.input, args.output or "notes_new.txt", args.no_postproc, separate_vocals=args.separate, progress=progress
+        args.input, args.output or NEW_FILE_NAME, args.no_postproc, separate_vocals=args.separate,
+        progress=Progress(console.show), mark_title=not args.output
     )
-    if args.separate:
-        print()
+    console.line()
     print("models: {0}, audio: {1}".format(detection_pipeline.last_models, detection_pipeline.last_sources))
     timing = detection_pipeline.last_timing
     if timing is not None:
         print("timing: offset {0:+.0f} ms (correlation {1:.2f}), {2}".format(
             1000 * timing.offset_s, timing.height,
             "used for the analysis" if timing.applied_s else "analysed at the timing of the file"))
-    # note file hygiene: the structure errors were logged as warnings, the style hints on request
-    if args.lint:
-        hints = note_hygiene.summarize(detection_pipeline.last_hygiene, note_hygiene.STYLE, args.fix)
-        print("style: " + ("no hints" if not hints else "\n  " + "\n  ".join(hints)))
-    if detection_pipeline.last_fixes:
-        print("fixed: " + ", ".join(
-            "{0} {1}".format(count, what) for what, count in detection_pipeline.last_fixes.items()))
+    report_song(args, detection_pipeline)
     # output confusion matrix with prediction score
     if args.accuracy and len(pitches_old):
         prediction_score(np.array(pitches_old), np.array(pitches_new))
