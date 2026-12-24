@@ -109,6 +109,26 @@ def states(*buttons):
     return [str(button.cget("state")) for button in buttons]
 
 
+def during(window, monkeypatch, question, action):
+    """action happens while this message box is open. On windows, a box blocks only the window it belongs to, so the user
+    can go on in the others; and a job can end at any time"""
+    def ask(*args, **_options):
+        window.shown.append((question,) + args)
+        action()
+        return True
+    monkeypatch.setattr(gui.messagebox, question, ask)
+
+
+def finish(window):
+    """let the running job end"""
+    window.detection_pipeline.go_on.set()
+    end = time.time() + 10
+    while window.job is not None:
+        window.root.update()
+        assert time.time() < end
+        time.sleep(0.01)
+
+
 def test_cancel(window, tmp_path):
     buttons = (window.run_btn, window.download_btn, window.cancel_btn)
     set_path(window, tmp_path / "notes.txt")
@@ -131,6 +151,16 @@ def test_cancel(window, tmp_path):
     window.predict_pitches()
     wait(window, window.done_lbl, "done")
     assert read(tmp_path / "notes_new.txt") == "new" and states(*buttons) == ["normal", "normal", "disabled"]
+
+
+def test_the_job_ends_while_busy_is_shown(window, monkeypatch, tmp_path):
+    """what was refused does not start then"""
+    set_path(window, tmp_path / "notes.txt")
+    window.detection_pipeline.go_on.clear()
+    window.predict_pitches()
+    during(window, monkeypatch, "showinfo", lambda: finish(window))
+    window.predict_pitches()
+    assert window.job is None and len(window.detection_pipeline.calls) == 1 and window.shown[-1][1] == "busy"
 
 
 def test_close_stops_the_job(window, tmp_path):
@@ -462,8 +492,8 @@ def test_note_file_from_lyrics(window, filled, tmp_path):
 
 
 @pytest.fixture
-def waiting(filled, monkeypatch):
-    """the dialog with a running automatic timing that does not end by itself"""
+def endless(filled, monkeypatch):
+    """the dialog, its automatic timing does not end by itself"""
     separation = progress.SEPARATION
 
     def create(self, *_args, progress, **_options):
@@ -474,8 +504,38 @@ def waiting(filled, monkeypatch):
             time.sleep(0.005)
             progress.part(1, 30)
     monkeypatch.setattr(timing_pipeline.TimingPipeline, "create", create)
-    filled.create()
     return filled
+
+
+@pytest.fixture
+def waiting(endless):
+    """the dialog with a running automatic timing"""
+    endless.create()
+    return endless
+
+
+def test_the_dialog_starts_a_job_during_the_question_about_a_folder(window, folder, endless, monkeypatch):
+    """two jobs would use the same models at the same time and mix up the pitches of their songs"""
+    during(window, monkeypatch, "askokcancel", endless.create)
+    window.predict_pitches()
+    wait(window, window.done_lbl, "not started")
+    assert window.job is endless._job is not None and not window.detection_pipeline.calls
+    assert [x[1] for x in window.shown] == ["folder", "busy"]
+
+
+@pytest.mark.parametrize("question", ["askyesno", "askyesnocancel"])
+def test_the_main_window_starts_a_job_during_a_question_of_the_dialog(window, filled, monkeypatch, tmp_path, question):
+    if question == "askyesno":                      # "overwrite?"
+        write(tmp_path / "out.txt", "mine")
+    else:                                           # "language?"
+        write(tmp_path / "lyrics.txt", "Ich und du und der da\nwir sind hier und nicht mehr dort\nweil es so ist\n")
+    set_path(window, tmp_path / "notes.txt")
+    window.detection_pipeline.go_on.clear()
+    during(window, monkeypatch, question, window.predict_pitches)
+    filled.create()
+    assert window.job is not None and filled._job is None and [x[0] for x in window.shown] == [question, "showinfo"]
+    finish(window)
+    assert not filled.calls and len(window.detection_pipeline.calls) == 1
 
 
 def test_cancel_of_the_automatic_timing(window, waiting, tmp_path):
@@ -535,6 +595,27 @@ def test_exact_lyrics(window, filled):
     filled.create()
     wait(window, filled.status_lbl, "done")
     assert filled.calls[0]["exact"]
+
+
+@pytest.mark.parametrize("key", ["lyrics", "audio"])
+def test_the_output_replaces_the_lyrics_or_the_audio(window, filled, tmp_path, key):
+    """the lyrics are often named like the song, and so is the note file"""
+    path = filled.entries[key].get()
+    filled._set("output", path)
+    before = open(path, "rb").read()
+    filled.create()
+    [(kind, _, message)] = window.shown
+    assert kind == "showerror" and "would replace the {0} file".format(key) in message
+    assert not filled.calls and open(path, "rb").read() == before
+
+
+def test_lyrics_that_cannot_be_opened(window, filled, monkeypatch):
+    def fail(path, *_args):
+        raise PermissionError(13, "Permission denied", path)
+    monkeypatch.setattr("ultrastar_pitch.lyrics.open", fail, raising=False)
+    filled.create()
+    [(kind, _, message)] = window.shown
+    assert kind == "showerror" and "can't read the lyrics" in message and not filled.calls
 
 
 def test_missing_fields_are_reported(window, filled):

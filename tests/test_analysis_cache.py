@@ -55,6 +55,26 @@ def test_a_damaged_file_is_ignored(caplog, content):
     assert load("song") is None and "computing it again" in caplog.text
 
 
+def test_a_single_wrong_byte_is_ignored(caplog):
+    """the zip module has many different exceptions for this"""
+    save("song", ARRAYS)
+    path = os.path.join(cache_dir(), "song.npz")
+    raw = bytearray(open(path, "rb").read())
+    raw[raw.index(b"PK\x01\x02") + 10] = 99                             # the compression method of the first array
+    with open(path, "wb") as file:
+        file.write(raw)
+    assert load("song") is None and "computing it again" in caplog.text
+
+
+def test_a_cache_that_can_only_be_read(monkeypatch):
+    save("song", ARRAYS)
+
+    def fail(*_args):
+        raise PermissionError("read-only file system")
+    monkeypatch.setattr(analysis_cache.os, "utime", fail)
+    assert load("song") is not None
+
+
 def test_a_folder_that_cannot_be_written(monkeypatch, tmp_path, caplog):
     (tmp_path / "file").write_text("no folder")
     monkeypatch.setattr(analysis_cache, "cache_dir", lambda: str(tmp_path / "file" / "cache"))

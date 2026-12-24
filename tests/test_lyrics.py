@@ -1,5 +1,7 @@
 """lyrics -> syllables (lyrics.py)"""
 
+import unicodedata
+
 import pytest
 
 from ultrastar_pitch.lyrics import (LyricsError, clean_lyrics, dict_split, expand_numbers, other_script,
@@ -41,6 +43,17 @@ def test_the_words_in_a_compound(text, language, expected):
     assert split(text, language) == text
 
 
+@pytest.mark.parametrize("text, language", [
+    ("[Refrão]\nCoração, amanhã\n\n[Refrão]", "pt"), ("Días así, corazón", "es"), ("J'ai chanté l'été passé", "fr"),
+    ("Über den Dächern", "de"), ("Città più bella", "it"), ("Zażółć gęślą", "pl"), ("Hyvää yötä", "fi"), ("Också på ön", "sv"),
+])
+def test_accents_as_characters_of_their_own(text, language):
+    """some programs, mostly on macOS, write "é" as "e" and an accent"""
+    apart = unicodedata.normalize("NFD", text)
+    assert apart != text and clean_lyrics(apart, language) == clean_lyrics(text, language)
+    assert split(apart, language) == split(text, language)
+
+
 def test_syllables_of_a_note_file():
     assert split("Hel-lo 99 worl-ds", mode="hyph") == "Hel-lo 99 worl-ds"
     with pytest.raises(ValueError):
@@ -58,6 +71,12 @@ def test_syllables_of_a_note_file():
     ("21 Tage, 1999", "de", "einundzwanzig Tage, neunzehnhundertneunundneunzig"),
     ("1 Mann, 2.000 Mark", "de", "ein Mann, zweitausend Mark"),
     ("99 globos", "es", "99 globos"),
+    # with a thousands separator it is a number like the others, only not a year
+    ("1,000% of $1,250.75", "en", "one thousand percent of $one thousand two hundred fifty point seven five"),
+    ("the 1,001st of 4,000-5,000", "en", "the one thousand first of four thousand five thousand"),
+    ("1,000s of 1250 or 1,250.", "en", "one thousands of twelve fifty or one thousand two hundred fifty."),
+    ("100.000 % und 1.999,50", "de", "hunderttausend Prozent und tausendneunhundertneunundneunzig Komma fünf null"),
+    ("99.9% or 0.5 %", "en", "ninety nine point nine percent or zero point five percent"),
 ])
 def test_numbers(line, language, expected):
     assert expand_numbers(line, language) == expected
@@ -87,6 +106,8 @@ Seven more bridges
     ("[Chorus]\n\nBy the sea", ["Carry me over"] * 2 + ["Carry me home", "By the sea"]),
     ("Refrain: By the sea\n(2x)", ["By the sea"] * 2),
     ("By the sea\nAnd on\nx3", ["By the sea", "And on"] * 3),
+    ("[Chorus]\n(x2)", (["Carry me over"] * 2 + ["Carry me home"]) * 2),    # the count of the label in a line of its own
+    ("[Chorus]\nx2\nBy the sea", ["By the sea"] * 2),
     ("[Verse 2]", ["Seven more bridges"]),
     ("[Verse]\n[Verse 3]\n[Bridge]\n[Guitar solo]\nInstrumental", []),    # no text to repeat
 ])
@@ -122,6 +143,7 @@ def test_only_clear_cases_are_changed(line, expected):
 @pytest.mark.parametrize("line, language, expected", [
     ("[Couplet 1]", "fr", ""), ("[Refrain x2]", "fr", ""), ("Pré-refrain", "fr", ""), ("[Estribillo]", "es", ""), ("(Coro)", "es", ""),
     ("Verso 2:", "es", ""), ("[Ritornello]", "it", ""), ("[Strofa 1]", "it", ""), ("[Refrão]", "pt", ""), ("[Zwrotka 2]", "pl", ""),
+    ("Outro", "de", ""), ("Outro", "pt", "Outro"), ("[Outro]", "pt", ""),                  # Portuguese: "another"
     ("Refren", "pl", ""), ("[Refrein]", "nl", ""), ("[Refräng]", "sv", ""), ("[Säkeistö 1]", "fi", ""), ("Kertosäe", "fi", ""),
     ("toi & moi (bis)", "fr", "toi et moi|toi et moi"), ("tú & yo [Bis]", "es", "tú y yo|tú y yo"),
     ("bis morgen (bis)", "de", "bis morgen (bis)"), ("la la bis", "fr", "la la bis"),
@@ -159,6 +181,8 @@ def with_starts(text, language="en", exact=False):
     ("[Chorus]\n@0:20 hey you\nmy friend\n\n[Chorus]\n\n@1:10 [Chorus] x2", [
         "<20> hey you", "my friend", "hey you", "my friend", "<70> hey you", "my friend", "hey you", "my friend"]),
     ("@0:20 [Chorus]\n\n[Verse]\nhey you", ["<20> hey you"]),
+    ("hey you\n@0:20 [Guitar solo]\n\n[Verse]\nmy friend", ["hey you", "my friend"]),       # nobody sings there
+    ("@0:20 [Intro]\nhey you", ["<20> hey you"]),
     ("me@home at 1:20", ["me@home at one twen-ty"]),
 ])
 def test_given_starts(text, expected):
@@ -183,6 +207,11 @@ def test_a_split_keeps_the_punctuation():
 
 def test_lyrics_files(tmp_path):
     path = tmp_path / "lyrics.txt"
-    for raw in ("Träume\n".encode("utf-8-sig"), "Träume\n".encode("utf-8"), "Träume\n".encode("cp1252")):
+    for raw in ("Träume\n".encode("utf-8-sig"), "Träume\n".encode("utf-8"), "Träume\n".encode("cp1252"),
+                b"\xff\xfe" + "Träume\n".encode("utf-16-le"), b"\xfe\xff" + "Träume\n".encode("utf-16-be")):
         path.write_bytes(raw)
         assert read_lyrics_file(str(path)) == "Träume\n"
+    for text, encoding in (("Żółty był mój świat, bądź\n", "cp1250"), ("¿Qué será? La façade à l'œil\n", "cp1252"),
+                           ("10 m² Größe, x³ + y³\n", "cp1252")):
+        path.write_bytes(text.encode(encoding))
+        assert read_lyrics_file(str(path)) == text

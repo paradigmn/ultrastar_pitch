@@ -210,7 +210,7 @@ def create_notes(args, parser: argparse.ArgumentParser, detection_pipeline: Dete
         exit code """
     from .language_check import other_language
     from .lyrics import LyricsError, read_lyrics_file
-    from .timing_pipeline import TimingModelError, TimingPipeline, lyrics_report
+    from .timing_pipeline import TimingModelError, TimingPipeline, lyrics_report, output_problem
 
     audio = args.input
     if not os.path.isfile(audio):
@@ -223,6 +223,9 @@ def create_notes(args, parser: argparse.ArgumentParser, detection_pipeline: Dete
         parser.error("--lyrics needs --language ({0})".format(", ".join(LANGUAGE_NAMES)))
     artist, title = artist_title(args, parser)
     output = args.output or os.path.splitext(audio)[0] + ".txt"
+    problem = output_problem(output, audio, args.lyrics)
+    if problem:                                                         # also with --force
+        sys.exit("error: {0} (-o)".format(problem))
     if os.path.exists(output) and not args.force:
         sys.exit("error: {0} exists, nothing written (--force overwrites it)".format(output))
     pipeline = TimingPipeline(ctc_model=args.ctc_model, vocal_model=args.vocal_model, rmvpe_model=args.rmvpe_model,
@@ -231,7 +234,10 @@ def create_notes(args, parser: argparse.ArgumentParser, detection_pipeline: Dete
     if missing:
         sys.exit("error: the automatic timing needs these models: {0}; download them with: ultrastar-pitch "
                  "--download-models (or set ${1} for the lyrics model)".format(", ".join(missing), CTC_MODEL_ENV_VAR))
-    text = read_lyrics_file(args.lyrics)
+    try:
+        text = read_lyrics_file(args.lyrics)
+    except LyricsError as err:
+        sys.exit("error: {0}".format(err))
     other = other_language(text, args.language)
     if other:
         print("warning: the lyrics look like {0} ({1}), but --language is {2}. Words may get the wrong syllables."
@@ -337,8 +343,8 @@ def run(console: Console):
         "-o",
         "--output",
         default=None,
-        help="name of project output file, the title stays as it is (default=notes_new.txt with \"(new)\" behind the "
-        "title; with --check-only <name>_fixed.txt next to the note file)",
+        help="name of project output file, the title stays as it is (default=notes_new.txt next to the note file, with "
+        "\"(new)\" behind the title; with --check-only <name>_fixed.txt next to the note file)",
     )
     parser.add_argument(
         "--check-only",
@@ -626,8 +632,8 @@ def run(console: Console):
     if folder:
         sys.exit(detect_folder(args, detection_pipeline, console))
     pitches_old, pitches_new = detection_pipeline.transform(
-        args.input, args.output or NEW_FILE_NAME, args.no_postproc, separate_vocals=args.separate,
-        progress=Progress(console.show), mark_title=not args.output
+        args.input, args.output or os.path.join(os.path.dirname(args.input), NEW_FILE_NAME), args.no_postproc,
+        separate_vocals=args.separate, progress=Progress(console.show), mark_title=not args.output
     )
     console.line()
     print("models: {0}, audio: {1}".format(detection_pipeline.last_models, detection_pipeline.last_sources))

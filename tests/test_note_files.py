@@ -146,6 +146,18 @@ def test_file_modes(tmp_path, monkeypatch):
     assert stat.S_IMODE(old.stat().st_mode) == 0o604
 
 
+@posix_only
+def test_a_drive_without_file_modes(tmp_path, monkeypatch):
+    """e.g. a windows partition that is mounted for all users: files can be written there, but their mode stays"""
+    def refused(_path, _mode):
+        raise PermissionError(1, "Operation not permitted")
+    parser = load(tmp_path, HEAD + BODY)
+    monkeypatch.setattr(os, "chmod", refused)
+    parser.save_note_file(str(tmp_path / "new.txt"))
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["new.txt", "notes.txt"]
+    assert (tmp_path / "new.txt").read_bytes() == (tmp_path / "notes.txt").read_bytes()
+
+
 def test_a_failed_write_leaves_the_old_file(tmp_path, monkeypatch):
     parser = load(tmp_path, HEAD + BODY)
     target = tmp_path / "old.txt"
@@ -202,6 +214,32 @@ def test_an_interrupted_save_of_the_vocals_leaves_nothing(tmp_path, monkeypatch,
     assert not parser.has_vocal_audio()
     assert sorted(p.name for p in tmp_path.iterdir()) == ["notes.txt", "song.mp3"]
     assert ("can't save the vocals" in caplog.text) == (error is not KeyboardInterrupt)
+
+
+@pytest.mark.parametrize("failure", ["ffmpeg", "vocals.wav", "vocals.wav.json", None])
+def test_old_vocals_are_never_taken_for_those_of_a_new_audio_file(tmp_path, monkeypatch, failure):
+    """the audio file was replaced, and saving its vocals fails, e.g. because vocals.wav is open in a player (windows)"""
+    (tmp_path / "song.mp3").write_bytes(b"another version")
+    (tmp_path / "vocals.wav").write_bytes(b"old")
+    (tmp_path / "vocals.wav.json").write_text('{"audio": "song.mp3", "size": 5}', encoding="utf-8")
+    parser, replace = load(tmp_path, HEAD + BODY), os.replace
+
+    def ffmpeg(args, _source):
+        if failure == "ffmpeg":
+            raise project_parser.AudioConversionError("stopped")
+        with open(args[-1], "wb") as file:
+            file.write(b"new")
+
+    def move(source, target):
+        if os.path.basename(target) == failure:
+            raise PermissionError(13, "used by another process", target)
+        replace(source, target)
+    monkeypatch.setattr(parser, "_run_ffmpeg", ffmpeg)
+    monkeypatch.setattr(project_parser.os, "replace", move)
+    parser._save_vocals("vocals.f32", str(tmp_path / "song.mp3"), None)
+    assert parser.has_vocal_audio() == (failure is None)
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["notes.txt", "song.mp3", "vocals.wav", "vocals.wav.json"]
+    assert (tmp_path / "vocals.wav").read_bytes() == (b"old" if failure in ("ffmpeg", "vocals.wav") else b"new")
 
 
 def test_nearest_octave():

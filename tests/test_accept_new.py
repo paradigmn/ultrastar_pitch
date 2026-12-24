@@ -194,6 +194,18 @@ def test_an_unreadable_new_file_replaces_nothing(tmp_path):
     assert content(tmp_path) == before
 
 
+def test_an_unreadable_file_next_to_a_song(tmp_path):
+    """no new file can come from it, so it is not in the way"""
+    put(tmp_path, x__txt=OLD, y__txt=song("c"), notes_new__txt=NEW)
+    (tmp_path / "info.txt").write_bytes("about this song".encode("utf-16"))
+    for path in (tmp_path, tmp_path / "notes_new.txt", tmp_path / "x.txt"):
+        assert names(find_new_files(str(path)), tmp_path) == {"notes_new.txt": ("x.txt", "")}
+    os.remove(tmp_path / "x.txt")
+    assert "artist or title" in find_new_files(str(tmp_path))[0].problem
+    os.remove(tmp_path / "y.txt")
+    assert "info.txt' is not an utf-8 text file" in find_new_files(str(tmp_path))[0].problem
+
+
 def test_a_note_file_that_is_gone(tmp_path):
     """an earlier backup does not take its place"""
     put(tmp_path, x__txt=OLD, x_old__txt__bak="an earlier one")

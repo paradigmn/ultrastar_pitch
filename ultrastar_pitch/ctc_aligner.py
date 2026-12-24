@@ -373,28 +373,38 @@ def close_line_gaps(sylls: List[dict], times: List[Tuple[float, float]], max_gap
         files have such gaps in 0.05 % of the in-line gaps); otherwise the smaller side of the line (usually one
         syllable that CTC pulled across a pause) moves next to the other side, with syllables of at most 0.25 s and
         50 ms gaps; only a side of at most max_move syllables moves (lyrics from the web often hold two sung phrases
-        in one line, with a real pause between two long sides) """
+        in one line, with a real pause between two long sides). A syllable with a given start never moves, and a pause
+        in front of it is real """
     times = list(times)
     lines: Dict[int, List[int]] = {}
     for i, s in enumerate(sylls):
         lines.setdefault(s["line"], []).append(i)
+
+    def move_before(head: List[int], start: float) -> None:
+        t = start - 0.05
+        for i in reversed(head):
+            d = min(max(times[i][1] - times[i][0], 0.08), 0.25)
+            times[i] = (t - d, t)
+            t -= d + 0.05
+
     for idx in lines.values():
-        if any("start" in sylls[i] for i in idx):       # given by the user, who knows about the pause
-            continue
+        given = {i for i in idx if "start" in sylls[i]}
+        if given:                       # syllables without letters at the begin have no place of their own (align)
+            n = next((k for k, i in enumerate(idx) if times[i][1] > times[i][0]), 0)
+            if times[idx[n]][0] - times[idx[0]][0] > 0.13 * n:
+                move_before(idx[:n], times[idx[n]][0])
         for _ in range(5):
-            gaps = [(times[idx[k + 1]][0] - times[idx[k]][1], k) for k in range(len(idx) - 1)]
-            big = [(g, k) for g, k in gaps if g > max_gap_s and
-                   (max_move <= 0 or min(k + 1, len(idx) - k - 1) <= max_move)]
+            big = []
+            for k in range(len(idx) - 1):
+                gap, side = times[idx[k + 1]][0] - times[idx[k]][1], min(idx[:k + 1], idx[k + 1:], key=len)
+                if gap > max_gap_s and (max_move <= 0 or len(side) <= max_move) and not given & {idx[k + 1], *side}:
+                    big.append((gap, k))
             if not big:
                 break
-            g, k = max(big)
+            _, k = max(big)
             head, tail = idx[:k + 1], idx[k + 1:]
             if len(head) <= len(tail):                  # move the head right before the tail
-                t = times[tail[0]][0] - 0.05
-                for i in reversed(head):
-                    d = min(max(times[i][1] - times[i][0], 0.08), 0.25)
-                    times[i] = (t - d, t)
-                    t -= d + 0.05
+                move_before(head, times[tail[0]][0])
             else:                                       # move the tail right after the head
                 t = times[head[-1]][1] + 0.05
                 for i in tail:

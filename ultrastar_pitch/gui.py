@@ -293,9 +293,10 @@ class Gui(tk.Frame):
 
     def busy(self, window: Optional[tk.Misc] = None) -> bool:
         """ True and a message in the window while a job runs, also that of the lyrics dialog: one at a time """
-        if self.job is not None:
-            messagebox.showinfo("busy", "wait until the running job is finished", parent=window or self.root)
-        return self.job is not None
+        if self.job is None:
+            return False
+        messagebox.showinfo("busy", "wait until the running job is finished", parent=window or self.root)
+        return True                             # also if the job has ended while the message was open
 
     def cancel(self):
         """ callback for the cancel button """
@@ -415,6 +416,9 @@ class Gui(tk.Frame):
         todo = self._choose_songs(songs)
         if not todo:
             self.done_lbl.configure(text="nothing to do")
+            return
+        if self.busy():                         # on windows a question blocks only its own window, not the lyrics dialog
+            self.done_lbl.configure(text="not started")
             return
         results = []  # type: List[SongResult]
 
@@ -752,8 +756,8 @@ class LyricsDialog(tk.Toplevel):
 
     def create(self):
         """ callback for the create button: checks the input, then the timing in a worker thread """
-        from .lyrics import read_lyrics_file
-        from .timing_pipeline import TimingPipeline
+        from .lyrics import LyricsError, read_lyrics_file
+        from .timing_pipeline import TimingPipeline, output_problem
 
         if self.gui.busy(self):
             return
@@ -768,8 +772,20 @@ class LyricsDialog(tk.Toplevel):
             messagebox.showerror("error", "enter artist and title", parent=self)
             return
         output = values["output"] or os.path.splitext(values["audio"])[0] + ".txt"
+        problem = output_problem(output, values["audio"], values["lyrics"])
+        if problem:
+            messagebox.showerror("error", problem, parent=self)
+            return
         if os.path.exists(output) and not messagebox.askyesno(
                 "overwrite?", "{0} exists. Overwrite it?".format(output), parent=self):
+            return
+        try:
+            text = read_lyrics_file(values["lyrics"])
+        except LyricsError as err:
+            messagebox.showerror("error", str(err), parent=self)
+            return
+        language = self._ask_for_language(text)     # here, because the worker thread must not read the widgets
+        if language is None or self.gui.busy(self):     # the main window can start a job during the questions (windows)
             return
         self.gui.apply_settings()
         pipe = self.gui.detection_pipeline
@@ -779,10 +795,6 @@ class LyricsDialog(tk.Toplevel):
         if missing:
             messagebox.showerror("models missing", "the automatic timing needs these models: {0}\n\nUse "
                                  "\"Download models\" in the main window.".format(", ".join(missing)), parent=self)
-            return
-        text = read_lyrics_file(values["lyrics"])
-        language = self._ask_for_language(text)     # here, because the worker thread must not read the widgets
-        if language is None:
             return
         postproc = self.gui.postproc_chk_state.get()
         self.create_btn.configure(state=tk.DISABLED)

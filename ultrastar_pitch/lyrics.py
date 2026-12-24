@@ -52,8 +52,9 @@ _OTHER_PARTS = r"intro|outro|interlude|instrumental|solo|break|coda|vorspiel|zwi
 _PART_RE = re.compile(
     r"(?:(?:repeat|wdh\.?)\s+)?(?:(?P<before>\d{1,2})\s?\.\s?)?(?P<name>" + _REPEATED_PARTS + "|" + _VERSES + "|" +
     _OTHER_PARTS + r")(?:\s*(?P<after>\d{1,2}|\s[ivx]{1,4}))?(?:\s+(?:repeat|wdh\.?|wiederholen|wiederholung))?", re.I)
-# these could also be a sung line ("Break"): only with brackets, a colon or a number
+# these could also be a sung line ("Break", in Portuguese "outro" is "another"): only with brackets, a colon or a number
 _UNCLEAR_PARTS = ("ref", "hook", "solo", "break", "coda")
+_UNCLEAR_IN = {"pt": ("outro",)}
 # other labels only in square brackets, where some texts also have sung background vocals: the tags of an LRC file and
 # up to three words with a clear name ("[Guitar solo]")
 _TAG_RE = re.compile(r"(?:ti|ar|al|au|by|la|re|ve|id|length|offset|tool|encoding|#)\s*:.*", re.I)
@@ -102,7 +103,7 @@ def _take_count(line: str, patterns: Sequence) -> Tuple[str, int]:
     return line, 1
 
 
-def _label(line: str) -> Optional[Tuple[str, int]]:
+def _label(line: str, language: str) -> Optional[Tuple[str, int]]:
     """ (name of the part of the song, how often it is sung) if the line is only a label: "[Chorus: singer] x2" ->
         ("chorus", 2); the name is "" for parts without singing, tags and other labels; else None """
     text, count = _take_count(line, _LABEL_COUNTS)
@@ -121,7 +122,7 @@ def _label(line: str) -> Optional[Tuple[str, int]]:
         return ("", 1) if square and len(text.split()) <= 3 and _CLEAR_PARTS_RE.search(text) else None
     name = re.sub(r"[\W_]", "", part.group("name").lower())
     number = (part.group("before") or part.group("after") or "").strip().lower()
-    if name in _UNCLEAR_PARTS and not (match or number):
+    if name in _UNCLEAR_PARTS + _UNCLEAR_IN.get(language, ()) and not (match or number):
         return None
     if re.fullmatch(_OTHER_PARTS, name):
         return "", 1
@@ -141,7 +142,7 @@ def clean_lyrics(text: str, language: str = "en") -> CleanLyrics:
     # (kind, text, count, start), kind: label, line, count or empty, start: "@1:23" in front of it
     items = []
     start = ""
-    for raw in text.splitlines():
+    for raw in unicodedata.normalize("NFC", text).splitlines():
         line = _TIME_STAMP_RE.sub("", raw).strip()
         if language in _BIS:
             line = _BIS_RE.sub("(x2)", line)
@@ -150,14 +151,14 @@ def clean_lyrics(text: str, language: str = "en") -> CleanLyrics:
             start, line = match.group(0), line[match.end():].strip()
             if not line:
                 continue                                # the start of the next line
-        label = _label(line)
+        label = _label(line, language)
         if label is not None:
             items.append(("label",) + label + (start,))
             start = ""
             continue
         match = _PART_AND_LINE_RE.fullmatch(line)
         if match:
-            items.append(("label",) + (_label(match.group("part") + ":") or ("", 1)) + ("",))
+            items.append(("label",) + (_label(match.group("part") + ":", language) or ("", 1)) + ("",))
             line = match.group("line")
         line, count = _take_count(line, _LINE_COUNTS)
         line = re.sub(r"\s+([.,;:!?…]+)(?=\s|$)", r"\1", line)      # "wait ..." -> "wait..."
@@ -185,6 +186,8 @@ def clean_lyrics(text: str, language: str = "en") -> CleanLyrics:
     k, start = 0, ""
     while k < len(items):
         kind, name, count, begin = items[k]
+        if kind == "label" and k + 1 < len(items) and items[k + 1][0] == "count":       # "[Chorus]", below it "(x2)"
+            count = max(count, items[k + 1][2])
         lines, after = block(k + (kind != "line"))      # a text belongs to the label directly above it
         k = max(after, k + 1)
         base = re.fullmatch(r"(?:" + _VERSES + r")(.*)", name) if kind == "label" else None
@@ -203,8 +206,8 @@ def clean_lyrics(text: str, language: str = "en") -> CleanLyrics:
             following = block(below)[0]
             if known and not (following and letters(following[0]) == letters(known[0])):
                 new = known * count                     # else its text follows after an empty line
-        if kind == "label" and begin:                   # "@1:23 [Chorus]": its first line starts there
-            start = begin
+        if kind == "label" and begin and (name or lines):       # "@1:23 [Chorus]": its first line starts there, but
+            start = begin                                       # nobody sings in "@1:23 [Guitar solo]"
         if start and new:
             new, start = [start + " " + new[0]] + new[1:], ""
         out += new
@@ -280,37 +283,44 @@ def de_year(n: int) -> str:
 def expand_numbers(line: str, language: str) -> str:
     """ digits in English / German lyrics as words, so that the CTC model (letters only) can align them and every
         syllable gets a note: thousands separators, English ordinals (1st, 22nd), percent, decimals, years
-        (1100 - 1999 and in English 2010 - 2099), a leading zero digit by digit; digits inside words (v1, 4ever) and
-        other languages stay """
+        (1100 - 1999 and in English 2010 - 2099, without a separator), a leading zero digit by digit; digits inside
+        words (v1, 4ever) and other languages stay """
     if language not in ("en", "de") or not any(c.isdigit() for c in line):
         return line
     en = language == "en"
-    num, year = (en_number, en_year) if en else (de_number, de_year)
+    num, year, ones = (en_number, en_year, EN_ONES) if en else (de_number, de_year, DE_ONES)
+    sep, point = (",", r"\.") if en else (".", ",")
+    mark = "\0"                                         # in front of a number that had separators ("1,250")
 
     def cardinal(digits: str) -> str:
+        marked, digits = digits.startswith(mark), digits.lstrip(mark)
         if len(digits) > 1 and digits.startswith("0"):
-            return " ".join((EN_ONES if en else DE_ONES)[int(d)] for d in digits)
+            return " ".join(ones[int(d)] for d in digits)
         n = int(digits)
-        if len(digits) == 4 and (1100 <= n <= 1999 or (en and 2010 <= n <= 2099)):
+        if not marked and len(digits) == 4 and (1100 <= n <= 1999 or (en and 2010 <= n <= 2099)):
             return year(n)
         return num(n)
 
-    sep = "," if en else "."
-    t = re.sub(r"(?<![\w.,])(\d{1,3}(?:" + re.escape(sep) + r"\d{3})+)(?![\d])",
-               lambda m: num(int(m.group(1).replace(sep, ""))), line)
-    t = re.sub(r"(?<=\d)[/:\-](?=\d)", " ", t)                    # 24/7, 9:30, 9-5
+    def decimal(m) -> str:
+        """ a number and perhaps its decimals (the first two groups of the match) """
+        return cardinal(m.group(1)) + ((" point " if en else " Komma ") + " ".join(ones[int(d)] for d in m.group(2))
+                                       if m.group(2) else "")
+
+    number = r"(?<![A-Za-z\d])(" + mark + r"?\d+)"
+    t = re.sub(r"(?<![\w.,])\d{1,3}(?:" + re.escape(sep) + r"\d{3})+(?!\d)",
+               lambda m: mark + m.group(0).replace(sep, ""), line)
+    t = re.sub(r"(?<=\d)[/:\-](?=" + mark + r"?\d)", " ", t)       # 24/7, 9:30, 9-5
     if en:
-        t = re.sub(r"(?<![A-Za-z\d])(\d+)(st|nd|rd|th)\b", lambda m: en_ordinal(int(m.group(1))), t, flags=re.I)
-    t = re.sub(r"(?<![A-Za-z\d])(\d+)\s?%", lambda m: cardinal(m.group(1)) + (" percent" if en else " Prozent"), t)
-    dec = r"(?<![A-Za-z\d])(\d+)" + (r"\." if en else ",") + r"(\d+)(?![A-Za-z\d])"
-    t = re.sub(dec, lambda m: cardinal(m.group(1)) + (" point " if en else " Komma ") +
-               " ".join((EN_ONES if en else DE_ONES)[int(d)] for d in m.group(2)), t)
+        t = re.sub(number + r"(?:st|nd|rd|th)\b", lambda m: en_ordinal(int(m.group(1).lstrip(mark))), t, flags=re.I)
+    t = re.sub(number + "(?:" + point + r"(\d+))?\s?%", lambda m: decimal(m) + (" percent" if en else " Prozent"), t)
+    t = re.sub(number + point + r"(\d+)(?![A-Za-z\d])", decimal, t)
 
     def plain(m) -> str:
         if not en and m.group(1) == "1" and re.match(r"\s+[^\W\d_]", m.string[m.end():]):
             return "ein"                                # "1 Mann": ein / eine / einen, "ein" is the closest
         return cardinal(m.group(1))
-    t = re.sub(r"(?<![A-Za-z\d])(\d+)(?![A-Za-z\d])", plain, t)
+    t = re.sub(number + r"(?![A-Za-z\d])", plain, t)
+    t = re.sub(mark + r"(\d+)", lambda m: num(int(m.group(1))), t)      # "1,000s"
     return re.sub(r"\s+", " ", t).strip()
 
 
@@ -348,13 +358,20 @@ def dict_split(word: str, split: str) -> List[str]:
 
 
 def read_lyrics_file(path: str) -> str:
-    """ text of a lyrics file: UTF-8 (with or without byte order mark), else Windows-1252 """
-    with open(path, "rb") as file:
-        raw = file.read()
+    """ text of a lyrics file: UTF-8 (with or without byte order mark), UTF-16 with it ("Unicode" in Notepad), else
+        Windows-1252 or, in Polish, 1250. LyricsError if it cannot be opened """
+    try:
+        with open(path, "rb") as file:
+            raw = file.read()
+    except OSError as err:
+        raise LyricsError("can't read the lyrics: {0}".format(err)) from err
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return raw.decode("utf-16", errors="replace")
     try:
         return raw.decode("utf-8-sig")
     except UnicodeDecodeError:
-        return raw.decode("cp1252", errors="replace")
+        polish = re.search(rb"[\xb3\xb9][a-z]", raw)    # "ł" and "ą", in Windows-1252 "³" and "¹": no letter follows them
+        return raw.decode("cp1250" if polish else "cp1252", errors="replace")
 
 
 def latin(char: str) -> bool:
@@ -403,7 +420,7 @@ def syllables(text: str, language: str, mode: str = "dict", numbers: bool = True
 
     out: List[dict] = []
     li, start, last = 0, None, -1.0
-    for line in text.splitlines():
+    for line in unicodedata.normalize("NFC", text).splitlines():        # "e" and an accent -> "é", a letter
         pieces, size = _START_RE.split(line), len(out)          # text, minutes, seconds, text, minutes, ...
         for k in range(0, len(pieces), 3):
             if k:

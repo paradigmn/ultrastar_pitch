@@ -133,6 +133,16 @@ def lyrics_report(result: TimingResult, limit: int = 0) -> List[str]:
     return out
 
 
+def output_problem(output: str, audio_path: str, lyrics_path: str) -> Optional[str]:
+    """ why the note file must not be written there: it would replace the lyrics (often named like the song, and so is the
+        note file) or the audio file """
+    for kind, path in (("lyrics", lyrics_path), ("audio", audio_path)):
+        if os.path.exists(output) and os.path.samefile(output, path):
+            return "the note file would replace the {0} file {1}: rename that file or choose another output".format(
+                kind, path)
+    return None
+
+
 def default_ctc_path() -> Optional[str]:
     """ path of the CTC model ($ULTRASTAR_PITCH_CTC_MODEL, executable folder, user data folder, models/ next to
         the sources) or None """

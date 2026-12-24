@@ -105,12 +105,30 @@ def test_a_syllable_torn_off_its_line_moves_back():
     times = [(1.0, 1.2), (5.0, 5.2), (5.3, 5.5), (9.0, 9.3)]
     closed = close_line_gaps(sylls, times)
     assert closed[0] == pytest.approx((4.75, 4.95)) and closed[1:] == times[1:]
-    # not if the user gave the start: then the pause is real
+    # not if the user gave a start on one of its sides: then the pause is real
     assert close_line_gaps([dict(sylls[0], start=1.0)] + sylls[1:], times) == times
+    assert close_line_gaps([sylls[0], dict(sylls[1], start=5.0)] + sylls[2:], times) == times
     # two syllables on each side: a real pause inside the line stays
     sylls = [{"line": 0}] * 4
     times = [(1.0, 1.2), (1.3, 1.5), (5.0, 5.2), (5.3, 5.5)]
     assert close_line_gaps(sylls, times) == times
+
+
+def test_a_given_start_says_nothing_about_later_pauses():
+    """the last syllable is torn off: it stays there only if its own start is given"""
+    sylls, times = [{"line": 0}] * 3, [(1.0, 1.2), (1.3, 1.5), (4.0, 4.2)]
+    for given in range(3):
+        closed = close_line_gaps([dict(s, start=times[i][0]) if i == given else s for i, s in enumerate(sylls)], times)
+        assert closed[:2] == times[:2] and closed[2] == pytest.approx((4.0, 4.2) if given == 2 else (1.55, 1.75))
+
+
+@pytest.mark.parametrize("before", [2.0, 9.5])
+def test_a_given_start_in_front_of_a_word_without_letters(before):
+    """"@0:10 20 a-ños": align puts "20" directly after the line before, but it belongs to the next syllable"""
+    sylls = [{"line": 0}, {"line": 1, "start": 10.0}, {"line": 1}, {"line": 1}]
+    times = [(before - 0.2, before), (before, before), (10.1, 10.3), (10.4, 10.6)]
+    closed = close_line_gaps(sylls, times)
+    assert closed[1] == pytest.approx((9.97, 10.05)) and [closed[0]] + closed[2:] == [times[0]] + times[2:]
 
 
 def local_emission(audio):

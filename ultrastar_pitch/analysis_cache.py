@@ -11,14 +11,13 @@ with corrected lyrics takes seconds instead of minutes. One file per song (the s
 networks, about 30 MB for four minutes) in cache_dir, the KEEP_SONGS songs used last stay there.
 """
 
+import contextlib
 import hashlib
 import logging
 import os
 import sys
 import tempfile
 import time
-import zipfile
-import zlib
 from typing import Dict, Optional, Sequence
 
 import numpy as np
@@ -69,11 +68,12 @@ def load(key: str) -> Optional[Dict[str, np.ndarray]]:
     try:
         with np.load(path, allow_pickle=False) as file:
             arrays = {name: file[name] for name in file.files}
-        os.utime(path)                                  # used just now
-        return arrays
-    except (OSError, ValueError, EOFError, KeyError, zipfile.BadZipFile, zlib.error) as err:
+    except Exception as err:                            # numpy, zipfile and zlib have many different ones for damages
         logger.warning("the kept analysis %s cannot be read, computing it again (%s)", path, err)
         return None
+    with contextlib.suppress(OSError):
+        os.utime(path)                                  # used just now
+    return arrays
 
 
 def save(key: str, arrays: Dict[str, np.ndarray]) -> None:

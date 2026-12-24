@@ -66,14 +66,16 @@ _UMASK = _read_umask() if os.name == "posix" else 0
 
 def set_output_mode(tmp_path: str, target: str) -> None:
     """ give a temporary file of tempfile.mkstemp (mode 0600) the mode its target should get before os.replace: the
-        mode of the file it replaces, else the mode of a new file (0666 minus the umask). Nothing on windows """
+        mode of the file it replaces, else the mode of a new file (0666 minus the umask). Nothing on windows, and on a
+        drive that does not allow it (e.g. a windows partition mounted for all users) the file is good without it """
     if os.name != "posix":
         return
     try:
         mode = stat.S_IMODE(os.stat(target).st_mode)
     except OSError:
         mode = 0o666 & ~_UMASK
-    os.chmod(tmp_path, mode)
+    with contextlib.suppress(OSError):
+        os.chmod(tmp_path, mode)
 
 
 # --------------------------------------------------------------------------- #
@@ -792,19 +794,22 @@ class ProjectParser:
                         target = "vocals_{0}.wav".format(stem.lower())
                 dest = os.path.join(self.proj_dir, names.get(target, target))
                 try:
-                    # the json first: a vocals file without its json would be trusted for any audio of the folder
                     with open(dest + ".json.tmp", "w", encoding="utf-8") as file:
                         json.dump({"audio": os.path.basename(audio_path), "size": os.path.getsize(audio_path),
                                    "separator": getattr(separator, "model_name", ""),
                                    "sample_rate": self.vocals_sample_rate}, file)
-                    os.replace(dest + ".json.tmp", dest + ".json")
                     self._run_ffmpeg(
                         ["-f", "f32le", "-ac", "2", "-ar", str(VocalSeparator.SAMPLE_RATE), "-i", raw_path, "-vn",
                          "-ac", "1", "-ar", str(self.vocals_sample_rate), "-acodec", "pcm_s16le", "-f", "wav",
                          dest + ".tmp"],
                         audio_path,
                     )
-                    os.replace(dest + ".tmp", dest)  # atomic: no other process ever sees a half written file
+                    # atomic: no other process ever sees a half written file. The json first: a vocals file without its json
+                    # would be trusted for any audio of the folder. But outdated vocals are replaced before their json,
+                    # which would make them look like the new ones
+                    outdated = os.path.isfile(dest)
+                    for ending in ("", ".json") if outdated else (".json", ""):
+                        os.replace(dest + ending + ".tmp", dest + ending)
                 finally:                             # after an error or Ctrl+C, also a json without its vocals
                     leftovers = [dest + ".tmp", dest + ".json.tmp"] + [dest + ".json"] * (not os.path.isfile(dest))
                     for leftover in leftovers:

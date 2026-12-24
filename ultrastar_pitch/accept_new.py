@@ -42,12 +42,20 @@ def _belongs(new: Dict[str, object], old: Dict[str, object]) -> bool:
 
 def _check(path: str, songs: List[str], force: bool) -> NewFile:
     """ which of these note files does the new file belong to, and can it take its place? """
+    only = songs[0] if len(songs) == 1 else ""
     try:
         header = ProjectParser.read_header(path)
-        olds = [song for song in songs if _belongs(header, ProjectParser.read_header(song))]
     except ProjectParserError as err:
-        return NewFile(path, songs[0] if len(songs) == 1 else "", str(err))
-    old = olds[0] if len(olds) == 1 else songs[0] if len(songs) == 1 else ""
+        return NewFile(path, only, str(err))
+    olds = []
+    for song in songs:
+        try:
+            if _belongs(header, ProjectParser.read_header(song)):
+                olds.append(song)
+        except ProjectParserError as err:       # no new file can come from it, so it is not in the way of the others
+            if only:
+                return NewFile(path, only, str(err))
+    old = olds[0] if len(olds) == 1 else only
     late = len(olds) == 1 and os.path.getmtime(old) > os.path.getmtime(path)
     problem = ""
     if not olds:

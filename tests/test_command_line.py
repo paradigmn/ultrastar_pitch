@@ -129,6 +129,26 @@ def test_lyrics(run, song, tmp_path):
     assert code == 0 and song[1]["artist"] == "Other" and read(tmp_path / "Test Artist - Test Song.txt") == "new"
 
 
+@pytest.mark.parametrize("args, name", [([], "Test Artist - Test Song.txt"), (["-o", "lyrics.txt"], "lyrics.txt"),
+                                        (["-o", ARGS[0]], ARGS[0])])
+def test_the_note_file_never_replaces_the_lyrics_or_the_audio(run, song, tmp_path, args, name):
+    """also not with --force, which the program recommends for corrected lyrics"""
+    lyrics = "lyrics.txt" if args else name                 # named like the song: the default name of the note file
+    write(tmp_path / lyrics, "mine")
+    before = (tmp_path / name).read_bytes()
+    code, out = run(ARGS[0], "--lyrics", lyrics, "--language", "de", "--force", *args)
+    assert code == 1 and "would replace the " + ("audio" if name == ARGS[0] else "lyrics") + " file" in out
+    assert (tmp_path / name).read_bytes() == before and not song
+
+
+def test_lyrics_that_cannot_be_opened(run, song, monkeypatch):
+    def fail(path, *_args):
+        raise PermissionError(13, "Permission denied", path)
+    monkeypatch.setattr("ultrastar_pitch.lyrics.open", fail, raising=False)
+    code, out = run(*ARGS)
+    assert code == 1 and "error: can't read the lyrics" in out and "Traceback" not in out and not song
+
+
 @pytest.mark.parametrize("flags, exact, wildcard", [
     ([], False, True), (["--exact-lyrics"], True, True), (["--no-wildcard"], True, False)])
 def test_how_the_lyrics_are_matched(run, song, flags, exact, wildcard):
@@ -285,6 +305,15 @@ def test_folder(run, songs, tmp_path):
     assert code == 0 and songs == [] and "written" not in out
     code, out = run("songs", "--force")
     assert code == 0 and [c[0] for c in songs] == ["A", "B", "C"] and "already" not in out
+
+
+def test_the_new_file_of_a_song_is_next_to_it(run, songs, tmp_path):
+    """also if the command is started in another folder: --accept-new and the window look for it there"""
+    folder = tmp_path / "songs" / "A"
+    code, out = run(os.path.join("songs", "A", "A.txt"))
+    assert code == 0 and songs == [("A", True, False)] and read(folder / "notes_new.txt") == "new A"
+    code, out = run(os.path.join("songs", "A", "A.txt"), "-o", "mine.txt")
+    assert code == 0 and read(tmp_path / "mine.txt") == "new A" and not (tmp_path / "notes_new.txt").exists()
 
 
 @pytest.fixture
