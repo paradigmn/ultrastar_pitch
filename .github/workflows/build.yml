@@ -6,6 +6,8 @@
 # is the audio-only build of .github/scripts/build_ffmpeg_audio.sh.
 # The AppImage is built on AlmaLinux 8 (glibc 2.28, the floor of the onnxruntime wheel), so it runs on Linux systems
 # with glibc 2.28 or newer.
+# Both programs have to compute a part of two freely licensed songs (.github/scripts/check_song.py). The songs and the
+# large models are downloaded for that and are not part of the binaries.
 
 name: Build binaries
 
@@ -123,6 +125,11 @@ jobs:
             --ffmpeg ffmpeg/bin/ffmpeg.exe --onnxruntime "$ORT_VERSION"
       - name: Start the binary (--help, no window)
         run: timeout 300 dist/ultrastar_pitch.exe --help
+      - name: Compute two songs with the binary
+        timeout-minutes: 30
+        run: |
+          uv run --no-sync python .github/scripts/check_song.py --ffmpeg ffmpeg/bin/ffmpeg.exe --work song-check \
+            dist/ultrastar_pitch.exe
       - name: Checksum
         run: |
           cd dist
@@ -209,6 +216,11 @@ jobs:
         run: bash .github/scripts/build_appimage.sh dist/ultrastar_pitch dist/ultrastar_pitch-x86_64.AppImage
       - name: Start the AppImage (--help, no window; without FUSE in the container)
         run: timeout 300 dist/ultrastar_pitch-x86_64.AppImage --appimage-extract-and-run --help
+      - name: Compute two songs with the AppImage
+        timeout-minutes: 30
+        run: |
+          uv run --no-sync python .github/scripts/check_song.py --ffmpeg ffmpeg/bin/ffmpeg --work song-check \
+            dist/ultrastar_pitch-x86_64.AppImage --appimage-extract-and-run
       - name: Checksum
         run: |
           cd dist

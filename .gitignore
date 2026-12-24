@@ -4,13 +4,15 @@ __pycache__/
 *.egg-info/
 build/
 dist/
-# ffmpeg for a local build of the binaries (setup.spec), the output of .github/scripts/build_ffmpeg_audio.sh and the
-# AppImage of .github/scripts/build_appimage.sh
+# ffmpeg for a local build of the binaries (setup.spec), and the output of the scripts in .github/scripts:
+# build_ffmpeg_audio.sh, check_song.py and build_appimage.sh
 ffmpeg/
 ffmpeg-audio/
+song-check/
 *.AppImage
 # local data, large models and measurement results (not part of the repository)
 songs/
+songs_holdout/
 models/
 .venv-export/
 dev/results/
