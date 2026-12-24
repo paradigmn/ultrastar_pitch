@@ -97,6 +97,45 @@ and only these two of its dictionaries, unmodified and with their license texts 
   `README_hyph_de.txt` in the dictionaries folder of the pyphen package.
 - Source code: https://pypi.org/project/pyphen/ (the version is listed by `pip show pyphen`).
 
+## RMVPE pitch model (models pre-releases only)
+
+Source: https://huggingface.co/Scicom-intl/rmvpe-onnx (revision df25b8a1296f183d0bd8ddabeb616f0dcbf26d54)
+
+`rmvpe.onnx`, published in the pre-release `models-v1`, is an unchanged copy of the file from there: the ONNX
+conversion by Scicom of the RMVPE weights of the RVC project (Retrieval-based Voice Conversion, `rmvpe.pt`). The
+application downloads it with `--download-models`; the repository, the Python package and the binaries do not
+contain it.
+
+- License of the file: MIT License, Copyright (c) 2023 liujing04, Copyright (c) 2023 源文雨, Copyright (c) 2023 Ftps.
+  The permission notice and the disclaimer are, word for word, those of the MIT License printed under
+  ultrastar-scripts above.
+- The original RMVPE (https://github.com/Dream-High/RMVPE; "RMVPE: A Robust Model for Vocal Pitch Estimation in
+  Polyphonic Music", https://arxiv.org/abs/2306.15412): Apache License 2.0
+  (https://www.apache.org/licenses/LICENSE-2.0).
+
+## Demucs vocal separation model (models pre-releases only)
+
+Source: https://github.com/adefossez/demucs (before: https://github.com/facebookresearch/demucs)
+
+The vocal separation models (`htdemucs_vocals_nostft_2026_12_15.onnx` in the pre-release `models-v3`,
+`htdemucs_vocals.onnx` and `htdemucs_vocals_fp16.onnx` in `models-v1`) are ONNX conversions of the vocals model of
+the pretrained `htdemucs_ft` (Hybrid Transformer Demucs), made with `dev/export_demucs_vocals.py`; the values of the
+weights are not changed. The application downloads the first one with `--download-models`; the repository, the
+Python package and the binaries do not contain them. The option `-s` and the automatic timing need the model, the
+pitch detection works without it.
+
+- The code of Demucs is available under the MIT License, Copyright (c) Meta Platforms, Inc. and affiliates.
+- **The weights are not covered by this license, and there is no other one that allows their use for every
+  purpose.** The author of Demucs writes: "The model weights are not covered by the MIT license, and are provided
+  only for scientific purposes." (https://github.com/facebookresearch/demucs/issues/327#issuecomment-1134828611, 23
+  May 2022), and in the README of Demucs: "The license of the weights is not clear: MusDB contains some data that
+  were only usable for research purpose. I sadly cannot help granting a license, both coming from Meta custom data,
+  or from the original MusDB data."
+  (https://github.com/adefossez/demucs/blob/829d21890023800713e5dd231c67e43ecc06069b/README.md#license)
+- The converted files are published at the responsibility of the maintainer of ultrastar_pitch, without any
+  warranty. All rights remain with the rights holders. Whether and how you may use the files, in particular
+  commercially, is your own responsibility.
+
 ## CTC model for the lyrics alignment (models pre-releases only)
 
 The CTC acoustic model of the automatic timing (`ctc_lyrics_2026_12_14.onnx` with the sidecar

@@ -9,3 +9,4 @@ include ultrastar_pitch/binaries/cuenet_kinds_2026_11_28.onnx
 include ultrastar_pitch/binaries/onset_reranker_2026_12_13.npz
 include ultrastar_pitch/binaries/syllable_dict.json
 include THIRD_PARTY_NOTICES.md
+prune tests

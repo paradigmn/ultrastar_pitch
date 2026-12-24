@@ -67,8 +67,14 @@ in a `models/` folder next to the sources; the path can also be given with `--rm
   the vocals are isolated first (slow: about 25 s per minute of audio on a cpu with 8 threads, seconds on a gpu)
   and saved as `vocals.wav` next to the note file, so it is only done once. Both models then run on the mix and on
   the vocals and the votes are combined: another +0.8 points (83.8 % -> 84.6 % on 197 songs with the models of version
-  2.0.0; numbers of this version under accuracy). An existing `vocals.wav` or a `#VOCALS`
-  header (e.g. from [spleeter](https://github.com/deezer/spleeter)) is used automatically.
+  2.0.0; newer numbers under accuracy). An existing `vocals.wav` or a `#VOCALS`
+  header (e.g. from [spleeter](https://github.com/deezer/spleeter)) is used automatically.  
+  License: the weights are those of [Demucs](https://github.com/adefossez/demucs) (`htdemucs_ft`). They are not covered
+  by the MIT license of its code; their author provides them
+  [only for scientific purposes](https://github.com/facebookresearch/demucs/issues/327#issuecomment-1134828611). Check
+  whether you may use the file, above all commercially (details in
+  [THIRD_PARTY_NOTICES.md](https://github.com/paradigmn/ultrastar_pitch/blob/master/THIRD_PARTY_NOTICES.md)). The pitch
+  detection works without it, `-s` and the automatic timing need it.
 * **ctc_lyrics_2026_12_14.onnx** with `ctc_lyrics_2026_12_14.onnx.json` (189 MB, MIT, models-v3): the lyrics
   alignment model of the automatic timing (below), a [wav2vec 2.0](https://huggingface.co/facebook/wav2vec2-base)
   model fine-tuned for sung lyrics (English, German and other languages in Latin letters).
@@ -105,8 +111,9 @@ Lyrics from the web work as they are, although they rarely match the recording l
 * singing that is not in the lyrics (ad-libs) gets no notes, and the lines around it stay in their place
 
 The program lists the lines it left out or added with their times, so that they can be checked. If the lyrics are
-complete, `--exact-lyrics` (gui: "Lyrics are exact") is slightly better: every line is used once and in this order,
-exactly as it is written. `--no-wildcard` also expects all singing to be in the lyrics, like version 2.1.0.
+complete and nothing may be left out or added, `--exact-lyrics` (gui: "Lyrics are exact") uses every line once and in
+this order, exactly as it is written; the times are about as good. `--no-wildcard` also expects all singing to be in the
+lyrics, like version 2.1.0.
 
 The program also lists the lines that may be in the wrong place, about two per song. If one of them is, write the right
 time in front of it in the lyrics and run the program again with `--force` (gui: "Create" once more):
@@ -148,15 +155,15 @@ rules find the number of syllables of the note files for 91 to 98 % of the words
 files follow two customs there ("hon-tou" and "ho-n-to-u"); this was measured on 357 songs whose words were not looked
 at while the rules were written.
 
-The wildcard and the search for repeats are newer. They were measured on validation songs, on which their settings were
-chosen as well, so expect a little less on other songs:
+The wildcard and the search for repeats are new in version 2.2.0. They were measured on validation songs, on which their
+settings were chosen as well, so the gain may be a little smaller on other songs:
 
-| lyrics | measure | 2.1.0 | now |
+| lyrics | measure | 2.1.0 | 2.2.0 |
 |---|---|---|---|
-| from the web (188 songs) | words more than half a second off | 3.1 % | 1.2 % |
-| | words found within 100 ms (missing and additional words count as errors) | 79.4 % | 81.8 % |
-| text of the note file (249 songs) | words more than half a second off | 2.0 % | 1.5 % (`--exact-lyrics`: 1.3 %) |
-| | lines that start within 100 ms | 86.0 % | 87.1 % |
+| from the web (188 songs) | words more than half a second off | 3.2 % | 1.2 % |
+| | words found within 100 ms (missing and additional words count as errors) | 79.2 % | 81.8 % |
+| text of the note file (249 songs) | words more than half a second off | 2.1 % | 1.5 % (`--exact-lyrics`: 1.4 %) |
+| | lines that start within 100 ms | 86.0 % | 87.0 % |
 
 The list of uncertain lines was checked on the same songs. With the text of the note file 3.4 % of the lines are listed;
 they hold 65 % of the words that are more than half a second off, and 59 % of them really have such a word. With lyrics
@@ -192,8 +199,8 @@ Install the newest build of [ffmpeg](https://de.wikihow.com/FFmpeg-unter-Windows
 Open CMD/PowerShell and type:
 `uv tool install ultrastar-pitch`
 
-The telemetry of ONNX Runtime is on by default in its official builds. Versions after 2.1.0 switch
-it off: they set the environment variable `ORT_DISABLE_TELEMETRY=1`, unless you have set it yourself.
+The telemetry of ONNX Runtime is on by default in its official builds. Since version 2.2.0 the tool switches
+it off: it sets the environment variable `ORT_DISABLE_TELEMETRY=1`, unless you have set it yourself.
 With version 2.1.0 you can set it by hand.
 
 The command-line mode does not require Tkinter. For the optional graphical interface,
@@ -302,13 +309,13 @@ The deep learning model was trained on a large karaoke database. Details for bui
 ### accuracy
 The precision of this method changes greatly with the analyzed audio. For example a ballad with slow background music and a strong female voice can get an accuracy of over 90%, while a rock song with loud background music and a rough male voice can drop below 30%.  
 
-Measured end-to-end on the 288 songs of the timing measurement above (not used for training or tuning), this
-version gets 84.8 % of the notes exact (85.6 % with vocals), version 2.0.0 84.9 % (85.8 %). The pitch models of this
-version were trained without the notes whose label four other votes contradict (RMVPE and the network of version
-2.0.0, each on the mix and on the vocals, agree on another pitch class; in listening checks of such notes of at least
-0.15 s the label alone was right in none of 55 decided cases). On the 94 % of the notes without this flag this version
-gets 89.0 % (90.0 % with vocals) against 88.8 % (89.8 %); on the flagged notes it agrees with the note file less often
-(16.6 % against 22.4 %, with vocals 14.4 % against 21.3 %).
+Measured end-to-end on the 288 songs of the timing measurement above (not used for training or tuning), version 2.1.0
+gets 84.8 % of the notes exact (85.6 % with vocals), version 2.0.0 84.9 % (85.8 %). Version 2.2.0 uses the models of
+2.1.0 and gives the same pitches. These models were trained without the notes whose label four other votes contradict
+(RMVPE and the network of version 2.0.0, each on the mix and on the vocals, agree on another pitch class; in listening
+checks of such notes of at least 0.15 s the label alone was right in none of 55 decided cases). On the 94 % of the notes
+without this flag they get 89.0 % (90.0 % with vocals), the models of 2.0.0 88.8 % (89.8 %); on the flagged notes they
+agree with the note file less often (16.6 % against 22.4 %, with vocals 14.4 % against 21.3 %).
 
 ### api
 The software consists of various modules:  
@@ -348,7 +355,7 @@ Each module can be used in your own project. Just import it like this:
 ### changelog
 | version | changelog                                                                             |
 |---------|---------------------------------------------------------------------------------------|
-| next    | automatic timing with lyrics from the web: lines that are not sung are left out, repeats that are not written out are added, "[Chorus]" and "x2" are resolved, and the program lists what it changed (`--exact-lyrics` or the checkbox in the gui switch it off); lines that may be in the wrong place are listed as well, and a time in the lyrics ("@1:15" in front of a line or word) corrects them; another run for one of the last five songs takes seconds instead of minutes (`--no-cache` keeps nothing); ten more languages: Dutch, Finnish, French, Italian, Japanese and Korean in Latin letters, Polish, Portuguese, Spanish and Swedish; a question (command line: a warning) if the lyrics look like another language than the chosen one; singing that is not in the lyrics no longer pulls the lines away from their place (`--no-wildcard` for the alignment of 2.1.0); the words of a compound ("ammonia-scented") get their syllables; numbers like "1,250" are no longer read as a year; pitch detection for all songs of a folder (`ultrastar-pitch FOLDER`, gui "Load folder"); the title in the new files (`notes_new.txt`, `<name>_new.txt`) ends with "(new)", so that the game shows which one is new (not with `-o`), and `--accept-new` (gui "Accept new files...") lets them take the place of the old files, which stay as a backup; a cancel button and the time left; Ctrl+C, a missing file and unusable lyrics give a message instead of a traceback; file names in other scripts no longer stop `--check-only` when its output goes into a file (windows); in python code, `progress` of the pipelines is a `Progress` object instead of a function; automatic tests; automatic timing and vocal separation on smaller graphics cards: the models are loaded one after the other, 3.5 GB of free graphics memory are enough (with 8 GB or less the automatic timing of 2.1.0 stopped at the last step without a note file); the Python package installs the CPU package of ONNX Runtime (28 instead of 251 MB on linux, 17 instead of 159 MB on windows), so an NVIDIA graphics card needs one more step (see installation, also for updates with pip); the telemetry of ONNX Runtime is switched off; the binaries contain only the hyphenation dictionaries the tool uses (English and German); written note files get the usual permissions on linux and macOS (those of the file they replace, else the umask default) instead of 0600 |
+| 2.2.0   | automatic timing: lyrics from the web work as they are (lines that are not sung are left out, repeats that are not written out are added, "[Chorus]" and "x2" are resolved, the program lists what it changed; `--exact-lyrics` switches this off), singing that is not in the lyrics hardly pulls the lines away from their place any more (`--no-wildcard` for the alignment of 2.1.0), uncertain lines are listed and a time in the lyrics ("@1:15") corrects them, another run for one of the last five songs takes seconds (`--no-cache` keeps nothing), ten more languages, a question if the lyrics look like another language; pitch detection for all songs of a folder (`ultrastar-pitch FOLDER`, gui "Load folder"), "(new)" behind the title of the new files, `--accept-new` (gui "Accept new files...") lets them take the place of the old ones; cancel button and time left; the Python package installs the CPU package of ONNX Runtime, an NVIDIA graphics card needs one more step (see installation, also for updates); 3.5 GB of free graphics memory are enough (the automatic timing of 2.1.0 stopped with 8 GB or less); the telemetry of ONNX Runtime is switched off; the binaries contain only the hyphenation dictionaries the tool uses; written note files get the usual permissions (linux, macOS); messages instead of tracebacks for a missing file, unusable lyrics and Ctrl+C; in python code, `progress` of the pipelines is a `Progress` object instead of a function; automatic tests |
 | 2.1.0   | automatic timing: complete note files from audio and lyrics (`--lyrics`, gui "Create from lyrics..."); pitch model pitchnet_2026_12_12 and note context network trained without the notes whose labels four other votes contradict; vocal separation without the STFT in the model file (91 MB) and with chunks that overlap by 0.16 s (about a quarter faster); new downloads in the pre-release models-v3; linux binary (AppImage); the binaries contain an audio-only FFmpeg 9.0.3 (LGPL); gui layout that adapts to the system fonts; old model files are deleted on request (gui, `--remove-old-models`); python 3.10 or newer; the CPU package of onnxruntime where no GPU package exists (e.g. macOS) |
 | 2.0.0   | new pitch model pitchnet_2026_11_13 (per frame, tuning corrected) and note context network (197 test songs 78.8 % -> 83.8 % of the notes exact), note file format v1/v2, optional RMVPE ensemble and vocal separation, timing check, repetition pooling and soft key prior, note file checks and fixes (rules of ultrastar-scripts) also without the pitch detection for whole folders, pitches keep their octave, evaluation scripts in dev/ |
 | 1.0.1   | fixed encoding issues and enforce python version                                      |
@@ -380,7 +387,10 @@ The line break rules, the whitespace fix and the style checks of `note_hygiene` 
 The automatic timing splits unknown words with [Pyphen](https://github.com/Kozea/Pyphen) and its hyphenation
 dictionaries, and its lyrics alignment model is a fine-tuning of
 [oliverguhr/wav2vec2-base-german-cv9](https://huggingface.co/oliverguhr/wav2vec2-base-german-cv9) (MIT), itself a
-fine-tuning of [facebook/wav2vec2-base](https://huggingface.co/facebook/wav2vec2-base) (Apache 2.0); licenses in
+fine-tuning of [facebook/wav2vec2-base](https://huggingface.co/facebook/wav2vec2-base) (Apache 2.0). The other two optional
+models are [RMVPE](https://github.com/Dream-High/RMVPE), in the ONNX version of
+[Scicom](https://huggingface.co/Scicom-intl/rmvpe-onnx), and the vocal separation of
+[Demucs](https://github.com/adefossez/demucs). All licenses are in
 [THIRD_PARTY_NOTICES.md](https://github.com/paradigmn/ultrastar_pitch/blob/master/THIRD_PARTY_NOTICES.md).
 
 ### todo
