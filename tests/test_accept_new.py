@@ -9,6 +9,7 @@ from conftest import posix_only
 from ultrastar_pitch import accept_new
 from ultrastar_pitch.accept_new import accept, find_new_files
 from ultrastar_pitch.detection_pipeline import find_note_files
+from ultrastar_pitch.progress import Cancelled, Progress
 from ultrastar_pitch.project_parser import NoteFileError, NoteSyntaxError, ProjectParser
 
 WRITTEN = 1600000000                    # when the old files were written, the new ones a minute later
@@ -75,14 +76,17 @@ def test_the_title_of_the_old_file_is_kept(tmp_path, old, new):
 @pytest.mark.parametrize("new", [song("c (new)"), song("a (new)", "c"), song("a (new) c"), song("", "b"), "no note file"])
 def test_another_song_is_left_alone(tmp_path, new):
     put(tmp_path, x__txt=OLD, x_new__txt=new)
-    [(old, problem)] = names(find_new_files(str(tmp_path)), tmp_path).values()
-    assert old == "x.txt" and "artist or title" in problem
+    for late in ([], ["x__txt"]):
+        put(tmp_path, late, x__txt=OLD)
+        [found] = find_new_files(str(tmp_path))
+        assert os.path.basename(found.old) == "x.txt" and "artist or title" in found.problem and not found.late
 
 
 def test_an_old_file_that_was_changed_later(tmp_path):
     put(tmp_path, ["x__txt"], x__txt=OLD, x_new__txt=NEW)
     [new] = find_new_files(str(tmp_path))
-    assert "changed later" in new.problem and find_new_files(str(tmp_path), force=True) == [new._replace(problem="")]
+    assert new.problem == "the old file was changed later" and new.late
+    assert find_new_files(str(tmp_path), force=True) == [new._replace(problem="")]
 
 
 @pytest.mark.parametrize("songs, old, problem", [
@@ -105,6 +109,15 @@ def test_new_file_of_a_single_song(tmp_path, songs, old, problem):
         name = name.replace("__", ".")
         [(chosen, why)] = names(find_new_files(str(tmp_path / name)), tmp_path).values()
         assert chosen == name and bool(why) == (text != OLD)
+
+
+def test_the_search_can_be_cancelled(tmp_path):
+    put(tmp_path, x__txt=OLD, x_new__txt=NEW)
+    cancelled = Progress()
+    assert len(find_new_files(str(tmp_path), progress=cancelled)) == 1
+    cancelled.cancel()
+    with pytest.raises(Cancelled):
+        find_new_files(str(tmp_path), progress=cancelled)
 
 
 def test_a_new_file_alone_is_a_song(tmp_path):

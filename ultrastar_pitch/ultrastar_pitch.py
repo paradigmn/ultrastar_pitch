@@ -160,22 +160,23 @@ def accept_new_files(args, parser: argparse.ArgumentParser) -> int:
         parser.error("no such file or folder: {0}".format(args.input))
     found = find_new_files(args.input, args.force)
     ready = [new for new in found if not new.problem]
-    left = [new for new in found if new.problem]
+    left = [(new.path, new.problem + (" (--force accepts it all the same)" if new.late and not args.force else ""))
+            for new in found if new.problem]
     if not os.path.isdir(args.input):
         if ready:
             backup = accept(ready[0])
             print("{0} is the new version now, the old one is {1}".format(
                 os.path.basename(ready[0].old), os.path.basename(backup)))
             return 0
-        sys.exit("\n".join("error: {0} is left alone: {1}".format(os.path.basename(new.path), new.problem) for new in left)
+        sys.exit("\n".join("error: {0} is left alone: {1}".format(os.path.basename(path), why) for path, why in left)
                  or "error: there is no new file (<name>_new.txt or notes_new.txt) next to {0}".format(args.input))
     print("new note files to accept in {0}: {1}".format(args.input, len(ready)))
     for new in ready:
         print("  " + os.path.relpath(new.path, args.input))
     if left:
         print("left alone:")
-    for new in left:
-        print("  {0}: {1}".format(os.path.relpath(new.path, args.input), new.problem))
+    for path, problem in left:
+        print("  {0}: {1}".format(os.path.relpath(path, args.input), problem))
     if not ready:
         return 1 if left else 0
     if not confirmed("let the {0} new files take the place of the old ones, which stay as <name>_old.txt.bak?".format(
@@ -207,6 +208,7 @@ def artist_title(args, parser: argparse.ArgumentParser) -> tuple:
 def create_notes(args, parser: argparse.ArgumentParser, detection_pipeline: DetectionPipeline, console: Console) -> int:
     """ --lyrics: the automatic timing, a complete note file from the audio file and its lyrics; returns the
         exit code """
+    from .language_check import other_language
     from .lyrics import LyricsError, read_lyrics_file
     from .timing_pipeline import TimingModelError, TimingPipeline, lyrics_report
 
@@ -229,10 +231,15 @@ def create_notes(args, parser: argparse.ArgumentParser, detection_pipeline: Dete
     if missing:
         sys.exit("error: the automatic timing needs these models: {0}; download them with: ultrastar-pitch "
                  "--download-models (or set ${1} for the lyrics model)".format(", ".join(missing), CTC_MODEL_ENV_VAR))
+    text = read_lyrics_file(args.lyrics)
+    other = other_language(text, args.language)
+    if other:
+        print("warning: the lyrics look like {0} ({1}), but --language is {2}. Words may get the wrong syllables."
+              .format(LANGUAGE_NAMES[other], other, args.language))
     start = time.time()
     console.steps = True
     try:
-        result = pipeline.create(audio, read_lyrics_file(args.lyrics), args.language, artist, title, output,
+        result = pipeline.create(audio, text, args.language, artist, title, output,
                                  detection_pipeline=detection_pipeline, postproc=args.no_postproc,
                                  progress=Progress(console.show))
     except (TimingModelError, LyricsError) as err:

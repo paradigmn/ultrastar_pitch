@@ -19,20 +19,25 @@ from subprocess import CalledProcessError
 from typing import Callable, List, Optional
 import logging
 
+from .accept_new import NewFile, accept, find_new_files
 from .detection_pipeline import NEW_FILE_NAME, DetectionPipeline, check_note_file
 from .vocal_separator import default_model_path
 from .rmvpe import default_model_path as default_rmvpe_path
 from .model_download import MODELS, describe_obsolete, download_models, is_installed, obsolete_files, remove_files
 from .model_files import user_model_dir
+from .language_check import other_language
 from .lyrics import LANGUAGE_NAMES
 from .progress import Cancelled, Progress, Step
+from .project_parser import ProjectParserError
 from .song_folder import SongResult, Songs, detect_song, find_songs, problems, song_warnings, summary
 from . import note_hygiene
 
 # The windows use the grid layout: the cells take the sizes of the texts in the fonts of the system, which differ
 # between windows, linux and macOS (and with the screen scaling), so no text is cut off. Widths of entries in
 # characters, gaps in pixels.
-ENTRY_WIDTH = 50
+PATH_WIDTH = 72                 # main window
+ENTRY_WIDTH = 50                # lyrics dialog
+LIST_WIDTH = 90
 GAP = 10
 MAX_LYRICS_LINES = 6            # left out, added and uncertain lines of the lyrics in a message, of each kind
 POLL_MS = 100                   # how often a window looks for news of its job
@@ -126,7 +131,7 @@ class Gui(tk.Frame):
         self.columnconfigure(1, weight=1)
         # note file or folder: path, buttons and status
         tk.Label(self, text="Note file or folder:").grid(row=0, column=0, sticky="w", padx=(0, GAP))
-        self.path_txt = tk.Entry(self, width=ENTRY_WIDTH)
+        self.path_txt = tk.Entry(self, width=PATH_WIDTH)
         self.path_txt.insert(0, "notes.txt")
         self.path_txt.bind("<Return>", (lambda event: self.predict_pitches()))
         self.path_txt.grid(row=0, column=1, sticky="ew")
@@ -140,12 +145,15 @@ class Gui(tk.Frame):
         self.check_btn = tk.Button(buttons, text="Check", command=self.check_notes)
         self.run_btn = tk.Button(buttons, text="Run", command=self.predict_pitches)
         self.cancel_btn = tk.Button(buttons, text="Cancel", command=self.cancel, state=tk.DISABLED)
-        # automatic timing: a new note file from an audio file and its lyrics (own dialog)
-        self.lyrics_btn = tk.Button(buttons, text="Create from lyrics...", command=self.open_lyrics_dialog)
-        for column, button in enumerate((load_btn, folder_btn, self.check_btn, self.run_btn, self.cancel_btn,
-                                         self.lyrics_btn)):
+        for column, button in enumerate((load_btn, folder_btn, self.check_btn, self.run_btn, self.cancel_btn)):
             button.grid(row=0, column=column, sticky="ew", padx=(0, GAP))
-        buttons.columnconfigure((0, 2, 3, 4), uniform="buttons")    # all but the two long ones equally wide
+        buttons.columnconfigure((0, 2, 3, 4), uniform="buttons")    # all but the long one equally wide
+        # second row: automatic timing (a new note file from an audio file and its lyrics), and what comes after a run:
+        # the new files take the place of the old ones
+        self.lyrics_btn = tk.Button(buttons, text="Create from lyrics...", command=self.open_lyrics_dialog)
+        self.lyrics_btn.grid(row=1, column=0, columnspan=2, sticky="ew", padx=(0, GAP), pady=(GAP // 2, 0))
+        self.accept_btn = tk.Button(buttons, text="Accept new files...", command=self.accept_new)
+        self.accept_btn.grid(row=1, column=2, columnspan=3, sticky="ew", padx=(0, GAP), pady=(GAP // 2, 0))
         self.done_lbl = status_label(self)
         self.done_lbl.grid(row=2, column=1, columnspan=2, sticky="ew", pady=(GAP // 2, 0))
         # options in a grid of their own (the checkbuttons are wider than the labels of column 0)
@@ -195,7 +203,7 @@ class Gui(tk.Frame):
         # vocal separation model
         model_lbl = tk.Label(self, text="Separation model:")
         model_lbl.grid(row=4, column=0, sticky="w", padx=(0, GAP))
-        self.model_txt = tk.Entry(self, width=ENTRY_WIDTH)
+        self.model_txt = tk.Entry(self, width=PATH_WIDTH)
         self.model_txt.insert(0, detection_pipeline.vocal_model or default_model_path() or "")
         self.model_txt.grid(row=4, column=1, sticky="ew")
         model_btn = tk.Button(self, text="...", command=self.load_model)
@@ -203,7 +211,7 @@ class Gui(tk.Frame):
         # RMVPE pitch model (optional, combined with the built-in classifier)
         rmvpe_lbl = tk.Label(self, text="RMVPE model:")
         rmvpe_lbl.grid(row=5, column=0, sticky="w", padx=(0, GAP))
-        self.rmvpe_txt = tk.Entry(self, width=ENTRY_WIDTH)
+        self.rmvpe_txt = tk.Entry(self, width=PATH_WIDTH)
         self.rmvpe_txt.insert(0, detection_pipeline.rmvpe_model or default_rmvpe_path() or "")
         self.rmvpe_txt.grid(row=5, column=1, sticky="ew")
         rmvpe_btn = tk.Button(self, text="...", command=self.load_rmvpe)
@@ -438,6 +446,49 @@ class Gui(tk.Frame):
                                           "accepted: {0}. Compute them again as well?".format(have))
         return [] if again is None else songs.files if again else songs.missing
 
+    def accept_new(self):
+        """ callback for the accept button: looks for the new files of the song or of the folder, then a window to
+            choose from """
+        if self.busy():
+            return
+        path = self.path_txt.get()
+        if not os.path.exists(path):
+            messagebox.showerror("error", "There is no such file or folder:\n" + path)
+            return
+        self.start(lambda progress: find_new_files(path, progress=progress),
+                   lambda found: self._show_new_files(path, found))
+        self.done_lbl.configure(text="looking for new files ...")
+
+    def _show_new_files(self, path: str, found: List[NewFile]):
+        self.done_lbl.configure(text="new files found: {0}".format(len(found)))
+        if found:
+            AcceptDialog(self, path if os.path.isdir(path) else os.path.dirname(path) or ".", found)
+        else:
+            messagebox.showinfo("accept new files", "There is no new note file here (<name>_new.txt or "
+                                "notes_new.txt).")
+
+    def accept_files(self, files: List[NewFile], folder: str):
+        """ the chosen new files take the place of the old ones """
+        accepted, failed = [], []
+
+        def work(progress: Progress):
+            step = Step("accepting the new files", 1.0, 1.0)
+            progress.plan([step])
+            progress.step(step)
+            for number, new in enumerate(files):
+                progress.part(number, len(files))
+                try:
+                    accepted.append(accept(new))
+                except ProjectParserError as err:
+                    failed.append("{0}\n  - {1}".format(os.path.relpath(new.path, folder), err))
+
+        def show(state: str):
+            self.done_lbl.configure(text="{0}{1} of {2} new files accepted".format(state, len(accepted), len(files)))
+            if failed:
+                FolderReport(self.root, failed, "Problems with new files")
+
+        self.start(work, lambda _: show("done! "), lambda: show("cancelled, "))
+
     def _offer_removal(self, files):
         """ after a download: ask whether the model files that this version no longer needs (files of earlier
             versions, interrupted downloads) are deleted; the default answer is no """
@@ -488,23 +539,94 @@ class Gui(tk.Frame):
             messagebox.showerror("error", str(err))
 
 
+def with_scrollbar(widget: tk.Misc, row: int):
+    """ a list or text in column 0 of its window with a scrollbar next to it """
+    widget.grid(row=row, column=0, sticky="nsew")
+    scrollbar = tk.Scrollbar(widget.master, command=widget.yview)
+    scrollbar.grid(row=row, column=1, sticky="ns")
+    widget.configure(yscrollcommand=scrollbar.set)
+
+
+def report_text(parent: tk.Misc, lines: List[str], height: int) -> tk.Text:
+    """ lines that can be read and copied, but not changed """
+    text = tk.Text(parent, width=LIST_WIDTH, height=min(height, len(lines) + 1), wrap="word")
+    text.insert("1.0", "\n".join(lines))
+    text.configure(state=tk.DISABLED)
+    text.bind("<Button-1>", lambda event: text.focus_set())     # else nothing can be copied on some systems
+    return text
+
+
 class FolderReport(tk.Toplevel):
     """ the songs of a folder that failed or need a look, in a window of its own: the list can be long """
 
-    def __init__(self, root: tk.Tk, lines: List[str]):
+    def __init__(self, root: tk.Tk, lines: List[str], title: str = "Songs to check"):
         tk.Toplevel.__init__(self, root, padx=GAP, pady=GAP)
-        self.title("Songs to check")
+        self.title(title)
         self.columnconfigure(0, weight=1)
         self.rowconfigure(0, weight=1)
-        self.text = tk.Text(self, width=90, height=min(25, len(lines) + 1), wrap="word")
-        self.text.insert("1.0", "\n".join(lines))
-        self.text.configure(state=tk.DISABLED)
-        self.text.bind("<Button-1>", lambda event: self.text.focus_set())   # else nothing can be copied on some systems
-        self.text.grid(row=0, column=0, sticky="nsew")
-        scrollbar = tk.Scrollbar(self, command=self.text.yview)
-        scrollbar.grid(row=0, column=1, sticky="ns")
-        self.text.configure(yscrollcommand=scrollbar.set)
+        self.text = report_text(self, lines, 25)
+        with_scrollbar(self.text, 0)
         tk.Button(self, text="Close", command=self.destroy).grid(row=1, column=0, columnspan=2, pady=(GAP, 0))
+
+
+class AcceptDialog(tk.Toplevel):
+    """ the new files of a song or a folder: the selected ones take the place of the old files (accept_new.py) """
+
+    def __init__(self, gui: Gui, folder: str, found: List[NewFile]):
+        tk.Toplevel.__init__(self, gui.root, padx=GAP, pady=GAP)
+        self.gui, self.folder = gui, folder
+        self.title("Accept new files")
+        self.columnconfigure(0, weight=1)
+        self.files = [new for new in found if not new.problem or new.late]
+        self.listbox = tk.Listbox(self, selectmode=tk.MULTIPLE, exportselection=False, width=LIST_WIDTH,
+                                  height=min(20, len(self.files) + 1))
+        for index, new in enumerate(self.files):
+            self.listbox.insert(tk.END, ("(old file changed later) " if new.late else "") + self._shown(new))
+            if not new.late:                            # the changes would be lost, this has to be chosen
+                self.listbox.selection_set(index)
+        if self.files:
+            tk.Label(self, justify="left", text="The selected files take the place of the old ones, which stay as "
+                     "<name>_old.txt.bak.\nClick on a file to leave it out.").grid(row=0, column=0, sticky="w")
+            with_scrollbar(self.listbox, 1)
+            self.rowconfigure(1, weight=1)
+            sideways = tk.Scrollbar(self, orient="horizontal", command=self.listbox.xview)      # many names are long
+            sideways.grid(row=2, column=0, sticky="ew")
+            self.listbox.configure(xscrollcommand=sideways.set)
+        left = ["{0}: {1}".format(self._shown(new), new.problem) for new in found if new.problem and not new.late]
+        self.left_text = report_text(self, left, 8)
+        if left:
+            tk.Label(self, text="Left alone:").grid(row=3, column=0, sticky="w", pady=(GAP // 2, 0))
+            with_scrollbar(self.left_text, 4)
+        buttons = tk.Frame(self)
+        buttons.grid(row=5, column=0, columnspan=2, pady=(GAP, 0))
+        state = tk.NORMAL if self.files else tk.DISABLED
+        self.accept_btn = tk.Button(buttons, text="Accept", command=self.accept, state=state)
+        self.all_btn = tk.Button(buttons, text="All / none", command=self.select, state=state)
+        self.close_btn = tk.Button(buttons, text="Close", command=self.destroy)
+        for column, button in enumerate((self.accept_btn, self.all_btn, self.close_btn)):
+            button.grid(row=0, column=column, padx=GAP // 2)
+
+    def _shown(self, new: NewFile) -> str:
+        return os.path.relpath(new.path, self.folder)
+
+    def select(self):
+        """ callback for the all / none button: all files, or none if all are selected """
+        everything = len(self.listbox.curselection()) == len(self.files)
+        (self.listbox.selection_clear if everything else self.listbox.selection_set)(0, tk.END)
+
+    def accept(self):
+        """ callback for the accept button """
+        if self.gui.busy(self):
+            return
+        chosen = [self.files[index] for index in self.listbox.curselection()]
+        if not chosen:
+            messagebox.showinfo("accept new files", "No file is selected.", parent=self)
+        elif len({new.old for new in chosen}) < len(chosen):
+            messagebox.showinfo("accept new files", "Two of the selected files belong to the same song. Choose one of "
+                                "them.", parent=self)
+        else:
+            self.destroy()
+            self.gui.accept_files(chosen, self.folder)
 
 
 class LyricsDialog(tk.Toplevel):
@@ -520,6 +642,7 @@ class LyricsDialog(tk.Toplevel):
         self.protocol("WM_DELETE_WINDOW", self.close)
         self._job = None  # type: Optional[Job]
         self._closing = False                   # the window closes as soon as its job has stopped
+        self._language_kept = None              # (selected language, that of the lyrics): the user wants it like this
         # grid as in the main window: labels, entries, "..." buttons for the files
         self.entries = {}
         for row, (label, key, browse) in enumerate((
@@ -574,6 +697,12 @@ class LyricsDialog(tk.Toplevel):
         self._closing = True
         self.cancel()
 
+    def destroy(self):
+        """ also removes its variable at once: else the garbage collection of Python does it, perhaps in the thread of a
+            job, which then waits for the thread of the windows, while that one waits for the job (Gui.close) """
+        self.exact_chk_state = None
+        super().destroy()
+
     def _set(self, key: str, value: str, auto: bool = False):
         entry = self.entries[key]
         if auto and entry.get() not in ("", self._auto.get(key, "")):
@@ -603,6 +732,23 @@ class LyricsDialog(tk.Toplevel):
                 self._set("artist", parts[0].strip(), auto=True)
                 self._set("title", parts[1].strip(), auto=True)
             self._set("output", os.path.splitext(path)[0] + ".txt", auto=True)
+
+    def _ask_for_language(self, text: str) -> Optional[str]:
+        """ the selected language, or that of the lyrics if they look like another one and the user agrees; None: the
+            user does not want to go on """
+        keys = list(LANGUAGE_NAMES)
+        selected = keys[self.language.current()]
+        other = other_language(text, selected)
+        if other is None or self._language_kept == (selected, other):
+            return selected
+        answer = messagebox.askyesnocancel(
+            "language?", "The lyrics look like {0}, but {1} is selected. The language decides how the words are split "
+            "into syllables.\n\nUse {0}?".format(LANGUAGE_NAMES[other], LANGUAGE_NAMES[selected]), parent=self)
+        if answer:
+            self.language.current(keys.index(other))
+            return other
+        self._language_kept = None if answer is None else (selected, other)
+        return None if answer is None else selected
 
     def create(self):
         """ callback for the create button: checks the input, then the timing in a worker thread """
@@ -635,7 +781,9 @@ class LyricsDialog(tk.Toplevel):
                                  "\"Download models\" in the main window.".format(", ".join(missing)), parent=self)
             return
         text = read_lyrics_file(values["lyrics"])
-        language = list(LANGUAGE_NAMES)[self.language.current()]        # the worker thread must not read the widgets
+        language = self._ask_for_language(text)     # here, because the worker thread must not read the widgets
+        if language is None:
+            return
         postproc = self.gui.postproc_chk_state.get()
         self.create_btn.configure(state=tk.DISABLED)
         self.cancel_btn.configure(state=tk.NORMAL)

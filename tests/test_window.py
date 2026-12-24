@@ -1,5 +1,6 @@
 """the windows (gui.py): fields, buttons, messages. They need a display (on a server: xvfb-run pytest), else skipped"""
 
+import gc
 import os
 import threading
 import time
@@ -12,6 +13,7 @@ tk = pytest.importorskip("tkinter")
 from conftest import read, write  # noqa: E402
 
 from ultrastar_pitch import gui, progress, timing_pipeline  # noqa: E402
+from ultrastar_pitch.lyrics import LANGUAGE_NAMES  # noqa: E402
 from ultrastar_pitch.timing_pipeline import TimingResult  # noqa: E402
 
 
@@ -38,10 +40,17 @@ class Pipeline:
 
 @pytest.fixture
 def window(monkeypatch):
-    try:
-        root = tk.Tk()
-    except tk.TclError as err:
-        pytest.skip("no display: {0}".format(err))
+    # the windows of the tests before: if the thread of a job collected them, each of their variables would hold it up
+    # for a second, because the tests run without a mainloop
+    gc.collect()
+    for _ in range(3):
+        try:
+            root = tk.Tk()
+            break
+        except tk.TclError as err:                  # also on windows, now and then: Tcl 8.6 can't read its own files
+            problem = err                           # while pytest captures the output; the next attempt works
+    else:
+        pytest.skip("no display: {0}".format(problem))
     root.mainloop = lambda: None
     shown, answers = [], {}
     for name in ("showinfo", "showwarning", "showerror", "askyesno", "askokcancel", "askyesnocancel"):
@@ -69,10 +78,14 @@ def wait(app, label, start):
         time.sleep(0.01)
 
 
+def windows(app, kind):
+    return [w for w in app.root.winfo_children() if isinstance(w, kind)]
+
+
 def dialog_of(app):
     app.open_lyrics_dialog()
     app.root.update()
-    return next(w for w in app.root.winfo_children() if isinstance(w, gui.LyricsDialog))
+    return windows(app, gui.LyricsDialog)[0]
 
 
 def test_run_passes_the_settings_on(window, tmp_path):
@@ -104,8 +117,8 @@ def test_cancel(window, tmp_path):
     window.predict_pitches()
     assert states(*buttons) == ["disabled", "disabled", "normal"]
     wait(window, window.done_lbl, "pitches")
-    for other in (window.predict_pitches, window.check_notes, window.download):     # one job at a time
-        other()
+    for other in (window.predict_pitches, window.check_notes, window.download, window.accept_new):
+        other()                                     # one job at a time
         assert window.shown.pop()[:2] == ("showinfo", "busy") and not window.shown
     window.cancel_btn.invoke()
     window.job._events.put(("progress", "late news"))
@@ -140,6 +153,15 @@ def test_close_stops_the_job(window, tmp_path):
         window.root.state()
 
 
+def test_a_closed_dialog_leaves_no_tk_variable(window):
+    """else the garbage collection may remove it in the thread of a job, which waits for the window then, while the
+    window waits for the job (close)"""
+    dialog = dialog_of(window)
+    variables = [weakref.ref(value) for value in vars(dialog).values() if isinstance(value, tk.Variable)]
+    dialog.close()
+    assert variables and not any(variable() for variable in variables)
+
+
 @pytest.fixture
 def folder(window, monkeypatch, tmp_path):
     """three songs, one of them broken; chosen with the button"""
@@ -156,7 +178,7 @@ def names(window):
 
 
 def report(window):
-    return [w.text.get("1.0", "end-1c") for w in window.root.winfo_children() if isinstance(w, gui.FolderReport)]
+    return [w.text.get("1.0", "end-1c") for w in windows(window, gui.FolderReport)]
 
 
 def test_folder(window, folder):
@@ -219,6 +241,135 @@ def test_check_of_a_folder(window, folder):
     assert window.shown[-1][0] == "showinfo" and "--check-only" in window.shown[-1][2]
 
 
+def song(name, mark="", pitch=0):
+    return "#TITLE:{0}{1}\n#ARTIST:x\n#MP3:a.mp3\n#BPM:300\n: 0 4 {2} la\nE\n".format(name, mark, pitch)
+
+
+@pytest.fixture
+def new_files(window, tmp_path):
+    """A and B: a new file; C: the old file was changed later; D: the new file is that of another song"""
+    for name in "ABCD":
+        write(tmp_path / (name + ".txt"), song(name))
+        write(tmp_path / (name + "_new.txt"), song(name.replace("D", "E"), " (new)", 7))
+        os.utime(tmp_path / (name + "_new.txt"), (1600000000 if name == "C" else 2000000000,) * 2)
+    set_path(window, tmp_path)
+    return tmp_path
+
+
+def listed(window):
+    """the dialog of the accept button, its list and what is selected in it"""
+    window.accept_btn.invoke()
+    wait(window, window.done_lbl, "new files found")
+    [dialog] = windows(window, gui.AcceptDialog)
+    return dialog, dialog.listbox.get(0, tk.END), dialog.listbox.curselection()
+
+
+def test_accept_new_files(window, new_files):
+    before = {path.name: read(path) for path in new_files.iterdir()}
+    dialog, names, selected = listed(window)
+    assert names == ("A_new.txt", "B_new.txt", "(old file changed later) C_new.txt") and selected == (0, 1)
+    assert dialog.left_text.get("1.0", "end-1c") == "D_new.txt: its artist or title is not that of the old file"
+    assert {path.name: read(path) for path in new_files.iterdir()} == before
+    dialog.listbox.selection_clear(1)
+    dialog.accept_btn.invoke()
+    wait(window, window.done_lbl, "done! 1 of 1 new files accepted")
+    after = dict(before, **{"A.txt": song("A", pitch=7), "A_old.txt.bak": song("A")})
+    del after["A_new.txt"]
+    assert {path.name: read(path) for path in new_files.iterdir()} == after
+    assert not windows(window, gui.AcceptDialog) and not window.shown and not report(window)
+
+
+def test_select_all_or_none(window, new_files):
+    dialog, _, _ = listed(window)
+    for selected in ((0, 1, 2), (), (0, 1, 2)):
+        dialog.all_btn.invoke()
+        assert dialog.listbox.curselection() == selected
+        if not selected:
+            dialog.accept_btn.invoke()
+            assert "No file is selected" in window.shown.pop()[2] and dialog.winfo_exists() and window.job is None
+    dialog.accept_btn.invoke()                      # also the one whose old file was changed later
+    wait(window, window.done_lbl, "done! 3 of 3 new files accepted")
+    assert read(new_files / "C.txt") == song("C", pitch=7) and read(new_files / "C_old.txt.bak") == song("C")
+
+
+def test_accept_the_new_file_of_one_song(window, new_files):
+    set_path(window, new_files / "B.txt")
+    dialog, names, selected = listed(window)
+    assert names == ("B_new.txt",) and selected == (0,) and not dialog.left_text.winfo_ismapped()
+    dialog.accept_btn.invoke()
+    wait(window, window.done_lbl, "done! 1 of 1 new files accepted")
+    assert read(new_files / "B.txt") == song("B", pitch=7) and (new_files / "A_new.txt").exists()
+
+
+def test_a_new_file_that_cannot_be_accepted(window, new_files):
+    set_path(window, new_files / "D.txt")
+    dialog, names, _ = listed(window)
+    assert not names and states(dialog.accept_btn, dialog.all_btn) == ["disabled"] * 2
+    dialog.close_btn.invoke()
+    assert not windows(window, gui.AcceptDialog)
+
+
+def test_no_new_files(window, folder):
+    window.accept_btn.invoke()
+    wait(window, window.done_lbl, "new files found: 0")
+    set_path(window, folder / "gone.txt")
+    window.accept_btn.invoke()
+    assert [x[0] for x in window.shown] == ["showinfo", "showerror"] and not windows(window, gui.AcceptDialog)
+    assert window.job is None
+
+
+def test_the_search_for_new_files_can_be_cancelled(window, new_files, monkeypatch):
+    original = gui.find_new_files
+
+    def find(path, progress):
+        while not progress.cancelled:
+            time.sleep(0.005)
+        return original(path, progress=progress)
+    monkeypatch.setattr(gui, "find_new_files", find)
+    window.accept_btn.invoke()
+    assert window.done_lbl.cget("text").startswith("looking for new files")
+    window.cancel_btn.invoke()
+    wait(window, window.done_lbl, "cancelled")
+    assert window.job is None and not windows(window, gui.AcceptDialog) and not window.shown
+
+
+def test_only_one_new_file_for_a_song(window, new_files):
+    write(new_files / "notes_new.txt", song("C", " (new)", 5))
+    os.utime(new_files / "notes_new.txt", (1600000000,) * 2)
+    dialog, names, _ = listed(window)
+    assert len(names) == 4
+    dialog.all_btn.invoke()
+    dialog.accept_btn.invoke()
+    assert "same song" in window.shown.pop()[2] and dialog.winfo_exists() and window.job is None
+    assert read(new_files / "A.txt") == song("A")
+
+
+def test_problems_and_cancel_while_accepting(window, new_files, monkeypatch):
+    original, go_on = gui.accept, threading.Event()
+
+    def accept(new):
+        if "A_new" in new.path:
+            raise gui.ProjectParserError("locked")
+        go_on.wait(10)
+        return original(new)
+    monkeypatch.setattr(gui, "accept", accept)
+    dialog, _, _ = listed(window)
+    dialog.all_btn.invoke()
+    window.predict_pitches()                        # another job: the dialog has to wait
+    wait(window, window.done_lbl, "looking")
+    dialog.accept_btn.invoke()
+    assert window.shown.pop()[1] == "busy" and dialog.winfo_exists()
+    window.answers["askyesnocancel"] = window.answers["askokcancel"] = None
+    wait(window, window.done_lbl, "nothing to do")
+    dialog.accept_btn.invoke()
+    wait(window, window.done_lbl, "accepting the new files (33 %")
+    window.cancel_btn.invoke()                      # B is finished, C is not begun
+    go_on.set()
+    wait(window, window.done_lbl, "cancelled, 1 of 3 new files accepted")
+    assert report(window) == ["A_new.txt\n  - locked"] and read(new_files / "A.txt") == song("A")
+    assert read(new_files / "B.txt") == song("B", pitch=7) and read(new_files / "C.txt") == song("C")
+
+
 def test_download(window, monkeypatch):
     """a cancel ends the download; models that are there already do not count for the time left"""
     texts, stop = [], threading.Event()
@@ -255,9 +406,8 @@ def test_download(window, monkeypatch):
     assert not window.shown
 
 
-def test_all_widgets_fit_into_the_window(window):
-    dialog = dialog_of(window)
-    for top in (window.root, dialog):
+def test_all_widgets_fit_into_the_window(window, new_files):
+    for top in (window.root, dialog_of(window), listed(window)[0]):
         top.update()
         assert top.winfo_width() >= top.winfo_reqwidth() and top.winfo_height() >= top.winfo_reqheight()
 
@@ -333,7 +483,7 @@ def test_cancel_of_the_automatic_timing(window, waiting, tmp_path):
     assert states(waiting.create_btn, waiting.cancel_btn, window.cancel_btn) == ["disabled", "normal", "disabled"]
     window.predict_pitches()                        # the main window waits for the dialog, and a second dialog as well
     window.open_lyrics_dialog()
-    [w for w in window.root.winfo_children() if isinstance(w, gui.LyricsDialog) and w is not waiting][0].create()
+    [w for w in windows(window, gui.LyricsDialog) if w is not waiting][0].create()
     assert [window.shown.pop()[:2] for _ in range(2)] == [("showinfo", "busy")] * 2 and not window.shown
     assert not window.detection_pipeline.calls
     waiting.cancel_btn.invoke()
@@ -355,6 +505,29 @@ def test_close_of_the_dialog_stops_its_job(window, waiting):
         assert time.time() < end
         time.sleep(0.01)
     assert window.job is None
+
+
+@pytest.mark.parametrize("answer, language", [(True, "de"), (False, "en"), (None, None)])
+def test_lyrics_in_another_language(window, filled, tmp_path, answer, language):
+    write(tmp_path / "lyrics.txt", "Ich und du und der da\nwir sind hier und nicht mehr dort\nweil es so ist\n")
+    window.answers["askyesnocancel"] = answer
+
+    def questions():
+        window.shown.clear()
+        filled.status_lbl.configure(text="")
+        filled.create()
+        if language:
+            wait(window, filled.status_lbl, "done")
+        assert window.job is None
+        return [x[2] for x in window.shown if x[0] == "askyesnocancel"]
+    [question] = questions()
+    assert "look like German, but English is selected" in question
+    assert len(questions()) == (answer is None)             # a clear answer holds for the next time as well
+    assert [call["language"] for call in filled.calls] == ([language] * 2 if language else [])
+    assert filled.language.get() == ("German" if answer else "English")
+    filled.language.current(list(LANGUAGE_NAMES).index("fr"))
+    [question] = questions()                                # but not for another choice
+    assert "look like German, but French is selected" in question
 
 
 def test_exact_lyrics(window, filled):

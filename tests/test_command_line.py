@@ -143,6 +143,14 @@ def test_every_language_can_be_chosen(run, song):
     assert code == 2 and "invalid choice" in out and len(song) == len(LANGUAGE_NAMES) >= 12
 
 
+def test_lyrics_in_another_language(run, song, tmp_path):
+    """a warning, the chosen language is used"""
+    write(tmp_path / "lyrics.txt", "Ich und du und der da\nwir sind hier und nicht mehr dort\n")
+    code, out = run(*(ARGS[:-1] + ["en"]))
+    assert code == 0 and "warning: the lyrics look like German (de), but --language is en." in out
+    assert song[0]["language"] == "en" and "warning" not in run(*(ARGS + ["--force"]))[1]
+
+
 @pytest.fixture
 def report(run, song, monkeypatch):
     """what is printed for a result with other lyrics or uncertain lines"""
@@ -312,7 +320,7 @@ def test_accept_new_files_of_a_folder(run, new_files, tmp_path):
     before = text_files(tmp_path / "songs")
     code, out = run("--accept-new", "songs")
     assert code == 1 and "new note files to accept in songs: 2\n  " + os.path.join("A", "A_new.txt") + "\n" in out
-    assert "left alone:\n  " + os.path.join("C", "C_new.txt") + ": the old file was changed later" in out
+    assert "left alone:\n  " + os.path.join("C", "C_new.txt") + ": the old file was changed later (--force" in out
     assert "let the 2 new files take the place of the old ones" in out and "2 of 2 new note files accepted" in out
     assert text_files(tmp_path / "songs") == {
         "A/A.txt": before["A/A_new.txt"].replace(" (new)", ""), "A/A_old.txt.bak": before["A/A.txt"],
@@ -321,11 +329,21 @@ def test_accept_new_files_of_a_folder(run, new_files, tmp_path):
     code, out = run("--accept-new", "songs")                                # no question
     assert code == 1 and "to accept in songs: 0" in out and "left alone" in out and "[y/N]" not in out
     code, out = run("--accept-new", os.path.join("songs", "C", "C.txt"))
-    assert code == 1 and "error: C_new.txt is left alone: the old file was changed later" in out
+    assert code == 1 and "error: C_new.txt is left alone: the old file was changed later (--force" in out
     code, out = run("--accept-new", "--force", os.path.join("songs", "C", "C_new.txt"))
     assert code == 0 and "C.txt is the new version now" in out
     code, out = run("--accept-new", "songs")
     assert code == 0 and "to accept in songs: 0" in out and "left alone" not in out
+
+
+def test_force_does_not_choose_between_two_new_files(run, new_files, tmp_path):
+    folder = tmp_path / "songs" / "C"
+    write(folder / "notes_new.txt", read(folder / "C_new.txt"))
+    os.utime(folder / "notes_new.txt", (1600000001, 1600000001))
+    code, out = run("--accept-new", "songs/C")
+    assert code == 1 and out.count("the old file was changed later (--force accepts it all the same)") == 2
+    code, out = run("--accept-new", "--force", "songs/C")
+    assert code == 1 and out.count("two new files") == 2 and "(--force" not in out
 
 
 def test_a_new_file_that_cannot_be_accepted(run, new_files, tmp_path):

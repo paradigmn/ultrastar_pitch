@@ -13,7 +13,7 @@ next to it as <name>_old.txt.bak. The game reads only .txt files, so it lists th
 
 import itertools
 import os
-from typing import Dict, List, NamedTuple
+from typing import Dict, List, NamedTuple, Optional
 
 from .detection_pipeline import (
     NEW_FILE_NAME,
@@ -23,6 +23,7 @@ from .detection_pipeline import (
     find_note_files,
     new_file_name,
 )
+from .progress import Progress
 from .project_parser import NoteFileError, ProjectParser, ProjectParserError
 
 
@@ -30,6 +31,7 @@ class NewFile(NamedTuple):
     path: str
     old: str = ""               # the note file it belongs to, "" if that is not clear
     problem: str = ""           # why it is left alone
+    late: bool = False          # the old file was changed later
 
 
 def _belongs(new: Dict[str, object], old: Dict[str, object]) -> bool:
@@ -46,15 +48,15 @@ def _check(path: str, songs: List[str], force: bool) -> NewFile:
     except ProjectParserError as err:
         return NewFile(path, songs[0] if len(songs) == 1 else "", str(err))
     old = olds[0] if len(olds) == 1 else songs[0] if len(songs) == 1 else ""
+    late = len(olds) == 1 and os.path.getmtime(old) > os.path.getmtime(path)
     problem = ""
     if not olds:
         problem = "its artist or title is not that of the old file"
     elif len(olds) > 1:
-        problem = "it may belong to {0}, use --accept-new with the right one".format(
-            " or ".join(map(os.path.basename, olds)))
-    elif os.path.getmtime(old) > os.path.getmtime(path) and not force:
-        problem = "the old file was changed later (--force accepts it all the same)"
-    return NewFile(path, old, problem)
+        problem = "it may belong to {0}, choose the one it belongs to".format(" or ".join(map(os.path.basename, olds)))
+    elif late and not force:
+        problem = "the old file was changed later"
+    return NewFile(path, old, problem, late)
 
 
 def _new_files(songs: List[str], force: bool) -> List[NewFile]:
@@ -73,16 +75,18 @@ def _new_files(songs: List[str], force: bool) -> List[NewFile]:
             if not new.problem and good.count(new.old) > 1 else new for new in found]
 
 
-def find_new_files(path: str, force: bool = False) -> List[NewFile]:
+def find_new_files(path: str, force: bool = False, progress: Optional[Progress] = None) -> List[NewFile]:
     """ the new files of all songs in a folder and its subfolders, or of one song (path: its old or its new file).
         force: also if the old file was changed later """
     whole = os.path.isdir(path)
     songs = {}  # type: Dict[str, List[str]]            # folder -> its note files
     found = []  # type: List[NewFile]
-    for song in find_note_files(path if whole else os.path.dirname(path) or ".", subfolders=whole)[0]:
+    for song in find_note_files(path if whole else os.path.dirname(path) or ".", progress, subfolders=whole)[0]:
         songs.setdefault(os.path.dirname(song), []).append(song)
     with collect_warnings(ProjectParser.__module__):    # said when the new files were written
         for files in songs.values():
+            if progress is not None:
+                progress.check()
             named = [song for song in files if not whole and os.path.samefile(path, song)]
             found += [new for new in _new_files(named or files, force)
                       if whole or named or os.path.samefile(path, new.path)]
