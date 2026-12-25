@@ -652,6 +652,8 @@ class ProjectParser:
                 stderr=subprocess.PIPE,
                 check=True,
                 shell=False,
+                # the windows binary has no console, and ffmpeg would open one for a moment in every call
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
         except FileNotFoundError as err:
             raise FFmpegNotFoundError(

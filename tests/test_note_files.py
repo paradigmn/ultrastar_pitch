@@ -184,6 +184,14 @@ def test_audio_references(tmp_path):
             load(tmp_path, HEAD.replace("song.mp3", reference) + BODY).find_audio_file()
 
 
+def test_ffmpeg_opens_no_console_window(tmp_path, monkeypatch):
+    """the windows binary has no console: without the flag, ffmpeg opens a window for a moment in every call"""
+    flags = []
+    monkeypatch.setattr(project_parser.subprocess, "run", lambda *_args, **options: flags.append(options["creationflags"]))
+    load(tmp_path, HEAD + BODY)._run_ffmpeg([], "song.mp3")
+    assert flags == [0x08000000 if os.name == "nt" else 0]
+
+
 def test_saved_vocals_belong_to_their_audio_file(tmp_path):
     (tmp_path / "song.mp3").write_bytes(b"12345")
     parser = load(tmp_path, HEAD + BODY)
