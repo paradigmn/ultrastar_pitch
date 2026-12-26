@@ -11,9 +11,9 @@ from ultrastar_pitch import cuenet, pitch_classifier, rmvpe, vocal_separator
 from ultrastar_pitch.cuenet import COMBO_MODEL_NAME, KINDS_MODEL_NAME, CueNet, binary_path
 from ultrastar_pitch.pitch_classifier import PitchClassifier
 from ultrastar_pitch.vocal_separator import (STFT_HOP, SeparationFailedError, SeparatorModelError, VocalSeparator, istft,
-                                             stft)
+                                             mask_istft, mask_stft, stft)
 
-SEGMENT = 8 * STFT_HOP + 300            # a short segment instead of 7.8 s, no whole number of hops
+SEGMENT = 8 * STFT_HOP + 300            # a short segment instead of 8 s, no whole number of hops
 
 
 # ------------------------------------------------------------------------------------------------ separation
@@ -48,14 +48,27 @@ def split_model(segment=SEGMENT):
                        [("spec_out", [1, 1] + spec[1:]), ("time_out", [1, 1, 2, segment])], run)
 
 
+def mask_model(segment=SEGMENT, spec=(1, 4, 2048, 12), meta=None, mask=1.0, shape=None):
+    """the model file of this version (only the STFT goes in): the vocals are the input times a complex number"""
+    def run(names, feeds):
+        assert names == ["mask"] and feeds["spec"].dtype == np.float32
+        out = np.zeros_like(feeds["spec"])
+        out[:, 0::2], out[:, 1::2] = np.real(mask), np.imag(mask)          # left and right channel
+        return [out]
+    return FakeSession([("spec", list(spec))], [("mask", list(shape or spec))], run,
+                       {"segment": str(segment)} if meta is None else meta)
+
+
 MODELS = {"four stems": lambda: whole_model(4, 3), "one stem": lambda: whole_model(1, 0),
-          "index in the metadata": lambda: whole_model(4, 2, meta={"vocals_index": "2"}), "without stft": split_model}
+          "index in the metadata": lambda: whole_model(4, 2, meta={"vocals_index": "2"}), "without stft": split_model,
+          "mask": mask_model}
 
 
 @pytest.mark.parametrize("name", list(MODELS))
 @pytest.mark.parametrize("samples", [500, SEGMENT, SEGMENT + 1, 3 * SEGMENT + 777])
 def test_separation_puts_the_chunks_together(monkeypatch, tmp_path, name, samples):
-    wav = np.random.RandomState(3).normal(0.05, 0.2, (2, samples)).astype(np.float32)
+    noise = np.random.RandomState(3).normal(0.05, 0.2, (2, samples + 2)).astype(np.float32)
+    wav = (noise[:, :-2] + 2 * noise[:, 1:-1] + noise[:, 2:]) / 4          # nothing at 22 kHz, that bin is not in "mask"
     calls = []
     vocals = separator(monkeypatch, tmp_path, MODELS[name]()).separate(wav, lambda done, total: calls.append((done, total)))
     assert vocals.shape == wav.shape and np.abs(vocals - wav).max() < 1e-4
@@ -95,6 +108,34 @@ def test_separation_errors(monkeypatch, tmp_path):
 def test_digital_silence_stays_silent(monkeypatch, tmp_path):
     vocals = separator(monkeypatch, tmp_path, split_model()).separate(np.zeros((2, 2 * SEGMENT), dtype=np.float32))
     assert np.isfinite(vocals).all() and np.abs(vocals).max() < 1e-6
+
+
+def test_the_mask_is_applied_to_the_spectrum(monkeypatch, tmp_path):
+    """half as loud, and a quarter of a period later: both parts of the mask and both channels are in the right place"""
+    t = np.arange(SEGMENT) / 44100
+    wav = np.stack([np.sin(2 * np.pi * 440 * t), 0.3 * np.sin(2 * np.pi * 3000 * t)]).astype(np.float32)
+    vocals = separator(monkeypatch, tmp_path, mask_model(mask=-0.5j)).separate(wav)
+    later = np.stack([-0.5 * np.cos(2 * np.pi * 440 * t), -0.15 * np.cos(2 * np.pi * 3000 * t)])
+    inner = slice(4 * STFT_HOP, SEGMENT - 4 * STFT_HOP)
+    assert np.abs(vocals - later)[:, inner].max() < 1e-3
+
+
+@pytest.mark.parametrize("wrong", [dict(meta={}), dict(meta={"segment": "eight"}), dict(segment=9 * STFT_HOP + 1),
+                                   dict(spec=(1, 2, 2048, 12)), dict(spec=(1, 4, 2048, "T")), dict(shape=(1, 4, 2048, 11)),
+                                   dict(meta={"segment": str(SEGMENT), "vocals_index": "3"})])
+def test_mask_models_that_do_not_fit(monkeypatch, tmp_path, wrong):
+    """no or a too long chunk length, other shapes: an error that names the file instead of wrong vocals"""
+    with pytest.raises(SeparatorModelError, match="separator.onnx"):
+        separator(monkeypatch, tmp_path, mask_model(**wrong))
+
+
+@pytest.mark.parametrize("samples, frames", [(20000, 24), (21 * STFT_HOP, 24)])
+def test_mask_stft_and_its_inverse(samples, frames):
+    """the inverse gives the whole signal back, also at its ends (only 22 kHz, the highest of 2049 bins, is missing)"""
+    t = np.arange(samples) / 44100
+    x = np.stack([np.cos(2 * np.pi * 440 * t), np.sin(2 * np.pi * 3000 * t + 1)]).astype(np.float32)
+    z = mask_stft(x, frames)
+    assert z.shape == (2, 2048, frames) and np.abs(mask_istft(z, samples) - x).max() < 1e-3
 
 
 def test_inverse_stft():
@@ -231,5 +272,6 @@ def test_very_short_audio(classifier):
     assert scores.shape == (2, 12) and np.isfinite(scores).all()
 
 
-def test_separator_module_knows_both_file_names():
-    assert vocal_separator.MODEL_FILE_NAMES == ("htdemucs_vocals_nostft_2026_12_15.onnx", "htdemucs_vocals.onnx")
+def test_separator_module_knows_the_files_of_earlier_versions():
+    assert vocal_separator.MODEL_FILE_NAMES == ("scformer_vocals_2026_12_25.onnx", "htdemucs_vocals_nostft_2026_12_15.onnx",
+                                                "htdemucs_vocals.onnx")

@@ -43,9 +43,10 @@ command line stops it within seconds: the current song gets no file, the finishe
 that are separated already (`vocals.wav`) stay as well and save time in the next run.
 
 ### optional models (better accuracy, automatic timing)
-Three large models are not part of the package, because of their size. They are published in the pre-releases
-[models-v1](https://github.com/paradigmn/ultrastar_pitch/releases/tag/models-v1) and
-[models-v3](https://github.com/paradigmn/ultrastar_pitch/releases/tag/models-v3) and can be downloaded with
+Three large models are not part of the package, because of their size (407 MB together). They are published in the
+pre-releases [models-v1](https://github.com/paradigmn/ultrastar_pitch/releases/tag/models-v1),
+[models-v3](https://github.com/paradigmn/ultrastar_pitch/releases/tag/models-v3) and
+[models-v4](https://github.com/paradigmn/ultrastar_pitch/releases/tag/models-v4) and can be downloaded with
 `ultrastar-pitch --download-models` (or the button in the gui), which checks the SHA-256 checksums and puts
 them into the user data folder. The tool looks for them in
 `$ULTRASTAR_PITCH_RMVPE_MODEL` / `$ULTRASTAR_PITCH_VOCAL_MODEL` / `$ULTRASTAR_PITCH_CTC_MODEL`, next to the binary,
@@ -59,32 +60,30 @@ in a `models/` folder next to the sources; the path can also be given with `--rm
   finds 75 % of the pitch classes (timing of the file, without postprocessing); with RMVPE, the timing check,
   the tuning correction and the postprocessing the tool finds 84 %. Without it the built-in classifier is used
   alone.
-* **htdemucs_vocals_nostft_2026_12_15.onnx** (91 MB, models-v3): the vocal separation model (export instructions in
-  `dev/`). It is the network of `htdemucs_vocals_fp16.onnx` (models-v1) without the STFT, which the tool computes
-  itself, so the file is smaller and a bit faster; the songs are separated in chunks of 7.8 s that overlap by 0.16 s
-  (0.25 of a chunk up to version 2.0.0), which saves about a quarter of the time with nearly the same results. A
-  `htdemucs_vocals.onnx` of version 2.0.0 is still used if the new file is missing. With `-s`
-  the vocals are isolated first (slow: about 25 s per minute of audio on a cpu with 8 threads, seconds on a gpu)
-  and saved as `vocals.wav` next to the note file, so it is only done once. Both models then run on the mix and on
-  the vocals and the votes are combined: another +0.8 points (83.8 % -> 84.6 % on 197 songs with the models of version
-  2.0.0; newer numbers under accuracy). An existing `vocals.wav` or a `#VOCALS`
-  header (e.g. from [spleeter](https://github.com/deezer/spleeter)) is used automatically.  
-  License: the weights are those of [Demucs](https://github.com/adefossez/demucs) (`htdemucs_ft`). They are not covered
-  by the MIT license of its code; their author provides them
-  [only for scientific purposes](https://github.com/facebookresearch/demucs/issues/327#issuecomment-1134828611). Check
-  whether you may use the file, above all commercially (details in
-  [THIRD_PARTY_NOTICES.md](https://github.com/paradigmn/ultrastar_pitch/blob/master/THIRD_PARTY_NOTICES.md)). The pitch
-  detection works without it, `-s` and the automatic timing need it.
+* **scformer_vocals_2026_12_25.onnx** (32 MB, MIT, models-v4): the vocal separation model, SC-Former Small of
+  [Music-Source-Separation-Training](https://github.com/ZFTurbo/Music-Source-Separation-Training/releases/tag/v1.0.24)
+  by Roman Solovyev (export instructions in `dev/`). With `-s` the vocals are isolated first (slow: about 22 s per
+  minute of audio on a cpu with 8 threads, seconds on a gpu) and saved as `vocals.wav` next to the note file, so it is
+  only done once. Both models then run on the mix and on the vocals and the votes are combined: another +0.8 points
+  (83.8 % -> 84.6 % on 197 songs with the models of version 2.0.0; newer numbers under accuracy). An existing
+  `vocals.wav` or a `#VOCALS` header (e.g. from [spleeter](https://github.com/deezer/spleeter)) is used automatically.
+  The pitch detection works without this model, `-s` and the automatic timing need it.  
+  License: the author publishes code and weights under the MIT license. The network was trained on MUSDB18-HQ and
+  MoisesDB, whose recordings may only be used for education and non-commercial research. Whether that restricts the
+  weights is not settled (details in
+  [THIRD_PARTY_NOTICES.md](https://github.com/paradigmn/ultrastar_pitch/blob/master/THIRD_PARTY_NOTICES.md)).  
+  The versions 2.0 to 2.2 separated the vocals with [Demucs](https://github.com/adefossez/demucs). Its file is still used
+  if the new one is missing, and a `vocals.wav` that they saved stays in use: delete it to separate the song again.
 * **ctc_lyrics_2026_12_14.onnx** with `ctc_lyrics_2026_12_14.onnx.json` (189 MB, MIT, models-v3): the lyrics
   alignment model of the automatic timing (below), a [wav2vec 2.0](https://huggingface.co/facebook/wav2vec2-base)
   model fine-tuned for sung lyrics (English, German and other languages in Latin letters).
 
 The downloads stay in the user data folder until they are deleted (it is not a temporary folder). Files of earlier
 versions are not deleted automatically: after a download, the gui lists the files this version no longer needs
-(`htdemucs_vocals.onnx` of version 2.0.0, which the new vocal model replaces, and leftovers of interrupted
-downloads) and deletes them only if you agree; on the command line `ultrastar-pitch --remove-old-models` does the
-same. Version 2.0.0 still uses `htdemucs_vocals.onnx` and downloads it again if it is missing. To remove all models,
-delete the folder.
+(the Demucs files, which the new vocal model replaces: `htdemucs_vocals_nostft_2026_12_15.onnx` of the versions 2.1 and
+2.2, `htdemucs_vocals.onnx` of version 2.0; and leftovers of interrupted downloads) and deletes them only if you agree;
+on the command line `ultrastar-pitch --remove-old-models` does the same. The older versions still use their files and
+download them again if they are missing. To remove all models, delete the folder.
 
 ### automatic timing (new note files)
 Besides the pitches of an existing note file, the tool can write a complete note file from an audio file and its
@@ -165,10 +164,30 @@ settings were chosen as well, so the gain may be a little smaller on other songs
 | text of the note file (249 songs) | words more than half a second off | 2.1 % | 1.5 % (`--exact-lyrics`: 1.4 %) |
 | | lines that start within 100 ms | 86.0 % | 87.0 % |
 
-The list of uncertain lines was checked on the same songs. With the text of the note file 3.4 % of the lines are listed;
-they hold 65 % of the words that are more than half a second off, and 59 % of them really have such a word. With lyrics
-from the web 5.0 % are listed, 46 % and 39 %. Correcting them once with `@1:15` removed 39 % of the words that are more
-than half a second off (web: 24 %), simulated with times that are up to half a second off themselves.
+These numbers were measured with the vocal separation of the versions 2.1 and 2.2 (Demucs). With SC-Former, on the same
+songs, 1.6 instead of 1.5 % of the words are more than half a second off with the text of the note file, and 1.5 instead of
+1.2 % with lyrics from the web; the other measures stay the same within 0.2 points.
+
+On the 288 songs above, on which none of these settings was chosen, the gain of version 2.2.0 is confirmed, and both
+separations are equally good (lyrics and syllables of the note files):
+
+| measure | 2.1.0 | 2.2.0 (Demucs) | now (SC-Former) |
+|---|---|---|---|
+| words more than half a second off | 2.5 % | 1.7 % | 1.5 % |
+| words that start within 50 ms | 51 % | 51 % | 52 % |
+| words that start within 100 ms | 83 % | 84 % | 84 % |
+| lines that start within 100 ms | 81 % | 82 % | 82 % |
+
+Over all songs the difference between the two separations is not more than chance. German songs lost a little (1.0 instead
+of 0.7 % of the words more than half a second off), English songs gained (2.2 instead of 2.9 %); a few songs make up most
+of both.
+
+The list of uncertain lines was checked on the validation songs with version 2.2.0. With the text of the note file 3.4 % of
+the lines are listed; they hold 65 % of the words that are more than half a second off, and 59 % of them really have such a
+word. With lyrics from the web 5.0 % are listed, 46 % and 39 %. Correcting them once with `@1:15` removed 39 % of the words
+that are more than half a second off (web: 24 %), simulated with times that are up to half a second off themselves. On the
+288 songs the list finds less: 3.4 % of the lines hold 47 % of these words (version 2.2.0: 53 %), 54 % of them really have
+one, and correcting them once removed 30 %.
 
 The result is a first draft to check and correct in an editor: first the lines the program lists, then ad-libs and
 backing vocals that are as loud as the lead, which can still pull a syllable away from its place. With the lyrics of
@@ -242,7 +261,7 @@ Command line options for non-graphical execution:
 | -g   | enable graphical user interface       |
 | -m   | disable stochastic postprocessing     |
 | -s   | separate the vocals first (needs the separation model), result is reused next time |
-| --vocal-model | path of the vocal separation model (htdemucs_vocals_nostft_2026_12_15.onnx) |
+| --vocal-model | path of the vocal separation model (scformer_vocals_2026_12_25.onnx) |
 | --rmvpe-model | path of the RMVPE pitch model (rmvpe.onnx)       |
 | --no-rmvpe | use the built-in classifier only                    |
 | --no-timing-correction | analyse the notes exactly at the timing of the file |
@@ -311,7 +330,7 @@ The precision of this method changes greatly with the analyzed audio. For exampl
 
 Measured end-to-end on the 288 songs of the timing measurement above (not used for training or tuning), version 2.1.0
 gets 84.8 % of the notes exact (85.6 % with vocals), version 2.0.0 84.9 % (85.8 %). Version 2.2.0 uses the models of
-2.1.0 and gives the same pitches. These models were trained without the notes whose label four other votes contradict
+2.1.0 and gives the same pitches; with the vocals of SC-Former instead of Demucs it is 85.7 %. These models were trained without the notes whose label four other votes contradict
 (RMVPE and the network of version 2.0.0, each on the mix and on the vocals, agree on another pitch class; in listening
 checks of such notes of at least 0.15 s the label alone was right in none of 55 decided cases). On the 94 % of the notes
 without this flag they get 89.0 % (90.0 % with vocals), the models of 2.0.0 88.8 % (89.8 %); on the flagged notes they
@@ -328,7 +347,7 @@ The software consists of various modules:
 | StochasticPostprocessor | increase prediction accuracy by applying stochastics       |
 | repetition_pooling      | share the scores of repeated phrases (postprocessing)      |
 | context_model           | correct uncertain notes from their neighbours (postprocessing) |
-| VocalSeparator          | isolate the vocals with the Demucs onnx model (optional)   |
+| VocalSeparator          | isolate the vocals with SC-Former, or Demucs files of earlier versions (optional) |
 | rmvpe                   | RMVPE pitch model and the note features derived from it    |
 | tuning_correction       | tuning offset, pitch class per segment, global transposition |
 | timing_check            | offset, fit and tempo drift between notes and singing      |
@@ -389,9 +408,9 @@ dictionaries, and its lyrics alignment model is a fine-tuning of
 [oliverguhr/wav2vec2-base-german-cv9](https://huggingface.co/oliverguhr/wav2vec2-base-german-cv9) (MIT), itself a
 fine-tuning of [facebook/wav2vec2-base](https://huggingface.co/facebook/wav2vec2-base) (Apache 2.0). The other two optional
 models are [RMVPE](https://github.com/Dream-High/RMVPE), in the ONNX version of
-[Scicom](https://huggingface.co/Scicom-intl/rmvpe-onnx), and the vocal separation of
-[Demucs](https://github.com/adefossez/demucs). All licenses are in
-[THIRD_PARTY_NOTICES.md](https://github.com/paradigmn/ultrastar_pitch/blob/master/THIRD_PARTY_NOTICES.md).
+[Scicom](https://huggingface.co/Scicom-intl/rmvpe-onnx), and the vocal separation network SC-Former Small of Roman
+Solovyev's [Music-Source-Separation-Training](https://github.com/ZFTurbo/Music-Source-Separation-Training). All licenses
+are in [THIRD_PARTY_NOTICES.md](https://github.com/paradigmn/ultrastar_pitch/blob/master/THIRD_PARTY_NOTICES.md).
 
 ### todo
 * automatic timing: number words for the languages other than English and German

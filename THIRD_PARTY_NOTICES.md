@@ -113,16 +113,35 @@ contain it.
   Polyphonic Music", https://arxiv.org/abs/2306.15412): Apache License 2.0
   (https://www.apache.org/licenses/LICENSE-2.0).
 
-## Demucs vocal separation model (models pre-releases only)
+## SC-Former vocal separation model (models pre-releases only)
+
+Source: https://github.com/ZFTurbo/Music-Source-Separation-Training (release v1.0.24, 30 November 2026)
+
+The vocal separation model (`scformer_vocals_2026_12_25.onnx` in the pre-release `models-v4`) is an ONNX conversion of
+SC-Former Small from there (`scformer_fp16_musdb_moises_sdr_9.3759.ckpt`), made with `dev/export_scformer_vocals.py`. It
+contains the network without the parts for the other three stems; the values of the weights are not changed. The
+application downloads it with `--download-models`; the repository, the Python package and the binaries do not contain
+it. The option `-s` and the automatic timing need the model, the pitch detection works without it.
+
+- License: the release page states "Licence: MIT", for code and weights; the author confirms it for the weights of his
+  models (https://github.com/ZFTurbo/Music-Source-Separation-Training/issues/245, 25 September 2026). MIT License,
+  Copyright (c) 2024 Roman Solovyev (ZFTurbo). The permission notice and the disclaimer are, word for word, those of the
+  MIT License printed under ultrastar-scripts above; the pre-release `models-v4` contains the license file.
+- **The recordings the network was trained on are not free:** MUSDB18-HQ is provided for educational purposes only
+  (https://zenodo.org/records/3338373), MoisesDB under the Creative Commons license BY-NC-SA 4.0
+  (https://github.com/moises-ai/moises-db). The model contains no recordings. Whether such restrictions pass from the
+  training data to the weights is not settled legally; whether you may use the model for your purpose, in particular
+  commercially, is your own responsibility.
+
+## Demucs vocal separation model (models pre-releases only, versions 2.0 to 2.2)
 
 Source: https://github.com/adefossez/demucs (before: https://github.com/facebookresearch/demucs)
 
-The vocal separation models (`htdemucs_vocals_nostft_2026_12_15.onnx` in the pre-release `models-v3`,
-`htdemucs_vocals.onnx` and `htdemucs_vocals_fp16.onnx` in `models-v1`) are ONNX conversions of the vocals model of
-the pretrained `htdemucs_ft` (Hybrid Transformer Demucs), made with `dev/export_demucs_vocals.py`; the values of the
-weights are not changed. The application downloads the first one with `--download-models`; the repository, the
-Python package and the binaries do not contain them. The option `-s` and the automatic timing need the model, the
-pitch detection works without it.
+The versions 2.0 to 2.2 of ultrastar_pitch separate the vocals with Demucs; later versions no longer download it, but
+use an installed file if the model above is missing. The files (`htdemucs_vocals_nostft_2026_12_15.onnx` in the
+pre-release `models-v3`, `htdemucs_vocals.onnx` and `htdemucs_vocals_fp16.onnx` in `models-v1`) are ONNX conversions of
+the vocals model of the pretrained `htdemucs_ft` (Hybrid Transformer Demucs), made with `dev/export_demucs_vocals.py`;
+the values of the weights are not changed. The repository, the Python package and the binaries do not contain them.
 
 - The code of Demucs is available under the MIT License, Copyright (c) Meta Platforms, Inc. and affiliates.
 - **The weights are not covered by this license, and there is no other one that allows their use for every

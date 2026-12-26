@@ -8,7 +8,8 @@ import urllib.request
 import pytest
 
 from ultrastar_pitch import model_download, model_files
-from ultrastar_pitch.model_download import ModelDownloadError, ModelFile, download_model, obsolete_files
+from ultrastar_pitch.model_download import (ModelDownloadError, ModelFile, describe_obsolete, download_model,
+                                            obsolete_files)
 from ultrastar_pitch.progress import Cancelled
 
 CONTENT = b"network" * 1000
@@ -79,6 +80,18 @@ def test_old_files_are_offered_only_if_their_replacement_is_there(server, tmp_pa
     assert model_download.remove_files([str(part)]) == [] and mine.exists() and not part.exists()
 
 
+def test_the_note_names_the_versions_that_still_use_a_file(server, tmp_path):
+    for name in model_files.VOCAL_MODEL_FILE_NAMES:
+        (tmp_path / name).write_bytes(b"x" * 10)
+    download_model("vocals", str(tmp_path))
+    lines, note = describe_obsolete(obsolete_files(str(tmp_path)))
+    assert lines == ["htdemucs_vocals.onnx (< 1 MB)", "htdemucs_vocals_nostft_2026_12_15.onnx (< 1 MB)"]
+    assert note == ("earlier versions still use htdemucs_vocals.onnx (version 2.0) and htdemucs_vocals_nostft_2026_12_15.onnx "
+                    "(version 2.1 and 2.2) and would download them again")
+    assert describe_obsolete([(str(tmp_path / "new.onnx.ab12.part"), 10 ** 6)]) == (
+        ["new.onnx.ab12.part (1 MB, interrupted download)"], None)
+
+
 def test_a_running_download_is_not_offered(server, tmp_path):
     part = tmp_path / "new.onnx.ab12.part"
     part.write_bytes(b"x")
@@ -88,11 +101,13 @@ def test_a_running_download_is_not_offered(server, tmp_path):
 def test_search_order(isolated, tmp_path, monkeypatch):
     folder = isolated / "ultrastar_pitch"
     folder.mkdir()
-    new, old = model_files.VOCAL_MODEL_FILE_NAMES
+    new, old, oldest = model_files.VOCAL_MODEL_FILE_NAMES
     find = lambda: model_files.find_model(model_files.VOCAL_MODEL_FILE_NAMES, model_files.VOCAL_MODEL_ENV_VAR)  # noqa: E731
     assert find() is None
+    (folder / oldest).write_bytes(b"x")
+    assert find() == str(folder / oldest)                                  # the files of earlier versions still work
     (folder / old).write_bytes(b"x")
-    assert find() == str(folder / old)                                     # the file of version 2.0.0 still works
+    assert find() == str(folder / old)
     (folder / new).write_bytes(b"x")
     assert find() == str(folder / new)
     own = tmp_path / "own.onnx"
@@ -105,4 +120,4 @@ def test_search_order(isolated, tmp_path, monkeypatch):
 def test_the_list_of_downloads():
     for files in model_download.MODELS.values():
         for model in files:
-            assert len(model.sha256) == 64 and model.size > 0 and model.release in ("models-v1", "models-v3")
+            assert len(model.sha256) == 64 and model.size > 0 and model.release in ("models-v1", "models-v3", "models-v4")

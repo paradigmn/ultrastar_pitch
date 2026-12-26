@@ -3,28 +3,32 @@
 
 """
 @file          vocal_separator.py
-@brief         isolate the vocals of a song with an exported HTDemucs (Demucs v4) onnx model
+@brief         isolate the vocals of a song with an onnx model (SC-Former Small, or HTDemucs of earlier versions)
 @author        paradigm
 
-Two kinds of model files are supported, both exported with dev/export_demucs_vocals.py:
-  - one input `input` (1, 2, N): the whole HTDemucs including its STFT and inverse STFT, output (1, S, 2, N) with
-    S stems (with --vocals-only one, the vocals channel is found automatically, see VocalSeparator); this is
-    htdemucs_vocals.onnx of the release models-v1;
-  - two inputs `input` (1, 2, N) and `spec` (1, 2, 2048, T, 2) (--no-stft): the network without the STFT, which is
-    computed here with numpy (stft / istft, the conventions of HTDemucs._spec / _ispec); outputs `spec_out`
-    (1, S, 2, 2048, T, 2) and `time_out` (1, S, 2, N), the vocals are time_out + istft(spec_out). Same weights,
-    smaller file (htdemucs_vocals_nostft_2026_12_15.onnx of the release models-v3) and a bit faster on the CPU.
-The input has a fixed length (7.8 s, 44.1 kHz, stereo), longer songs are processed in overlapping chunks, which
+Three kinds of model files are supported, told apart by their inputs:
+  - only `spec` (1, 4, 2048, T): SC-Former Small, exported with dev/export_scformer_vocals.py, the model of this
+    version (release models-v4). The input is the STFT of the mix (real and imaginary part of the left, then of the
+    right channel), the output `mask` (same shape) a complex mask: vocals = inverse STFT of mask * STFT. Both are
+    computed here with numpy (mask_stft / mask_istft). The metadata key "segment" gives the samples of a chunk;
+  - `input` (1, 2, N) and `spec` (1, 2, 2048, T, 2): HTDemucs (Demucs v4) without its STFT, exported with
+    dev/export_demucs_vocals.py --no-stft, the model of the versions 2.1 and 2.2 (release models-v3). The STFT is
+    computed here (stft / istft, the conventions of HTDemucs._spec / _ispec); outputs `spec_out`
+    (1, S, 2, 2048, T, 2) and `time_out` (1, S, 2, N), the vocals are time_out + istft(spec_out);
+  - only `input` (1, 2, N): the whole HTDemucs including its STFT and inverse STFT, output (1, S, 2, N) with S
+    stems (the vocals channel is found automatically, see VocalSeparator), the model of version 2.0 (models-v1).
+A chunk has a fixed length (8 s or 7.8 s, 44.1 kHz, stereo), longer songs are processed in overlapping chunks, which
 are blended with a triangular window (same scheme as demucs.apply.apply_model with shifts=0). The default overlap
 0.02 (a crossfade of 0.16 s) needs about a quarter less time than the 0.25 of demucs and of ultrastar_pitch 2.0.0;
-measured on 249 songs, the timing and pitch results stay within the noise of the 0.25 setting (dev/README.md).
+measured with HTDemucs on 249 songs, the timing and pitch results stay within the noise of the 0.25 setting, and
+SC-Former was measured with 0.02 only (dev/README.md).
 Only numpy and onnxruntime are needed, torch isn't.
 """
 
 import logging
 import os
 import sys
-from typing import Callable, Optional, Sequence
+from typing import Callable, Dict, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -35,7 +39,7 @@ from .onnx_providers import default_providers, log_device
 
 # overlap of the chunks (share of the chunk length); 0.25 up to version 2.0.0
 DEFAULT_OVERLAP = 0.02
-# STFT of HTDemucs (_spec / _ispec): 4096 samples, hop 1024, periodic Hann window, normalized
+# STFT of both networks: 4096 samples, hop 1024 (window, padding and scaling differ, see stft and mask_stft)
 STFT_N_FFT = 4096
 STFT_HOP = 1024
 
@@ -54,8 +58,8 @@ class SeparationFailedError(VocalSeparatorError):
 
 def default_model_path() -> Optional[str]:
     """ path of the separation model ($ULTRASTAR_PITCH_VOCAL_MODEL, executable folder, user data
-        folder, models/ next to the sources) or None; in every folder the file without STFT
-        (htdemucs_vocals_nostft_2026_12_15.onnx) is preferred to htdemucs_vocals.onnx """
+        folder, models/ next to the sources) or None; in every folder the model of this version is preferred to
+        the files of earlier versions (order of model_files.VOCAL_MODEL_FILE_NAMES) """
     return find_model(MODEL_FILE_NAMES, MODEL_ENV_VAR)
 
 
@@ -85,28 +89,54 @@ def stft(x: np.ndarray) -> np.ndarray:
     return np.stack([z.real, z.imag], -1).astype(np.float32)
 
 
+def _overlap_add(frames: np.ndarray, window: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """ frames (..., T, 4096), already multiplied by the window -> their sum at a distance of one hop and the sum of
+        the squared windows (the envelope to divide by), both of length (T + 3) * 1024 """
+    n, per = frames.shape[-2], STFT_N_FFT // STFT_HOP
+    blocks = frames.reshape(frames.shape[:-1] + (per, STFT_HOP))
+    y = np.zeros(frames.shape[:-2] + (n + per - 1, STFT_HOP))
+    env = np.zeros((n + per - 1, STFT_HOP))
+    window_sq = (window ** 2).reshape(per, STFT_HOP)
+    for k in range(per):
+        y[..., k:k + n, :] += blocks[..., :, k, :]
+        env[k:k + n] += window_sq[k]
+    return y.reshape(y.shape[:-2] + (-1,)), env.reshape(-1)
+
+
 def istft(z: np.ndarray, length: int) -> np.ndarray:
     """ HTDemucs._ispec: z (..., 2048, T, 2) -> (..., length) float32; the inverse of stft (torch.istft with
         center and length, the window-square envelope divided out); computed in float64 """
     window = _hann(STFT_N_FFT)
     zc = z[..., 0].astype(np.float64) + 1j * z[..., 1].astype(np.float64)
     zc = np.pad(zc, [(0, 0)] * (zc.ndim - 2) + [(0, 1), (2, 2)])          # Nyquist bin, two frames on each side
-    n = zc.shape[-1]
     frames = np.fft.irfft(np.swapaxes(zc, -1, -2), n=STFT_N_FFT, axis=-1) * (np.sqrt(STFT_N_FFT) * window)
-    per = STFT_N_FFT // STFT_HOP
-    blocks = frames.reshape(frames.shape[:-1] + (per, STFT_HOP))
-    y = np.zeros(frames.shape[:-2] + (n + per - 1, STFT_HOP))
-    env = np.zeros((n + per - 1, STFT_HOP))
-    window_sq = (window ** 2).reshape(per, STFT_HOP)
-    for k in range(per):                                                    # overlap-add
-        y[..., k:k + n, :] += blocks[..., :, k, :]
-        env[k:k + n] += window_sq[k]
-    y = y.reshape(y.shape[:-2] + (-1,))
-    env = env.reshape(-1)
+    y, env = _overlap_add(frames, window)
     pad = STFT_HOP // 2 * 3
     used = STFT_HOP * (-(-length // STFT_HOP)) + 2 * pad
     y = y[..., STFT_N_FFT // 2:STFT_N_FFT // 2 + used] / env[STFT_N_FFT // 2:STFT_N_FFT // 2 + used]
     return y[..., pad:pad + length].astype(np.float32)
+
+
+def _mask_window() -> np.ndarray:
+    """ window of SC-Former: a symmetric Hann window of 4098 points without the zeros at its ends """
+    return 0.5 * (1 - np.cos(2 * np.pi * (np.arange(STFT_N_FFT) + 1) / (STFT_N_FFT + 1)))
+
+
+def mask_stft(x: np.ndarray, n_frames: int) -> np.ndarray:
+    """ STFT of SC-Former: x (2, N) -> (2, 2048, n_frames) complex; the first frame ends with the first hop of the
+        signal, zeros around the signal, no scaling, without the Nyquist bin; computed in float64 """
+    left = STFT_N_FFT - STFT_HOP
+    y = _pad_last(x.astype(np.float64), left, n_frames * STFT_HOP - x.shape[-1], "constant")
+    frames = np.lib.stride_tricks.sliding_window_view(y, STFT_N_FFT, axis=-1)[..., ::STFT_HOP, :]
+    return np.swapaxes(np.fft.rfft(frames * _mask_window(), axis=-1)[..., :-1], -1, -2)
+
+
+def mask_istft(z: np.ndarray, length: int) -> np.ndarray:
+    """ the inverse of mask_stft: z (2, 2048, T) complex -> (2, length) float32; computed in float64 """
+    window, left = _mask_window(), STFT_N_FFT - STFT_HOP
+    frames = np.fft.irfft(np.pad(np.swapaxes(z, -1, -2), ((0, 0), (0, 0), (0, 1))), n=STFT_N_FFT, axis=-1) * window
+    y, env = _overlap_add(frames, window)
+    return (y[:, left:left + length] / env[left:left + length]).astype(np.float32)
 
 
 class VocalSeparator:
@@ -123,9 +153,9 @@ class VocalSeparator:
         providers: Optional[Sequence[str]] = None,
     ):
         """ load the onnx model, vocals_index is the vocals channel of the model output.
-            None (default) detects it: the onnx metadata key "vocals_index" if present (written by
-            export_demucs_vocals.py), else 0 for a model with a single output stem, else 3 (drums,
-            bass, other, vocals). num_threads=0 lets onnxruntime decide """
+            None (default) detects it: the onnx metadata key "vocals_index" if present (written by the
+            export scripts), else 0 for a model with a single output stem, else 3 (drums, bass, other,
+            vocals). num_threads=0 lets onnxruntime decide """
         if not 0 <= overlap < 1:
             raise ValueError("overlap has to be in the range [0, 1)")
         model_path = os.fspath(model_path)
@@ -148,20 +178,24 @@ class VocalSeparator:
             ) from err
         inputs = {i.name: i.shape for i in self._session.get_inputs()}
         outputs = {o.name: o.shape for o in self._session.get_outputs()}
+        metadata = self._metadata()
+        self._mask = set(inputs) == {"spec"}
         self._split = set(inputs) == {"input", "spec"}
-        if self._split:
+        if self._mask:
+            in_shape, stems = [1, 2, metadata.get("segment", 0)], 1
+        elif self._split:
             in_shape = inputs["input"]
             spec_out = outputs.get("spec_out") or []
             stems = spec_out[1] if len(spec_out) > 1 else None    # an unusable shape fails the signature check below
         else:
             in_shape = self._session.get_inputs()[0].shape
             stems = self._session.get_outputs()[0].shape[1] if len(self._session.get_outputs()[0].shape) == 4 else None
-        if vocals_index is None:
-            vocals_index = self._detect_vocals_index(stems)
-        if not self._valid_signature(inputs, outputs, vocals_index):
+        if vocals_index is None:                # a single stem is the vocals, HTDemucs has them behind the other three
+            vocals_index = metadata.get("vocals_index", 0 if stems == 1 else 3)
+        if not self._valid_signature(inputs, outputs, vocals_index, metadata.get("segment", 0)):
             raise SeparatorModelError(
-                "'{0}' is not a fixed length HTDemucs model (inputs {1}, outputs {2}, "
-                "vocals index {3})".format(model_path, inputs, outputs, vocals_index)
+                "'{0}' is not a supported separation model (inputs {1}, outputs {2}, vocals index {3}, metadata {4})"
+                .format(model_path, inputs, outputs, vocals_index, metadata)
             )
         self.model_name = os.path.basename(model_path)
         log_device(logger, self.model_name, self._session, requested)
@@ -170,12 +204,18 @@ class VocalSeparator:
         self._vocals_index = vocals_index
         self._overlap = overlap
 
-    def _valid_signature(self, inputs: dict, outputs: dict, vocals_index: int) -> bool:
-        """ fixed input length, stereo, the vocals index within the stems; for the model without STFT all four
-            shapes (time_out may have symbolic dimensions, it is checked when the model runs) """
+    def _valid_signature(self, inputs: dict, outputs: dict, vocals_index: int, segment: int) -> bool:
+        """ fixed input length (segment: that of the metadata, for SC-Former), stereo, the vocals index within the
+            stems; for the models without STFT all shapes (time_out may have symbolic dimensions, it is checked when
+            the model runs) """
         def fixed(dim) -> bool:
             return isinstance(dim, int) and dim > 0
 
+        if self._mask:
+            spec = inputs["spec"]           # every sample of the chunk lies in four frames
+            return (len(spec) == 4 and spec[:3] == [1, 4, STFT_N_FFT // 2] and fixed(spec[3])
+                    and outputs.get("mask") == spec and vocals_index == 0
+                    and 0 < segment <= spec[3] * STFT_HOP - (STFT_N_FFT - STFT_HOP))
         if not self._split:
             if len(inputs) != 1 or len(outputs) < 1:
                 return False
@@ -196,21 +236,29 @@ class VocalSeparator:
             return False
         return 0 <= vocals_index < spec_out[1]
 
-    def _detect_vocals_index(self, stems: Optional[int]) -> int:
-        """ vocals channel of the model output: onnx metadata, else single stem -> 0, else 3 """
+    def _metadata(self) -> Dict[str, int]:
+        """ the numbers "vocals_index" and "segment" of the onnx metadata, as far as the file has them """
+        found = {}
         try:
             meta = self._session.get_modelmeta().custom_metadata_map or {}
-            if "vocals_index" in meta:
-                return int(meta["vocals_index"])
+            for key in ("vocals_index", "segment"):
+                if key in meta:
+                    found[key] = int(meta[key])
         except Exception:  # metadata is optional, don't fail because of it
             logger.debug("can't read the onnx metadata", exc_info=True)
-        if stems == 1:
-            return 0
-        return 3
+        return found
 
     def _vocals(self, chunk: np.ndarray) -> np.ndarray:
-        """ the vocals (2, segment) of one normalised chunk (2, segment) """
+        """ the vocals (2, segment) of one chunk (2, segment), which is normalised for HTDemucs """
         segment = self._segment
+        if self._mask:
+            spec = mask_stft(chunk, self._session.get_inputs()[0].shape[3])
+            planes = np.stack([spec.real, spec.imag], 1).reshape((1, 4) + spec.shape[1:]).astype(np.float32)
+            mask = self._session.run(["mask"], {"spec": planes})[0]
+            if mask.shape != planes.shape:
+                raise SeparationFailedError("unexpected model output shape {0}".format(mask.shape))
+            mask = mask.reshape((2, 2) + spec.shape[1:]).astype(np.float64)
+            return mask_istft(spec * (mask[:, 0] + 1j * mask[:, 1]), segment)
         if not self._split:
             stems = self._session.run(None, {self._input_name: chunk[None]})[0]
             if stems.shape[-1] != segment or stems.shape[-2] != 2:
@@ -237,10 +285,11 @@ class VocalSeparator:
         if not np.isfinite(wav).all():
             raise SeparationFailedError("the audio signal contains NaN or infinite values")
         segment = self._segment
-        # the model expects normalised audio, the original level is restored afterwards
-        mono = wav.mean(0)
-        mean = mono.mean()
-        std = mono.std(ddof=1) + 1e-8 if n_samples > 1 else 1e-8
+        mean, std = np.float32(0), np.float32(1)        # SC-Former was trained with the audio as it is
+        if not self._mask:      # HTDemucs expects normalised audio, the original level is restored afterwards
+            mono = wav.mean(0)
+            mean = mono.mean()
+            std = mono.std(ddof=1) + 1e-8 if n_samples > 1 else 1e-8
         wav_norm = (wav - mean) / std
         stride = int((1 - self._overlap) * segment)
         # triangular window with maximum in the middle of the chunk

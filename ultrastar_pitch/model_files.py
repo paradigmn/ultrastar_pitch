@@ -16,13 +16,14 @@ logger = logging.getLogger(__name__)
 
 # environment variables and file names of the optional models
 VOCAL_MODEL_ENV_VAR = "ULTRASTAR_PITCH_VOCAL_MODEL"
-# export of the Demucs vocals model with the vocals stem only and without the STFT (dev/export_demucs_vocals.py
-# --vocals-only --no-stft, release models-v3); the file of the release models-v1 with the STFT inside
-# (htdemucs_vocals.onnx, the name ultrastar_pitch 2.0.0 downloads and checks) is still used when it is the only one.
-# The old name must never hold the model without STFT: version 2.0.0 can't run it.
-VOCAL_MODEL_FILE_NAME = "htdemucs_vocals_nostft_2026_12_15.onnx"
+# the vocal separation: SC-Former Small (dev/export_scformer_vocals.py, release models-v4). The Demucs files of
+# earlier versions are still used when the new file is missing: the one without STFT (versions 2.1 and 2.2, release
+# models-v3), then the one with the STFT inside (version 2.0, release models-v1). A file name never changes its
+# content: every version checks the checksum of the names it knows.
+VOCAL_MODEL_FILE_NAME = "scformer_vocals_2026_12_25.onnx"
+VOCAL_MODEL_FILE_NAME_V3 = "htdemucs_vocals_nostft_2026_12_15.onnx"
 VOCAL_MODEL_FILE_NAME_V1 = "htdemucs_vocals.onnx"
-VOCAL_MODEL_FILE_NAMES = (VOCAL_MODEL_FILE_NAME, VOCAL_MODEL_FILE_NAME_V1)
+VOCAL_MODEL_FILE_NAMES = (VOCAL_MODEL_FILE_NAME, VOCAL_MODEL_FILE_NAME_V3, VOCAL_MODEL_FILE_NAME_V1)
 RMVPE_MODEL_ENV_VAR = "ULTRASTAR_PITCH_RMVPE_MODEL"
 RMVPE_MODEL_FILE_NAME = "rmvpe.onnx"
 # character CTC model of the automatic timing (release models-v3), with its sidecar <name>.json

@@ -10,11 +10,11 @@ The package itself lives in `ultrastar_pitch/`; everything here is for developme
 | `dev/results/` | measurement results (`scores.csv` of `label_quality.py`, batch CSVs and logs) | no |
 | `dev/testdata/` | test audio and note files (`song.mp3`, `notes.txt`, ...) | no |
 | `tests/` (repo root) | automatic tests of the package (pytest, see "tests" in the main README), no songs or large models needed | yes |
-| `models/` (repo root) | large ONNX models: `rmvpe.onnx` (Hugging Face `Scicom-intl/rmvpe-onnx`), `htdemucs_vocals_nostft_2026_12_15.onnx` (the separation model without STFT of models-v3, `export_demucs_vocals.py --vocals-only --no-stft` + `onnx_fp16_storage.py --exact`), `htdemucs_vocals.onnx` (the float16 storage version of models-v1, `onnx_fp16_storage.py --constants` of the `export_demucs_vocals.py --vocals-only` export, which is kept as `htdemucs_vocals.fp32.onnx`), `ctc_lyrics_2026_12_14.onnx` + `.json` (the lyrics alignment model of models-v3) | no |
+| `models/` (repo root) | large ONNX models: `rmvpe.onnx` (Hugging Face `Scicom-intl/rmvpe-onnx`), `scformer_vocals_2026_12_25.onnx` (the separation model of models-v4, `export_scformer_vocals.py` + `onnx_fp16_storage.py --exact`), the Demucs files of earlier versions: `htdemucs_vocals_nostft_2026_12_15.onnx` (without STFT, models-v3, `export_demucs_vocals.py --vocals-only --no-stft` + `onnx_fp16_storage.py --exact`), `htdemucs_vocals.onnx` (the float16 storage version of models-v1, `onnx_fp16_storage.py --constants` of the `export_demucs_vocals.py --vocals-only` export, which is kept as `htdemucs_vocals.fp32.onnx`), `ctc_lyrics_2026_12_14.onnx` + `.json` (the lyrics alignment model of models-v3) | no |
 | `songs/` (repo root) | the karaoke song database | no |
 
 The vocal separation of the package looks for its model via the environment variable
-`ULTRASTAR_PITCH_VOCAL_MODEL`, the RMVPE model via `ULTRASTAR_PITCH_RMVPE_MODEL`, the lyrics alignment model via `ULTRASTAR_PITCH_CTC_MODEL`; all are also found in `models/` next to the sources (see `ultrastar_pitch/model_files.py`; for the separation the file without STFT is preferred to `htdemucs_vocals.onnx` in every folder). CLI: `-s/--separate`, `--vocal-model`, `--rmvpe-model`, `--no-rmvpe`, `--lyrics` (automatic timing), `--ctc-model`; GUI: checkbox, model paths and the dialog "Create from lyrics...".
+`ULTRASTAR_PITCH_VOCAL_MODEL`, the RMVPE model via `ULTRASTAR_PITCH_RMVPE_MODEL`, the lyrics alignment model via `ULTRASTAR_PITCH_CTC_MODEL`; all are also found in `models/` next to the sources (see `ultrastar_pitch/model_files.py`; for the separation SC-Former is preferred to the two Demucs files in every folder). CLI: `-s/--separate`, `--vocal-model`, `--rmvpe-model`, `--no-rmvpe`, `--lyrics` (automatic timing), `--ctc-model`; GUI: checkbox, model paths and the dialog "Create from lyrics...".
 
 ## Training data
 Note: The training data was removed to avoid copyright issues. If you are interested in the data, please contact me via e-mail.
@@ -300,7 +300,42 @@ Variants (2026-11-28, `dev/results/cuenet_experiments.md` has the per-run tables
 Val experiment on the pitch detection (not the timing): the scores of the default pipeline (mix, frame model + RMVPE, timing check offset and tuning as in `DetectionPipeline.note_scores`, without the postprocessing) pooled over windows that are wider or narrower than the annotated note (`dev/results/pitch_window_val.txt`, 100,914 notes). The pooling as it is (frames whose centre lies inside the note) is as good as any variant: end +20 ms +0.12 [+0.01 .. +0.23] points, into the following gap up to 40 ms +0.09 (n.s.), +-40 ms -0.34, +-100 ms -3.2 (-6.0 for notes shorter than 100 ms), into the gap up to 100 ms -0.7, end -20 ms -0.47. The frame model sees +-64 ms around every frame (2048 point FFT), RMVPE +-32 ms, so a wider context is already part of the scores. In the gaps after a note (30 .. 500 ms, neighbours of different pitch class) 73 % of the frames of the vocals are voiced; of those 32 % have the pitch class of the note before, 22 % that of the next note: singers partly hold the note longer than written, but the gap as a whole is not a clean pitch signal.
 ### ultrastar_pitch/tuning_correction.py
 Tuning offset, pitch class per segment and global transposition; lives in the package now because the pipeline uses it (`python ultrastar_pitch/tuning_correction.py --selftest`).
+### export_scformer_vocals.py
+Exports the vocals of SC-Former Small to ONNX, the separation model since 25 December 2026 (code and weights: release
+v1.0.24 of [Music-Source-Separation-Training](https://github.com/ZFTurbo/Music-Source-Separation-Training), MIT; training
+data MUSDB18-HQ + MoisesDB). It replaced HTDemucs because of the license and the size (31.8 instead of 90.7 MB). The
+graph is the network between the STFT and the complex mask with the vocals decoder only (13.8 of 20.0 million
+parameters); `ultrastar_pitch/vocal_separator.py` recognises the file by its only input `spec` and computes the STFT and
+its inverse with numpy (`mask_stft` / `mask_istft`, float64 inside), chunks of 8 s with the overlap 0.02, no
+normalisation of the input. The script prints the difference to the original network (one chunk: largest 1.2e-4 at a
+peak of 0.28). `onnx_fp16_storage.py --exact` makes the release file of models-v4 from it: the released weights are
+float16 already, only the four tables of the Fourier transforms along time stay in float32. The reversals of sequences
+(24 `Slice` with step -1, a quarter of the CPU time) are written as `Gather`, with identical output.
+
+Measured with the networks trained on HTDemucs vocals, unchanged, on the 249 val songs (paired, SC-Former minus HTDemucs):
+words more than 0.5 s off 1.49 -> 1.61 % (+0.11 [-0.08, +0.34]), within 50 ms 62.59 -> 62.51 % (-0.08 [-0.45, +0.30]),
+line starts within 100 ms 87.05 -> 87.07 %, right pitch classes with mix and vocals 89.60 -> 89.63 % (+0.02
+[-0.11, +0.15]); with lyrics from the web (188 songs) words more than 0.5 s off 1.25 -> 1.48 % (+0.23 [+0.03, +0.46]).
+CPU, 8 threads, 60 s of audio: 23.9 -> 21.8 s, peak memory 3.74 -> 2.45 GB; graphics card (RTX 5000), song of 170 s:
+7.4 -> 4.9 s, 3.1 GB both. The weights trained on MUSDB18-HQ alone were worse (1.72 % of the words more than 0.5 s off,
+within 50 ms -0.40 [-0.84, +0.02]).
+
+On the 288 independent songs of the timing measurement (one run, 26 December 2026, criteria fixed before it): words more
+than 0.5 s off 1.66 -> 1.53 % (-0.13 [-0.60, +0.21]; de 0.69 -> 1.00, en 2.93 -> 2.23, other 1.47 -> 1.38 %), within 50 ms
+51.45 -> 51.63 % (+0.18 [-0.18, +0.56]), line starts within 100 ms 82.11 -> 82.49 %, right pitch classes with mix and
+vocals 85.60 -> 85.74 % (+0.15 [-0.01, +0.36]). Without the five songs that change the most the first difference is -0.01
+[-0.12, +0.11]: equally good, not better.
+
+Tried on the 249 val songs on 26 December 2026 and not taken:
+- A larger overlap of the chunks, 0.25 and 0.5 (the default of the authors) instead of 0.02: 1.30 and 1.95 times the
+  computation, words more than 0.5 s off -0.03 [-0.18, +0.13] and -0.05 [-0.20, +0.07] points (average of both texts),
+  right pitch classes the same.
+- Training the networks behind the separation on SC-Former vocals, with their current weights as start: cuenet (6 epochs)
+  got no better. The loss of the lyrics model (3 epochs) fell by 1.2 % and the pitchnet (5 epochs) found 0.1 points more
+  pitch classes on the vocals alone, both with two seeds, but in the complete tool nothing changed: words more than 0.5 s
+  off 1.61 -> 1.61 %, with lyrics from the web 1.48 -> 1.47 %, right pitch classes 89.63 -> 89.64 %.
 ### export_demucs_vocals.py
+(The separation of the versions 2.0 to 2.2.)
 Exports the vocals model of the pretrained HTDemucs (`htdemucs_ft`) to ONNX; with `--vocals-only` this is the
 optional `htdemucs_vocals.onnx` of the release `models-v1` (304 MB, the file ultrastar_pitch 2.0.0 downloads). Later
 2.0 versions download `htdemucs_vocals_fp16.onnx` of the same release (154 MB, saved as `htdemucs_vocals.onnx`), made

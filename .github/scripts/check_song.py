@@ -10,7 +10,7 @@
     python .github/scripts/check_song.py --ffmpeg ffmpeg --work song-check python ultrastar_pitch_runner.py
 
 The program is called as on a command line:
-1. --download-models: the large models (466 MB) go into the work folder.
+1. --download-models: the large models (407 MB) go into the work folder.
 2. --lyrics: note files from a part of two songs and their lyrics. This needs every model and data file and the ffmpeg
    of the program. The lines have to begin where they begin in the published note files, and the pitches have to be
    those of the published file (one of the two files has no pitches).

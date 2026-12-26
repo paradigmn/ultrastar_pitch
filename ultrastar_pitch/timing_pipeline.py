@@ -7,7 +7,7 @@
 @author        paradigm
 
 Steps (the defaults of the development pipeline dev/timing_baseline_ctc.py as evaluated on the validation songs):
-  1. decode the mix (16 kHz mono) and separate the vocals (HTDemucs, vocal_separator.py);
+  1. decode the mix (16 kHz mono) and separate the vocals (SC-Former, vocal_separator.py);
   2. cuenet (cuenet.py) on vocals and mix: per 10 ms the probabilities of note activity, start and end, and of the
      note kinds; RMVPE on the vocals: the sung pitch per 10 ms;
   3. the CTC model (ctc_aligner.py) on the vocals, the lyrics split into syllables (lyrics.py) and aligned to it;
