@@ -30,6 +30,7 @@ from typing import Callable, Dict, List, NamedTuple, Optional, Sequence, Tuple
 import numpy as np
 
 from .lyrics import LyricsError
+from .onnx_providers import CPU, make_session
 
 logger = logging.getLogger(__name__)
 
@@ -37,10 +38,10 @@ SR = 16000
 CHUNK_S = 30.0                  # emission in chunks of 30 s (attention is quadratic in time) ...
 PAD_S = 2.0                     # ... with 2 s of context on both sides
 CUENET_FRAME_S = 0.01           # cuenet frames
-# inputs shorter than this run on the CPU when the model runs on CUDA: with 128 frames or fewer (under 41,360 samples;
-# the kernel of the positional convolution of wav2vec2 is 128 frames wide) one call takes about 14.4 GiB of GPU memory,
-# with 129 frames or more 10 MiB (measured 2026-12-17, onnxruntime 1.31.1, 16 GiB GPU; the last chunk of a song can be
-# that short); on the CPU these inputs take a fraction of a second
+# inputs shorter than this run on the CPU when the model runs on the graphics card. With CUDA and 128 frames or fewer (under
+# 41,360 samples; the kernel of the positional convolution of wav2vec2 is 128 frames wide) one call takes about 14.4 GiB of
+# GPU memory, with 129 frames or more 10 MiB (measured 2026-12-17, onnxruntime 1.31.1, 16 GiB GPU; the last chunk of a song
+# can be that short); on the CPU these inputs take a fraction of a second
 MIN_GPU_SAMPLES = 48000
 # weights of the cuenet terms: activity (without and with the wildcard) and onset
 ACT_WEIGHT, ACT_WEIGHT_WILDCARD, ACT_FLOOR, ACT_DILATE_S = 2.0, 1.0, 0.05, 0.1
@@ -80,7 +81,7 @@ class CtcModel:
         self.letters = frozenset(c for i, c in enumerate(self.labels)
                                  if i not in special and len(c) == 1 and (c.isalpha() or c == "'"))
         self.model_path = model_path
-        self._providers = list(providers or ["CPUExecutionProvider"])
+        self._providers = list(providers or [CPU])
         self._num_threads = num_threads
         self._session = None
         self._cpu_session = None
@@ -92,7 +93,7 @@ class CtcModel:
         options.log_severity_level = 3
         if self._num_threads > 0:
             options.intra_op_num_threads = self._num_threads
-        self._session = ort.InferenceSession(self.model_path, options, providers=self._providers)
+        self._session = make_session(self.model_path, options, self._providers)
         self._input = self._session.get_inputs()[0].name
         logger.info("CTC model %s on %s", self.model_path, self._session.get_providers())
 
@@ -113,10 +114,10 @@ class CtcModel:
         return "".join(out)
 
     def _session_for(self, n_samples: int):
-        """ the session for an input of n_samples: short inputs on the CPU if the model runs on CUDA """
+        """ the session for an input of n_samples: short inputs on the CPU if the model runs on the graphics card """
         if self._session is None:
             self._load()
-        if n_samples >= MIN_GPU_SAMPLES or "CUDAExecutionProvider" not in self._session.get_providers():
+        if n_samples >= MIN_GPU_SAMPLES or self._session.get_providers() == [CPU]:
             return self._session
         if self._cpu_session is None:
             import onnxruntime as ort
@@ -124,7 +125,7 @@ class CtcModel:
             options.log_severity_level = 3
             if self._num_threads > 0:
                 options.intra_op_num_threads = self._num_threads
-            self._cpu_session = ort.InferenceSession(self.model_path, options, providers=["CPUExecutionProvider"])
+            self._cpu_session = make_session(self.model_path, options, [CPU])
             logger.info("CTC model: short inputs on the CPU")
         return self._cpu_session
 

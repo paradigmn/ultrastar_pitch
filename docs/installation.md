@@ -30,11 +30,53 @@ The command-line mode does not require Tkinter. For the optional graphical inter
 install Tkinter on Ubuntu with:  
 `sudo apt install python3-tk`
 
+## Graphics card
+
+The program computes on the CPU. The large models (vocal separation, RMVPE, lyrics alignment) can also run on a graphics
+card of NVIDIA, AMD, Intel or Apple, in the binaries too and without CUDA. Whether it computes right and whether it is faster
+depends on the card and its driver, so there is a test: "Test graphics card..." in the window, or  
+`ultrastar-pitch --graphics-card`
+
+The first time, the test downloads a plugin of ONNX Runtime by Microsoft from pypi.org into the user data folder
+(`onnxruntime-ep-webgpu`, MIT license, a beta version; 18 MB on windows, 7 MB on linux). Then the CPU and the graphics card
+compute the same sound, in a process of its own, because a driver can crash. This takes about a minute, longer on slow
+computers. Afterwards the program explains the result:
+
+| result | what happens |
+|---|---|
+| the graphics card is faster, or hardly faster | the program asks whether you want to use it |
+| the graphics card is slower | the CPU goes on; this is common for graphics that are built into the processor |
+| it computes wrong results, crashes, hangs or has too little memory | the CPU goes on; a newer driver can help |
+| there is no graphics card the program can use | the CPU goes on; the program says what is missing |
+
+If you use the graphics card:
+
+* A song of 4:48 minutes took 49 instead of 170 s with the automatic timing, 32 instead of 133 s for the pitch detection
+  with `-s` and 10 instead of 16 s without it (Quadro RTX 5000 and Xeon Silver 4110, linux). Cards of AMD, Intel and Apple
+  are not measured yet.
+* It needs up to 4 GB of graphics memory while a song is computed, and the screen can react slowly.
+* Now and then a note differs from the result of the CPU by the smallest step of the time grid.
+* If the graphics card fails, the CPU goes on with the song, and the program says so.
+* The test is needed again after a change: another graphics card, another file of a large model, an update of ONNX Runtime
+  or of the plugin. Until then the CPU computes, and the program says so.
+* If the program crashes, hangs or writes strange notes, switch the graphics card off again, with the same button or with
+  `ultrastar-pitch --graphics-card off`.
+
+It needs:
+
+* windows: a graphics card with Direct3D 12 and a current driver of its maker
+* linux: a Vulkan driver (the package `mesa-vulkan-drivers`, or the driver of NVIDIA) and `libvulkan.so.1` (the package
+  `libvulkan1` or `vulkan-loader`)
+* macOS: a computer with an Apple processor and macOS 14 or newer
+* the Python package: Python 3.11 or newer and ONNX Runtime 1.24.4 or newer
+
+To remove the plugin, delete the folder `webgpu-0.6.0` in the [user data folder](models.md).
+
 ## NVIDIA graphics card
 
-The Python package computes on the CPU, like the binaries. An NVIDIA graphics card is much faster, above all for the
-vocal separation and the automatic timing. It needs 3.5 GB of free graphics memory, the driver, CUDA and cuDNN in the
-versions [ONNX Runtime asks for](https://onnxruntime.ai/docs/execution-providers/CUDA-ExecutionProvider.html#requirements),
+With CUDA an NVIDIA graphics card is a bit faster still (35 instead of 49 s in the example above), but there is more to
+install, and the binaries can't use it. It needs 3.5 GB of free graphics memory, the driver, CUDA and cuDNN in the versions
+[ONNX Runtime asks for](https://onnxruntime.ai/docs/execution-providers/CUDA-ExecutionProvider.html#requirements),
 and the package `onnxruntime-gpu` (windows x64, linux x86_64) instead of `onnxruntime`. Both packages contain the same
 files, so only one of them may be installed.
 
@@ -57,4 +99,4 @@ second one.
 
 The telemetry of ONNX Runtime is on by default in its official builds. Since version 2.2.0 the tool switches
 it off: it sets the environment variable `ORT_DISABLE_TELEMETRY=1`, unless you have set it yourself.
-With version 2.1.0 you can set it by hand.
+With version 2.1.0 you can set it by hand. The plugin for the graphics card follows the same variable.

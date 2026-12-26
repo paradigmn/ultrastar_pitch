@@ -1,5 +1,8 @@
 # Changelog
 
+## next
+* the large models can run on graphics cards of NVIDIA, AMD, Intel and Apple, without CUDA and also with the binaries: "Test graphics card..." in the gui (`--graphics-card`) downloads a plugin of ONNX Runtime (a beta version of Microsoft, 18 MB on windows, 7 MB on linux), compares the graphics card with the CPU and explains the result; the card is used only if you agree (see [installation](docs/installation.md#graphics-card))
+
 ## 2.3.0
 * vocal separation (`-s` and automatic timing) with SC-Former Small instead of Demucs: code and weights are published under the MIT license (the recordings it was trained on are not free, see [optional models](docs/models.md)), 32 instead of 91 MB, 2.5 instead of 3.7 GB of memory on the CPU, on independent songs as good as before
 * new download in the pre-release models-v4 (`ultrastar-pitch --download-models`, gui "Download models"), until then the file of the earlier versions is used and the program points to the download

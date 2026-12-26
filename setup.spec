@@ -36,6 +36,8 @@ HYPH_FILES = ("hyph_en_US.dic", "README_hyph_en_US.txt", "hyph_de_DE.dic", "READ
 # the window icon (gui.py): icon.ico on Windows, icon.png on the other systems
 ICON_BIN = "icon.ico" if WINDOWS else "icon.png"
 BIN_DIR = os.path.join("ultrastar_pitch", "binaries")
+# Linux: runs before the program and lets graphics drivers find a C++ library that is new enough
+HOOKS = [] if WINDOWS else [os.path.join(".github", "scripts", "system_libraries.py")]
 
 a = Analysis(
     [MODULE],
@@ -44,7 +46,7 @@ a = Analysis(
     datas=collect_data_files("pyphen"),     # the hyphenation dictionaries of pyphen, reduced to HYPH_FILES below
     hiddenimports=[],
     hookspath=[],
-    runtime_hooks=[],
+    runtime_hooks=HOOKS,
     excludes=[],
     noarchive=False,
 )

@@ -14,7 +14,8 @@ check with the interpreter that built it, on the same system. Checks:
 - the Python runtime of that interpreter (pythonXY.dll, libpythonX.Y.so.1.0),
 - ffmpeg and the model and data files that setup.spec adds, byte-identical to the files they were built from (in a
   folder ffmpeg must also be executable),
-- the CPU package of onnxruntime in the expected version (no CUDA or TensorRT provider),
+- the CPU package of onnxruntime in the expected version (no provider for graphics cards; the user can download the plugin
+  for them, ultrastar_pitch/webgpu.py),
 - the pyphen hyphenation dictionaries of English and German with their license texts, and no others (some are under the
   GPL),
 - Tcl/Tk for the GUI: the script folders _tcl_data and _tk_data (Tcl/Tk 8.6; Tcl/Tk 9 on Linux), or Tcl and Tk DLLs
@@ -151,7 +152,7 @@ def main():
     ort_files = [name for name in entries if name.startswith("onnxruntime/")]
     ort_lib = [name for name in ort_files if re.search(ORT_LIB, name)]
     check(bool(ort_lib), "onnxruntime library present" + (": " + ort_lib[0] if ort_lib else ""))
-    gpu = [name for name in ort_files if re.search(r"providers_(cuda|tensorrt)", name)]
+    gpu = [name for name in entries if re.search(r"providers_(cuda|tensorrt|webgpu)|dxcompiler|D3D12Core", name)]
     check(not gpu, "no GPU provider of onnxruntime" + (": " + ", ".join(gpu) if gpu else ""))
     pyz_name = [name for name in build.archive.toc if name.endswith(".pyz")]
     info = b""

@@ -35,7 +35,7 @@ import numpy as np
 logger = logging.getLogger(__name__)
 
 from .model_files import VOCAL_MODEL_ENV_VAR as MODEL_ENV_VAR, VOCAL_MODEL_FILE_NAMES as MODEL_FILE_NAMES, find_model
-from .onnx_providers import default_providers, log_device
+from .onnx_providers import default_providers, log_device, make_session
 
 # overlap of the chunks (share of the chunk length); 0.25 up to version 2.0.0
 DEFAULT_OVERLAP = 0.02
@@ -170,8 +170,8 @@ class VocalSeparator:
         if num_threads > 0:
             options.intra_op_num_threads = num_threads
         try:
-            requested = list(providers or default_providers())
-            self._session = ort.InferenceSession(model_path, options, providers=requested)
+            requested = list(providers or default_providers(model_path))
+            self._session = make_session(model_path, options, requested)
         except Exception as err:  # onnxruntime raises a variety of exception types
             raise SeparatorModelError(
                 "can't load vocal separation model '{0}': {1}".format(model_path, err)

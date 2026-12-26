@@ -3,7 +3,7 @@
 
 """
 @file          check_song.py
-@brief         let the finished program compute two songs before it is published
+@brief         let the finished program compute two songs and test the graphics card before it is published
 @author        paradigm
 
     python .github/scripts/check_song.py --ffmpeg ffmpeg/bin/ffmpeg.exe --work song-check dist/ultrastar_pitch.exe
@@ -14,6 +14,8 @@ The program is called as on a command line:
 2. --lyrics: note files from a part of two songs and their lyrics. This needs every model and data file and the ffmpeg
    of the program. The lines have to begin where they begin in the published note files, and the pitches have to be
    those of the published file (one of the two files has no pitches).
+3. --graphics-card: the test of the graphics card, with the plugin from pypi.org. The computers of GitHub have none, so the
+   program has to say that, or that it is slower than the CPU: it must neither crash nor use it without a question.
 
 The songs are downloads from https://github.com/UltraStar-Deluxe/songs (one version, checked by sha256). They are not
 part of this repository or of a release:
@@ -47,6 +49,7 @@ MIN_PITCHES = 0.8           # share of the singing time with the right pitch, in
 DOWNLOAD_TIMEOUT_S = 900
 DOWNLOAD_PAUSES_S = (30, 120)   # before the second and the third attempt of a download
 SONG_TIMEOUT_S = 900
+CARD_TIMEOUT_S = 900
 
 
 class Song(NamedTuple):
@@ -162,6 +165,20 @@ def run(program: List[str], arguments: List[str], work: str, timeout_s: int) -> 
     return result == "exit code 0" and not any(re.search(r"(WARNING|ERROR) +\[\w+\.py:\d+\]", row) for row in output)
 
 
+def check_graphics_card(program: List[str], work: str) -> List[str]:
+    """ the test of the graphics card; returns what is wrong """
+    if not patiently(run, program, ["--graphics-card"], work, CARD_TIMEOUT_S):
+        return ["the program failed"]
+    with open(os.path.join(work, "output.log"), encoding="utf-8", errors="replace") as handle:
+        text = handle.read()
+    failures = []
+    if "crashed" in text:
+        failures.append("the test has crashed")
+    if "the CPU computes" not in text or "switched on" in text:
+        failures.append("nobody has agreed, but the CPU does not go on computing")
+    return failures
+
+
 def letters(line: List[Note]) -> str:
     return re.sub(r"[\W_]", "", "".join(note.text for note in line)).lower()
 
@@ -213,7 +230,7 @@ def check(song: Song, program: List[str], ffmpeg: str, work: str) -> List[str]:
 def main() -> int:
     """ check_song.py entry point """
     sys.stdout.reconfigure(encoding="utf-8")
-    parser = argparse.ArgumentParser(description="let the finished program compute two songs")
+    parser = argparse.ArgumentParser(description="let the finished program compute two songs and test the graphics card")
     parser.add_argument("--ffmpeg", required=True, help="prepares the songs")
     parser.add_argument("--work", required=True, help="folder for songs, models and results")
     parser.add_argument("program", nargs=argparse.REMAINDER, help="the program and arguments it always gets")
@@ -228,6 +245,7 @@ def main() -> int:
         return 1
     failures = ["{0}: {1}".format(song.name, failure)
                 for song in SONGS for failure in check(song, program, args.ffmpeg, work)]
+    failures += ["graphics card: " + failure for failure in check_graphics_card(program, work)]
     if failures:
         print("\nFAILED:\n  " + "\n  ".join(failures))
         return 1

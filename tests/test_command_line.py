@@ -10,8 +10,9 @@ import pytest
 import synth
 from conftest import needs_ffmpeg, read, write, write_wav
 
-from ultrastar_pitch import model_files, timing_pipeline, ultrastar_pitch
+from ultrastar_pitch import model_files, timing_pipeline, ultrastar_pitch, webgpu, webgpu_check
 from ultrastar_pitch.lyrics import LANGUAGE_NAMES, LyricsError
+from ultrastar_pitch.model_download import ModelDownloadError
 from ultrastar_pitch.progress import PITCHES, Progress
 from ultrastar_pitch.project_parser import AudioFileNotFoundError
 from ultrastar_pitch.timing_pipeline import TimingResult
@@ -239,10 +240,11 @@ def test_lyrics_without_the_models(run, tmp_path):
     assert code == 1 and "lyrics, vocals, rmvpe" in out and "--download-models" in out and "Traceback" not in out
 
 
-def test_old_models_are_deleted_only_after_a_yes(run, isolated, monkeypatch):
+@pytest.mark.parametrize("name", ["rmvpe.onnx", "webgpu-0.6.0.whl"])
+def test_old_models_are_deleted_only_after_a_yes(run, isolated, monkeypatch, name):
     folder = isolated / "ultrastar_pitch"
     folder.mkdir()
-    part = folder / "rmvpe.onnx.abc.part"
+    part = folder / (name + ".abc.part")
     part.write_bytes(b"x")
     os.utime(part, (0, 0))
     monkeypatch.setattr("builtins.input", lambda prompt: "")
@@ -466,3 +468,88 @@ def test_a_finished_step_leaves_an_empty_line(monkeypatch, capsys):
     for part in (1, 2):
         progress.part(part, 2)
     assert [text.strip() for text in capsys.readouterr().out.split("\r")[:-1]] == ["pitches (0 %)", "pitches (25 %)", ""]
+
+
+@pytest.fixture
+def card(monkeypatch, tmp_path):
+    """--graphics-card with one model; card["result"] is what the test finds, card["answer"] what the user types"""
+    state = {"result": webgpu_check.Result(webgpu_check.FASTER, "a card", "1002:731f", ["vocals"], 150.0, 25.0),
+             "answer": "y", "tested": [], "asked": 0}
+    (tmp_path / "vocals.onnx").write_bytes(b"model")
+    monkeypatch.setenv(model_files.VOCAL_MODEL_ENV_VAR, str(tmp_path / "vocals.onnx"))
+    monkeypatch.setattr(webgpu, "unsupported", lambda: None)
+
+    def run_test(models, progress):
+        state["tested"].append(models)
+        progress.step(webgpu_check.DOWNLOAD)
+        if isinstance(state["result"], Exception):
+            raise state["result"]
+        return state["result"]
+
+    def answer(question):
+        state["asked"] += 1
+        print(question, end="")
+        return state["answer"]
+    monkeypatch.setattr(webgpu_check, "run_test", run_test)
+    monkeypatch.setattr("builtins.input", answer)
+    return state
+
+
+def test_graphics_card(run, card, tmp_path):
+    code, out = run("--graphics-card")
+    assert code == 0 and card["tested"] == [{"vocals": str(tmp_path / "vocals.onnx")}] and card["asked"] == 1
+    order = ["The graphics card is used only if you agree", "downloading the plugin", "about 6 times as fast",
+             "What it means if you use it", "ultrastar-pitch --graphics-card off", "Use the graphics card from now on?",
+             "the graphics card is switched on"]
+    assert [out.index(text) for text in order] == sorted(out.index(text) for text in order)
+    assert webgpu.status([tmp_path / "vocals.onnx"]) == webgpu.ON
+    code, out = run("--graphics-card", "off")
+    assert code == 0 and "switched off" in out and webgpu.status() == webgpu.OFF and len(card["tested"]) == 1
+    assert run("--graphics-card", "off")[0] == 0
+
+
+@pytest.mark.parametrize("answer, verdict, asked", [("n", webgpu_check.FASTER, 1), ("", webgpu_check.SIMILAR, 1),
+                                                    ("y", webgpu_check.SLOWER, 0), ("y", webgpu_check.WRONG, 0)])
+def test_the_graphics_card_stays_off(run, card, answer, verdict, asked):
+    """also if an earlier test had switched it on"""
+    webgpu.switch_on("1002:731f", "a card", [])
+    card.update(answer=answer, result=card["result"]._replace(verdict=verdict))
+    code, out = run("--graphics-card", "test")
+    assert code == 0 and card["asked"] == asked and webgpu.status() == webgpu.OFF
+    assert "the CPU computes" in out and "switched on" not in out
+
+
+def test_graphics_card_not_possible(run, card, monkeypatch):
+    card["result"] = ModelDownloadError("no connection")
+    code, out = run("--graphics-card")
+    assert code == 1 and "error: no connection" in out and webgpu.status() == webgpu.OFF
+    monkeypatch.delenv(model_files.VOCAL_MODEL_ENV_VAR)
+    code, out = run("--graphics-card")
+    assert code == 1 and "--download-models" in out and len(card["tested"]) == 1
+    monkeypatch.setattr(webgpu, "unsupported", lambda: "too old")
+    code, out = run("--graphics-card")
+    assert code == 1 and "too old" in out and len(card["tested"]) == 1
+    assert run("--graphics-card", "on")[0] == 2
+
+
+def test_a_note_if_the_graphics_card_must_be_tested_again(run, card, tmp_path):
+    note = "note: a model, ONNX Runtime or the plugin has changed since the last test of the graphics card."
+    run("--graphics-card")
+    assert note not in run("missing.txt")[1]
+    (tmp_path / "vocals.onnx").write_bytes(b"another model")
+    out = run("missing.txt")[1]
+    assert note in out and "Repeat it with: ultrastar-pitch --graphics-card" in out
+    run("--graphics-card", "off")
+    assert note not in run("missing.txt")[1]
+
+
+def test_the_process_of_the_graphics_card_test_is_the_program_itself(run, monkeypatch):
+    seen = []
+
+    def worker(arguments):
+        seen.append(arguments)
+        raise SystemExit(0)
+    monkeypatch.setattr(webgpu_check, "worker", worker)
+    code, out = run(webgpu_check.WORKER_OPTION, "report.txt", "vocals=a b.onnx")
+    assert (code, out, seen) == (0, "", [["report.txt", "vocals=a b.onnx"]])
+    assert webgpu_check.WORKER_OPTION not in run("--help")[1]

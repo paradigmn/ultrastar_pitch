@@ -22,6 +22,7 @@ Command line options for non-graphical execution:
 | --fix | fix the output file: structure, linebreaks, whitespace (comma separated) or all |
 | --lint | also report style hints (ultrastar-scripts conventions, missing headers and files) |
 | --download-models | download the optional models (rmvpe, vocals, lyrics or all) and exit |
+| --graphics-card | test the graphics card and use it if you agree, `--graphics-card off`: back to the CPU ([details](installation.md#graphics-card)) |
 | --remove-old-models | list the model files this version no longer needs, delete them after a question and exit |
 | --lyrics | automatic timing: write a note file for the audio file (first argument) and these lyrics |
 | --language | with --lyrics: language of the lyrics (en, de, es, fi, fr, it, ja, ko, nl, pl, pt, sv) |

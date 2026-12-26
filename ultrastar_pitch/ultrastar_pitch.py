@@ -41,7 +41,7 @@ from .lyrics import LANGUAGE_NAMES
 from .model_files import CTC_MODEL_ENV_VAR, user_model_dir
 from .onnx_providers import package_conflict
 from .song_folder import detect_song, find_songs, summary
-from . import note_hygiene
+from . import note_hygiene, webgpu, webgpu_check
 
 
 class Console:
@@ -113,6 +113,39 @@ def remove_old_models() -> int:
     for path, error in failures:
         print("error: {0} could not be deleted: {1}".format(path, error))
     return 1 if failures else 0
+
+
+def graphics_card(args, console: Console) -> int:
+    """ --graphics-card: the test of the graphics card and the question whether to use it, or back to the CPU; returns
+        the exit code """
+    if args.graphics_card == "off":
+        webgpu.switch_off()
+        print("the graphics card is switched off, the CPU computes")
+        return 0
+    models = webgpu_check.installed_models(args.vocal_model or default_model_path(), args.rmvpe_model or default_rmvpe_path(),
+                                           args.ctc_model)
+    problem = webgpu.unsupported() or (None if models else webgpu_check.NO_MODELS + " (--download-models)")
+    if problem:
+        print(problem)
+        return 1
+    print("Test of the graphics card\n\n" + webgpu_check.explanation() + "\n", flush=True)
+    console.steps = True
+    try:
+        result = webgpu_check.run_test(models, Progress(console.show, gpu=False))
+    except ModelDownloadError as err:
+        console.line()
+        print("error: {0}".format(err))
+        return 1
+    console.line()
+    message = webgpu_check.describe(result)
+    print("\n{0}\n\n{1}\n".format(message.heading, message.text))
+    if message.question and confirmed(message.question):
+        webgpu_check.switch_on(result, models)
+        print("the graphics card is switched on")
+    else:
+        webgpu.switch_off()
+        print("the CPU computes")
+    return 0
 
 
 def check_only(args, parser: argparse.ArgumentParser) -> int:
@@ -314,6 +347,8 @@ def detect_folder(args, detection_pipeline: DetectionPipeline, console: Console)
 
 def main():
     """ ultrastar-pitch entry point """
+    if sys.argv[1:2] == [webgpu_check.WORKER_OPTION]:           # this is the process that tests the graphics card
+        webgpu_check.worker(sys.argv[2:])
     if hasattr(sys.stdout, "reconfigure"):      # song names with letters that a log file does not know (windows: cp1252)
         sys.stdout.reconfigure(errors="backslashreplace")
     console = Console()
@@ -528,6 +563,16 @@ def run(console: Console):
         "versions, interrupted downloads), delete them after a question and exit",
     )
     parser.add_argument(
+        "--graphics-card",
+        nargs="?",
+        const="test",
+        choices=["test", "off"],
+        default=None,
+        help="test whether the large models compute right and faster on the graphics card of this computer (NVIDIA, AMD, "
+        "Intel or Apple, without CUDA; needs a download of up to 19 MB), show what that means and use it from then on if "
+        "you agree; \"off\": back to the CPU",
+    )
+    parser.add_argument(
         "-g",
         "--gui",
         default=False,
@@ -577,6 +622,8 @@ def run(console: Console):
         return
     if args.remove_old_models:
         sys.exit(remove_old_models())
+    if args.graphics_card:
+        sys.exit(graphics_card(args, console))
     if args.accept_new and (args.check_only or args.lyrics or args.output):
         parser.error("--accept-new can't be combined with --check-only, --lyrics or -o")
     if args.check_only:
@@ -604,6 +651,10 @@ def run(console: Console):
     if newer:
         print("note: the vocal separation still uses the model of an earlier version (download the new one, {0:.0f} MB, "
               "with: ultrastar-pitch --download-models vocals)".format(newer.size / 1e6))
+    models = webgpu_check.installed_models(vocal_model, args.rmvpe_model or default_rmvpe_path(), args.ctc_model)
+    if not args.gui and webgpu.status(list(models.values())) == webgpu.CHANGED:
+        reason = webgpu_check.reason_to_repeat()
+        print("note: " + reason[0].lower() + reason[1:] + " Repeat it with: ultrastar-pitch --graphics-card")
     conflict = package_conflict()
     if conflict:
         logging.warning(conflict)

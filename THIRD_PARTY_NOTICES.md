@@ -176,3 +176,12 @@ apostrophe, a-z, ä ö ü ß; rows of known characters copied), and the model wa
 stored in 16 bits. The training used the separated vocals of the training songs of ultrastar_pitch and the lyrics of
 their UltraStar note files, written by members of the UltraStar community. The model file contains no audio, lyrics
 or note data.
+
+## WebGPU plugin of ONNX Runtime (downloaded on request)
+
+Source: https://pypi.org/project/onnxruntime-ep-webgpu/ (version 0.6.0), https://github.com/microsoft/onnxruntime
+
+Neither the Python package nor the binaries contain this plugin. The test of the graphics card, which the user starts, downloads
+it from pypi.org into the user data folder (checked by SHA-256), together with its license files `LICENSE` and
+`ThirdPartyNotices.txt`. License: MIT, Copyright (c) Microsoft Corporation. The package for Windows also contains files of
+Microsoft's DirectX Shader Compiler and of the DirectX 12 Agility SDK.

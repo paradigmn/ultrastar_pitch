@@ -38,7 +38,7 @@ from .lyrics_match import line_text, match_lyrics
 from .model_files import CTC_MODEL_ENV_VAR, CTC_MODEL_FILE_NAME, find_model
 from .note_timing import (estimate_grid, make_notes, note_kinds, pause_convention, rap_song, refine_segments,
                           render_note_file)
-from .onnx_providers import CPU, CUDA, gpu_available
+from .onnx_providers import CPU, CUDA, default_providers, gpu_available, gpu_in_use
 from .onset_reranker import Reranker
 from .progress import (ALIGNMENT, DECODING, KEPT_ANALYSIS, NOTE_STARTS, NOTES, PITCHES, SEPARATION, SUNG_PITCH,
                        Progress)
@@ -204,7 +204,7 @@ class TimingPipeline:
         self.ctc_model = ctc_model or default_ctc_path()
         self.vocal_model = vocal_model or default_vocal_path()
         self.rmvpe_model = rmvpe_model or rmvpe_mod.default_model_path()
-        self.gpu = gpu_available() if gpu is None else gpu
+        self.gpu = gpu_in_use() if gpu is None else gpu
         self.use_reranker = use_reranker
         self.num_threads = num_threads
         self.exact_lyrics = exact_lyrics or not wildcard
@@ -221,10 +221,13 @@ class TimingPipeline:
                 missing.append(name)
         return missing
 
-    def _providers(self, gpu: bool) -> Sequence:
+    def _providers(self, gpu: bool, model_path: str) -> Sequence:
         """ CTC model and cuenet: CUDA with the default cuDNN algorithm search (it respects the free memory; the
             HEURISTIC search of rmvpe.providers_for asked for a 10 GB workspace in the CTC model while the other
-            sessions held their memory), as the development pipeline ran them """
+            sessions held their memory), as the development pipeline ran them. Without CUDA, only the models that were
+            tested with the graphics card run on it (webgpu.py) """
+        if gpu and gpu_in_use() and not gpu_available():
+            return default_providers(model_path)
         return [CUDA, CPU] if gpu else [CPU]
 
     def _model(self, name: str, gpu: Optional[bool] = None):
@@ -240,10 +243,11 @@ class TimingPipeline:
             elif name == "rmvpe":
                 self._models[name] = rmvpe_mod.Rmvpe(self.rmvpe_model, threads=self.num_threads, gpu=gpu)
             elif name == "ctc":
-                self._models[name] = CtcModel(self.ctc_model, self._providers(gpu), self.num_threads)
+                self._models[name] = CtcModel(self.ctc_model, self._providers(gpu, self.ctc_model),
+                                              self.num_threads)
             elif name in ("combo", "kinds"):
-                file_name = COMBO_MODEL_NAME if name == "combo" else KINDS_MODEL_NAME
-                self._models[name] = CueNet(binary_path(file_name), self._providers(gpu), self.num_threads)
+                path = binary_path(COMBO_MODEL_NAME if name == "combo" else KINDS_MODEL_NAME)
+                self._models[name] = CueNet(path, self._providers(gpu, path), self.num_threads)
             elif name == "reranker":
                 self._models[name] = Reranker()
         return self._models[name]

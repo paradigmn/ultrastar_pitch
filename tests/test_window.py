@@ -12,8 +12,9 @@ tk = pytest.importorskip("tkinter")
 
 from conftest import read, write  # noqa: E402
 
-from ultrastar_pitch import gui, model_files, progress, timing_pipeline  # noqa: E402
+from ultrastar_pitch import gui, model_files, progress, timing_pipeline, webgpu, webgpu_check  # noqa: E402
 from ultrastar_pitch.lyrics import LANGUAGE_NAMES  # noqa: E402
+from ultrastar_pitch.model_download import ModelDownloadError  # noqa: E402
 from ultrastar_pitch.timing_pipeline import TimingResult  # noqa: E402
 
 
@@ -24,8 +25,11 @@ class Pipeline:
     last_timing, last_hygiene, last_fixes, last_models, last_sources = None, [], {}, "pitchnet", "mix"
 
     def __init__(self):
-        self.calls, self.go_on = [], threading.Event()
+        self.calls, self.go_on, self.released = [], threading.Event(), 0
         self.go_on.set()                            # cleared: the pitch detection does not end until it is cancelled
+
+    def release_models(self):
+        self.released += 1
 
     def transform(self, old, new, postproc, **options):
         self.calls.append((old, new, postproc, options))
@@ -650,3 +654,181 @@ def test_an_error_is_shown(window, filled, monkeypatch):
     wait(window, filled.status_lbl, "failed")
     assert window.shown[-1] == ("showerror", "error", "the lyrics contain no words")
     assert str(filled.create_btn.cget("state")) == "normal"
+
+
+# --------------------------------------------------------------------------- #
+# the graphics card
+# --------------------------------------------------------------------------- #
+@pytest.fixture
+def card(window, tmp_path, monkeypatch):
+    """a window with one large model; card.result is what the test finds, card.tested the models it was called with"""
+    path = tmp_path / "vocals.onnx"
+    path.write_bytes(b"model")
+    window.model_txt.delete(0, tk.END)
+    window.model_txt.insert(0, str(path))
+    window.tested, window.failed = [], None
+    window.result = webgpu_check.Result(webgpu_check.FASTER, "a card", "1002:731f", ["vocals"], 150.0, 25.0)
+
+    def run_test(models, progress):
+        window.tested.append(models)
+        progress.step(webgpu_check.DOWNLOAD)
+        while not window.detection_pipeline.go_on.is_set():
+            time.sleep(0.005)
+            progress.part(1, 2)
+        if isinstance(window.result, Exception):
+            raise window.result
+        return window.result
+    monkeypatch.setattr(webgpu_check, "run_test", run_test)
+    monkeypatch.setattr(webgpu, "unsupported", lambda: None)
+    monkeypatch.setattr(webgpu, "failure", lambda: window.failed)
+    return window
+
+
+def card_dialog(app):
+    """the only dialog that is open: heading, text, the buttons that are shown"""
+    app.root.update()
+    [dialog] = windows(app, gui.CardDialog)
+    return dialog, dialog.heading_lbl.cget("text"), dialog.text_lbl.cget("text"), [b.cget("text") for b in dialog.buttons]
+
+
+def result_of_the_test(app):
+    """press the button, start the test, wait for its result"""
+    app.card_btn.invoke()
+    card_dialog(app)[0].buttons[0].invoke()
+    finish(app)
+    return card_dialog(app)
+
+
+def test_the_graphics_card_is_tested_and_used_only_after_both_questions(card):
+    assert card.card_btn.cget("text") == "Test graphics card..."
+    card.card_btn.invoke()
+    dialog, heading, text, buttons = card_dialog(card)
+    assert heading == "Test the graphics card of this computer?" and "only if you agree after the test" in text
+    assert buttons == ["Start the test", "Not now"] and not card.tested and card.job is None
+    dialog.buttons[-1].invoke()
+    assert not windows(card, gui.CardDialog) and not card.tested
+    dialog, heading, text, buttons = result_of_the_test(card)
+    assert card.tested == [{"vocals": card.model_txt.get()}] and card.detection_pipeline.released
+    assert heading == "The graphics card is about 6 times as fast as the CPU." and "What it means if you use it" in text
+    assert buttons == ["Use the graphics card", "Not now"] and webgpu.status() == webgpu.OFF
+    dialog.buttons[-1].invoke()
+    assert webgpu.status() == webgpu.OFF and card.card_btn.cget("text") == "Test graphics card..."
+    released = card.detection_pipeline.released
+    result_of_the_test(card)[0].buttons[0].invoke()
+    assert webgpu.status([card.model_txt.get()]) == webgpu.ON and webgpu.tested_card() == "a card"
+    assert card.card_btn.cget("text") == "Switch graphics card off" and not windows(card, gui.CardDialog)
+    assert card.detection_pipeline.released > released + 1 and not card.shown       # loaded again, now for the graphics card
+    card.answers["askyesno"] = False
+    card.card_btn.invoke()
+    assert "a card" in card.shown[-1][2] and webgpu.status() == webgpu.ON
+    card.answers["askyesno"] = True
+    card.card_btn.invoke()
+    assert webgpu.status() == webgpu.OFF and card.card_btn.cget("text") == "Test graphics card..."
+    assert len(card.tested) == 2
+
+
+@pytest.mark.parametrize("verdict", [webgpu_check.SLOWER, webgpu_check.WRONG, webgpu_check.NO_CARD, webgpu_check.FAILED,
+                                     webgpu_check.CRASHED, webgpu_check.TOO_SLOW])
+def test_results_that_leave_nothing_to_decide(card, verdict):
+    """another test had switched it on: it is off now"""
+    webgpu.switch_on("1002:731f", "a card", [])
+    card.result = webgpu_check.Result(verdict, "a card", "1002:731f", ["vocals"], 100.0, 200.0, "a reason")
+    dialog, heading, _, buttons = result_of_the_test(card)
+    assert buttons == ["Close"] and heading == webgpu_check.describe(card.result).heading
+    assert webgpu.status() == webgpu.OFF and card.card_btn.cget("text") == "Test graphics card..."
+    dialog.event_generate("<Escape>")
+    dialog.buttons[-1].invoke()
+    assert not windows(card, gui.CardDialog)
+
+
+@pytest.mark.parametrize("recommended", [True, False])
+def test_every_button_of_the_result_is_on_the_screen(card, recommended):
+    """also with the longest text; the button for the safe choice has the focus if the graphics card brings little"""
+    card.result = card.result._replace(verdict=webgpu_check.FASTER if recommended else webgpu_check.SIMILAR,
+                                       name="NVIDIA Quadro RTX 5000 with Max-Q Design", networks=list(webgpu_check.NETWORKS))
+    dialog = result_of_the_test(card)[0]
+    dialog.update()
+    for button in dialog.buttons:
+        assert button.winfo_viewable() and button.winfo_rootx() + button.winfo_width() <= dialog.winfo_screenwidth()
+        assert button.winfo_rooty() + button.winfo_height() <= dialog.winfo_screenheight()
+    assert dialog.focus_lastfor() == dialog.buttons[0 if recommended else -1]
+
+
+def test_no_test_without_a_model_or_a_plugin(card, monkeypatch):
+    card.model_txt.delete(0, tk.END)
+    card.card_btn.invoke()
+    assert card.shown.pop()[2] == webgpu_check.NO_MODELS and not windows(card, gui.CardDialog)
+    monkeypatch.setattr(webgpu, "unsupported", lambda: "too old")
+    card.card_btn.invoke()
+    assert card.shown.pop()[2] == "too old" and not windows(card, gui.CardDialog)
+
+
+def test_cancel_and_errors_of_the_test(card):
+    card.detection_pipeline.go_on.clear()
+    card.card_btn.invoke()
+    waiting = card_dialog(card)[0]                      # a second click opens a second question
+    card.card_btn.invoke()
+    [second] = [w for w in windows(card, gui.CardDialog) if w is not waiting]
+    waiting.buttons[0].invoke()
+    assert states(card.run_btn, card.card_btn, card.cancel_btn) == ["disabled", "disabled", "normal"]
+    second.buttons[0].invoke()                          # nothing starts beside the running test
+    assert card.shown and second.winfo_exists() and len(windows(card, gui.CardDialog)) == 1
+    second.buttons[-1].invoke()
+    wait(card, card.done_lbl, "downloading the plugin")
+    card.cancel_btn.invoke()
+    wait(card, card.done_lbl, "cancelled")
+    assert states(card.run_btn, card.card_btn, card.cancel_btn) == ["normal", "normal", "disabled"]
+    assert len(card.tested) == 1 and not windows(card, gui.CardDialog) and webgpu.status() == webgpu.OFF
+    card.detection_pipeline.go_on.set()
+    card.result = ModelDownloadError("no connection")
+    card.card_btn.invoke()
+    card_dialog(card)[0].buttons[0].invoke()
+    finish(card)
+    assert "no connection" in str(card.shown[-1]) and not windows(card, gui.CardDialog)
+
+
+def test_another_model_needs_another_test(card, tmp_path):
+    result_of_the_test(card)[0].buttons[0].invoke()
+    (tmp_path / "newer.onnx").write_bytes(b"newer model")
+    card.model_txt.insert(0, str(tmp_path / "newer.onnx"))
+    card.model_txt.delete(len(str(tmp_path / "newer.onnx")), tk.END)
+    card.card_btn.invoke()                              # no question about switching off
+    assert card.card_btn.cget("text") == "Test graphics card again..." and not card.shown
+    dialog, heading, text, buttons = card_dialog(card)
+    assert heading == "Test the graphics card of this computer?" and text.startswith("A model, ONNX Runtime or the plugin has")
+    assert buttons == ["Start the test", "Switch graphics card off", "Not now"]
+    dialog.buttons[1].invoke()
+    assert webgpu.status() == webgpu.OFF and card.card_btn.cget("text") == "Test graphics card..."
+    assert len(card.tested) == 1 and not windows(card, gui.CardDialog)
+
+
+def test_a_failure_is_told_once(card, tmp_path):
+    set_path(card, tmp_path / "notes.txt")
+    result_of_the_test(card)[0].buttons[0].invoke()
+    for failed, messages in ((None, 0), ("device lost", 1), ("device lost", 1), ("out of memory", 2)):
+        card.failed = failed
+        card.predict_pitches()
+        finish(card)
+        warnings = [shown for shown in card.shown if shown[0] == "showwarning" and "graphics card" in shown[1]]
+        assert len(warnings) == messages and (not failed or failed in warnings[-1][2])
+
+
+def test_after_a_failure_it_can_be_switched_off(card, monkeypatch):
+    result_of_the_test(card)[0].buttons[0].invoke()
+    monkeypatch.setattr(webgpu, "_failure", "device lost")
+    card.failed = "device lost"
+    card.card_btn.invoke()
+    dialog, _, text, buttons = card_dialog(card)
+    assert text.startswith("The graphics card has failed") and buttons[1] == "Switch graphics card off" and not card.shown
+    dialog.buttons[1].invoke()
+    assert webgpu.status() == webgpu.OFF and card.card_btn.cget("text") == "Test graphics card..."
+
+
+def test_the_decision_cannot_be_written(card, monkeypatch):
+    dialog = result_of_the_test(card)[0]
+
+    def full(*_args):
+        raise OSError("no space left")
+    monkeypatch.setattr(webgpu, "switch_on", full)
+    dialog.buttons[0].invoke()
+    assert "no space left" in str(card.shown[-1]) and card.card_btn.cget("text") == "Test graphics card..."

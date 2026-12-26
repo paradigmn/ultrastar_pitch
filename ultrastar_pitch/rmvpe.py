@@ -26,7 +26,7 @@ import numpy as np
 
 from . import tuning_correction as tc
 from .model_files import RMVPE_MODEL_ENV_VAR, RMVPE_MODEL_FILE_NAME, find_model, user_model_dir
-from .onnx_providers import CPU, CUDA, gpu_available
+from .onnx_providers import CPU, CUDA, default_providers, gpu_available, make_session
 
 logger = logging.getLogger(__name__)
 
@@ -51,11 +51,13 @@ def default_model_path() -> Optional[str]:
     return find_model(RMVPE_MODEL_FILE_NAME, RMVPE_MODEL_ENV_VAR)
 
 
-def providers_for(gpu: bool) -> list:
+def providers_for(gpu: bool, model_path: Optional[str] = None) -> list:
     """ onnxruntime providers: cpu only, or cuda with cpu fallback (if the installed package has cuda). HEURISTIC
         instead of the default cudnn algorithm search, because the input length changes with every song """
-    if not gpu or not gpu_available():
+    if not gpu:
         return [CPU]
+    if not gpu_available():
+        return default_providers(model_path)
     return [(CUDA, {"cudnn_conv_algo_search": "HEURISTIC"}), CPU]
 
 
@@ -76,7 +78,7 @@ class Rmvpe:
         if threads > 0:
             options.intra_op_num_threads = threads
         try:
-            self.sess = ort.InferenceSession(model_path, options, providers=providers_for(gpu))
+            self.sess = make_session(model_path, options, providers_for(gpu, model_path))
         except Exception as err:
             raise RmvpeModelError("can't load {0}: {1}".format(model_path, err)) from err
         inputs = self.sess.get_inputs()
@@ -85,7 +87,7 @@ class Rmvpe:
         self.model_path = model_path
         self.inp = inputs[0].name
         self.out = self.sess.get_outputs()[0].name
-        self.device = "GPU" if CUDA in self.sess.get_providers() else "CPU"
+        self.device = "CPU" if self.sess.get_providers() == [CPU] else "GPU"
         logger.info("RMVPE model %s on %s", model_path, self.device)
 
     def _run(self, audio: np.ndarray) -> np.ndarray:

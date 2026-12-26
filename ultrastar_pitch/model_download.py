@@ -143,14 +143,24 @@ def _download_file(
             progress(model.file_name, model.size, model.size)
         return target
     url = base_url + model.release + "/" + (model.asset or model.file_name)
+    download_file(url, target, model.sha256, model.size,
+                  progress and (lambda done, total: progress(model.file_name, done, total)), timeout)
+    return target
+
+
+def download_file(url: str, target: str, sha256: str, size: int, progress: Optional[Callable[[int, int], None]] = None,
+                  timeout: float = 60.0) -> None:
+    """ download a file with a known checksum. progress(bytes_done, bytes_total) is called while loading. After an error or
+        a cancel nothing is left behind, and an older file stays as it is """
+    name = os.path.basename(target)
     request = urllib.request.Request(url, headers={"User-Agent": "ultrastar_pitch/" + __version__})
     # load into a temporary file in the target folder, so the final rename is atomic
-    fd, tmp_path = tempfile.mkstemp(prefix=model.file_name + ".", suffix=".part", dir=target_dir)
+    fd, tmp_path = tempfile.mkstemp(prefix=name + ".", suffix=".part", dir=os.path.dirname(target))
     digest = hashlib.sha256()
     done = 0
     try:
         with os.fdopen(fd, "wb") as out, urllib.request.urlopen(request, timeout=timeout) as response:
-            total = int(response.headers.get("Content-Length") or model.size)
+            total = int(response.headers.get("Content-Length") or size)
             while True:
                 chunk = response.read(1 << 20)
                 if not chunk:
@@ -159,10 +169,10 @@ def _download_file(
                 digest.update(chunk)
                 done += len(chunk)
                 if progress:
-                    progress(model.file_name, done, total)
-        if digest.hexdigest() != model.sha256:
+                    progress(done, total)
+        if digest.hexdigest() != sha256:
             raise ModelDownloadError(
-                "checksum mismatch for {0} (got {1}), the download is corrupt".format(model.file_name, digest.hexdigest())
+                "checksum mismatch for {0} (got {1}), the download is corrupt".format(name, digest.hexdigest())
             )
         os.replace(tmp_path, target)
     except ModelDownloadError:
@@ -172,8 +182,7 @@ def _download_file(
     finally:
         if os.path.exists(tmp_path):
             os.remove(tmp_path)
-    logger.info("downloaded %s (%d bytes) to %s", model.file_name, done, target)
-    return target
+    logger.info("downloaded %s (%d bytes) to %s", name, done, target)
 
 
 def download_models(
@@ -228,7 +237,7 @@ def obsolete_files(target_dir: Optional[str] = None, now: Optional[float] = None
         file.file_name for file in REPLACED_FILES
         if os.path.isfile(os.path.join(target_dir, file.file_name)) and is_installed(file.model, target_dir)
     ]
-    known = "|".join(map(re.escape, _downloaded_names()))
+    known = "|".join([*map(re.escape, _downloaded_names()), r"webgpu-[\d.]+\.whl"])     # the last: webgpu.py
     part_file = re.compile(r"^(?:{0})\.[A-Za-z0-9_]+\.part$".format(known))
     for name in sorted(os.listdir(target_dir)):
         path = os.path.join(target_dir, name)

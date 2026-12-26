@@ -27,9 +27,11 @@ It has a window and a command line and runs on Windows and Linux.
 
 More details and help with problems: [installation](https://github.com/paradigmn/ultrastar_pitch/blob/master/docs/installation.md)
 
-### NVIDIA graphics card
-The Python package can use an NVIDIA graphics card, which is much faster, above all for the automatic timing. It needs the
-package `onnxruntime-gpu` instead of `onnxruntime`: [instructions](https://github.com/paradigmn/ultrastar_pitch/blob/master/docs/installation.md#nvidia-graphics-card).
+### graphics card
+A graphics card can be much faster than the CPU, above all for the automatic timing. "Test graphics card..." in the window
+(`ultrastar-pitch --graphics-card`) tests the one of your computer, explains the result and uses the card if you agree:
+[details](https://github.com/paradigmn/ultrastar_pitch/blob/master/docs/installation.md#graphics-card). The Python package
+can use NVIDIA cards with CUDA instead: [instructions](https://github.com/paradigmn/ultrastar_pitch/blob/master/docs/installation.md#nvidia-graphics-card).
 
 ## usage
 | what you want | window | command line |
@@ -40,6 +42,7 @@ package `onnxruntime-gpu` instead of `onnxruntime`: [instructions](https://githu
 | a new note file from audio and lyrics | "Create from lyrics..." | `ultrastar-pitch "Artist - Title.mp3" --lyrics lyrics.txt --language en` |
 | only check note files | "Check" (one file) | `ultrastar-pitch --check-only songs/` |
 | download the optional models | "Download models" | `ultrastar-pitch --download-models` |
+| see whether the graphics card is faster than the CPU | "Test graphics card..." | `ultrastar-pitch --graphics-card` |
 
 The pitch detection does not change the old note file. The new one, `notes_new.txt` or in a folder `<name>_new.txt`, is
 written next to it and has "(new)" behind the title, so you can tell the two apart in the game.

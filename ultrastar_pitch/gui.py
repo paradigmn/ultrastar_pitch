@@ -13,10 +13,11 @@ import queue
 import threading
 import tkinter as tk
 from tkinter import filedialog
+from tkinter import font as tkfont
 from tkinter import messagebox
 from tkinter import ttk
 from subprocess import CalledProcessError
-from typing import Callable, List, Optional
+from typing import Callable, Dict, List, Optional
 import logging
 
 from .accept_new import NewFile, accept, find_new_files
@@ -31,12 +32,13 @@ from .lyrics import LANGUAGE_NAMES
 from .progress import Cancelled, Progress, Step
 from .project_parser import ProjectParserError
 from .song_folder import SongResult, Songs, detect_song, find_songs, problems, song_warnings, summary
-from . import note_hygiene
+from . import note_hygiene, webgpu, webgpu_check
 
 # The windows use the grid layout: the cells take the sizes of the texts in the fonts of the system, which differ
 # between windows, linux and macOS (and with the screen scaling), so no text is cut off. Widths of entries in
 # characters, gaps in pixels.
 PATH_WIDTH = 72                 # main window
+TEXT_WIDTH = 90                 # dialog of the graphics card
 ENTRY_WIDTH = 50                # lyrics dialog
 LIST_WIDTH = 90
 GAP = 10
@@ -219,8 +221,15 @@ class Gui(tk.Frame):
         rmvpe_btn.grid(row=5, column=2, padx=(GAP // 2, 0), pady=2)
         # download of the optional models into the user data folder
         size = sum(f.size for files in MODELS.values() for f in files) / 1e6
-        self.download_btn = tk.Button(self, text="Download models ({0:.0f} MB)".format(size), command=self.download)
-        self.download_btn.grid(row=6, column=1, sticky="w", pady=(GAP // 2, 0))
+        speed = tk.Frame(self)
+        speed.grid(row=6, column=1, sticky="w", pady=(GAP // 2, 0))
+        self.download_btn = tk.Button(speed, text="Download models ({0:.0f} MB)".format(size), command=self.download)
+        self.download_btn.grid(row=0, column=0, padx=(0, GAP))
+        # the graphics card (webgpu.py): test, or back to the CPU
+        self.card_btn = tk.Button(speed, command=self.graphics_card)
+        self.card_btn.grid(row=0, column=1)
+        self._card_failure = None               # what the user was told about it
+        self._show_card_state()
         newer = newer_model(self.model_txt.get())
         if newer:
             self.done_lbl.configure(text="\"Download models\" loads a newer separation model ({0:.0f} MB)".format(
@@ -277,8 +286,8 @@ class Gui(tk.Frame):
         """ work(progress) as the job of this window, afterwards done(result) or, if it was stopped, cancelled() """
         def end(kind: str, value: object):
             self.job = None
-            self.run_btn.configure(state=tk.NORMAL)
-            self.download_btn.configure(state=tk.NORMAL)
+            for button in (self.run_btn, self.download_btn, self.card_btn):
+                button.configure(state=tk.NORMAL)
             self.cancel_btn.configure(state=tk.DISABLED)
             if kind == "done":
                 done(value)
@@ -289,9 +298,10 @@ class Gui(tk.Frame):
             else:
                 self.done_lbl.configure(text="failed!")
                 self._show_error(value)
+            self.report_card_failure()
 
-        self.run_btn.configure(state=tk.DISABLED)
-        self.download_btn.configure(state=tk.DISABLED)
+        for button in (self.run_btn, self.download_btn, self.card_btn):
+            button.configure(state=tk.DISABLED)
         self.cancel_btn.configure(state=tk.NORMAL)
         self.done_lbl.configure(text="working ...")
         self.job = Job(self.root, work, lambda text: self.done_lbl.configure(text=text), end)
@@ -343,9 +353,81 @@ class Gui(tk.Frame):
             self.rmvpe_txt.insert(0, default_rmvpe_path() or "")
             self.model_txt.delete(0, tk.END)
             self.model_txt.insert(0, default_model_path() or "")
+            self._show_card_state()
             self._offer_removal(obsolete)
 
         self.start(work, done)
+
+    # ----------------------------------------------------------------------- #
+    # graphics card
+    # ----------------------------------------------------------------------- #
+    def _card_models(self) -> Dict[str, str]:
+        return webgpu_check.installed_models(self.model_txt.get().strip(), self.rmvpe_txt.get().strip())
+
+    def _show_card_state(self):
+        """ the button says what it does next """
+        self.card_btn.configure(text={
+            webgpu.ON: "Switch graphics card off", webgpu.CHANGED: "Test graphics card again...",
+        }.get(webgpu.status(list(self._card_models().values())), "Test graphics card..."))
+
+    def graphics_card(self):
+        """ callback for the graphics card button: the test after a question, or back to the CPU """
+        if self.busy():
+            return
+        self._show_card_state()                 # the paths of the models may have changed
+        models = self._card_models()
+        status = webgpu.status(list(models.values()))
+        if status == webgpu.ON:
+            if messagebox.askyesno("graphics card", "Let the CPU compute again?\n\nIn use: {0}. For the graphics card "
+                                   "the test is needed again.".format(webgpu.tested_card())) and not self.busy():
+                self.use_card(False)
+            return
+        problem = webgpu.unsupported() or (None if models else webgpu_check.NO_MODELS)
+        if problem:
+            messagebox.showinfo("graphics card", problem)
+            return
+        text, actions = webgpu_check.explanation(), {"Start the test": lambda: self._test_card(models)}
+        if status == webgpu.CHANGED:
+            text = webgpu_check.reason_to_repeat() + "\n\n" + text
+            actions["Switch graphics card off"] = lambda: self.use_card(False)
+        CardDialog(self, "Test the graphics card of this computer?", text, actions)
+
+    def _test_card(self, models: Dict[str, str]):
+        self.detection_pipeline.release_models()
+        self.start(lambda progress: webgpu_check.run_test(models, progress), lambda result: self._show_test(result, models))
+
+    def _show_test(self, result: webgpu_check.Result, models: Dict[str, str]):
+        """ the test is done: what it means, and whether the graphics card is used """
+        message = webgpu_check.describe(result)
+        self.use_card(False)
+        actions = {"Use the graphics card": lambda: self.use_card(True, result, models)} if message.question else {}
+        CardDialog(self, message.heading, message.text, actions, recommended=message.recommended)
+
+    def use_card(self, use: bool, result: Optional[webgpu_check.Result] = None, models: Optional[Dict[str, str]] = None):
+        """ from now on the graphics card, as it was tested, or the CPU """
+        try:
+            if use:
+                webgpu_check.switch_on(result, models)
+            else:
+                webgpu.switch_off()
+        except OSError as err:
+            self._show_error(err)
+            return
+        self.detection_pipeline.release_models()        # loaded again where they belong now
+        self._card_failure = None
+        self._show_card_state()
+        self.done_lbl.configure(text="the graphics card computes the large models from now on" if use else "the CPU computes")
+
+    def report_card_failure(self, parent: Optional[tk.Misc] = None):
+        """ after a job: tell once that the graphics card has failed (the binaries show no log) """
+        failure = webgpu.failure()
+        self._show_card_state()
+        if failure and failure != self._card_failure:
+            self._card_failure = failure
+            messagebox.showwarning("graphics card", "The graphics card has failed. The CPU has computed the rest, and it "
+                                   "computes until the program is started again. If this happens more often, switch the "
+                                   "graphics card off or test it again (button in the main window).\n\nMessage: " + failure,
+                                   parent=parent or self.root)
 
     def check_notes(self):
         """ callback for the check button: the note file hygiene without the pitch detection (takes a
@@ -576,6 +658,41 @@ class FolderReport(tk.Toplevel):
         self.text = report_text(self, lines, 25)
         with_scrollbar(self.text, 0)
         tk.Button(self, text="Close", command=self.destroy).grid(row=1, column=0, columnspan=2, pady=(GAP, 0))
+
+
+class CardDialog(tk.Toplevel):
+    """ a heading, a text and what the user can do (actions: text of the button -> function), or nothing of it: the texts
+        about the graphics card are too long for a message box """
+
+    def __init__(self, gui: Gui, heading: str, text: str, actions: Dict[str, Callable[[], None]], recommended: bool = True):
+        tk.Toplevel.__init__(self, gui.root, padx=2 * GAP, pady=2 * GAP)
+        self.gui = gui
+        self.title("Graphics card")
+        self.resizable(False, False)
+        font = tkfont.nametofont("TkDefaultFont")
+        self.bold = font.copy()                 # kept: tk forgets a font without a reference
+        self.bold.configure(weight="bold")
+        width = TEXT_WIDTH * font.measure("0")
+        self.heading_lbl = tk.Label(self, text=heading, font=self.bold, justify="left", wraplength=width)
+        self.heading_lbl.grid(row=0, column=0, sticky="w", pady=(0, GAP))
+        self.text_lbl = tk.Label(self, text=text, justify="left", wraplength=width)
+        self.text_lbl.grid(row=1, column=0, sticky="w")
+        buttons = tk.Frame(self)
+        buttons.grid(row=2, column=0, pady=(2 * GAP, 0))
+        self.buttons = [tk.Button(buttons, text=name, command=lambda action=action: self.act(action))
+                        for name, action in actions.items()]
+        self.buttons.append(tk.Button(buttons, text="Not now" if actions else "Close", command=self.destroy))
+        for column, button in enumerate(self.buttons):
+            button.grid(row=0, column=column, padx=GAP // 2)
+        self.buttons[0 if recommended else -1].focus_set()
+        self.bind("<Escape>", lambda event: self.destroy())
+
+    def act(self, action: Callable[[], None]):
+        """ callback for the buttons that do something """
+        if self.gui.busy(self):
+            return
+        self.destroy()
+        action()
 
 
 class AcceptDialog(tk.Toplevel):
@@ -837,3 +954,4 @@ class LyricsDialog(tk.Toplevel):
                                 "file (#MP3), keep it next to it.{4}".format(
                                     output, len({n["line"] for n in result.notes}), len(result.notes), golden,
                                     "\n\n" + "\n".join(report) if report else ""), parent=self)
+        self.gui.report_card_failure(None if self._closing else self)
