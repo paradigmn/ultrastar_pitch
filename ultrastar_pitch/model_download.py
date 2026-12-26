@@ -242,6 +242,15 @@ def obsolete_files(target_dir: Optional[str] = None, now: Optional[float] = None
     return files
 
 
+def newer_model(path: Optional[str]) -> Optional[ModelFile]:
+    """ the file of this version if path is the one of an earlier version in the user data folder: it is in use because
+        its replacement isn't downloaded yet. None for all other files, also if an environment variable points to path """
+    for file in REPLACED_FILES:
+        if path == os.path.join(user_model_dir(), file.file_name) and path != os.environ.get(VOCAL_MODEL_ENV_VAR):
+            return MODELS[file.model][0]
+    return None
+
+
 def describe_obsolete(files: List[Tuple[str, int]]) -> Tuple[List[str], Optional[str]]:
     """ one line per file of obsolete_files, and a note about the earlier versions that still use one of them """
     lines = []

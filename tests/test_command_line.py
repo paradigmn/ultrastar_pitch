@@ -10,7 +10,7 @@ import pytest
 import synth
 from conftest import needs_ffmpeg, read, write, write_wav
 
-from ultrastar_pitch import timing_pipeline, ultrastar_pitch
+from ultrastar_pitch import model_files, timing_pipeline, ultrastar_pitch
 from ultrastar_pitch.lyrics import LANGUAGE_NAMES, LyricsError
 from ultrastar_pitch.progress import PITCHES, Progress
 from ultrastar_pitch.project_parser import AudioFileNotFoundError
@@ -161,6 +161,21 @@ def test_every_language_can_be_chosen(run, song):
         assert run(*(ARGS[:-1] + [language, "--force"]))[0] == 0 and song[-1]["language"] == language
     code, out = run(*(ARGS[:-1] + ["xx"]))
     assert code == 2 and "invalid choice" in out and len(song) == len(LANGUAGE_NAMES) >= 12
+
+
+def test_a_hint_at_the_new_separation_model(run, song, isolated):
+    new, old = model_files.VOCAL_MODEL_FILE_NAMES[:2]
+    folder = isolated / "ultrastar_pitch"
+    folder.mkdir()
+    (folder / old).write_bytes(b"x")
+    hint = ("note: the vocal separation still uses the model of an earlier version (download the new one, 32 MB, with: "
+            "ultrastar-pitch --download-models vocals)")
+    code, out = run(*ARGS)
+    assert code == 0 and hint in out and len(song) == 1
+    assert hint in run("missing.txt", "-s")[1] and hint not in run("missing.txt")[1]       # only with the separation
+    assert hint not in run(*(ARGS + ["--force", "--vocal-model", str(folder / old)]))[1]    # chosen by the user
+    (folder / new).write_bytes(b"x")
+    assert hint not in run(*(ARGS + ["--force"]))[1] + run("missing.txt", "-s")[1] and len(song) == 3
 
 
 def test_lyrics_in_another_language(run, song, tmp_path):

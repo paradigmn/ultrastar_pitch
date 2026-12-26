@@ -32,6 +32,7 @@ from .model_download import (
     ModelDownloadError,
     describe_obsolete,
     download_models,
+    newer_model,
     obsolete_files,
     remove_files,
 )
@@ -599,6 +600,10 @@ def run(console: Console):
             "--separate needs the vocal separation model: run --download-models vocals, pass "
             "--vocal-model or set $" + MODEL_ENV_VAR
         )
+    newer = newer_model(vocal_model) if (args.separate or args.lyrics) and not args.vocal_model else None
+    if newer:
+        print("note: the vocal separation still uses the model of an earlier version (download the new one, {0:.0f} MB, "
+              "with: ultrastar-pitch --download-models vocals)".format(newer.size / 1e6))
     conflict = package_conflict()
     if conflict:
         logging.warning(conflict)

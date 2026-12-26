@@ -23,7 +23,8 @@ from .accept_new import NewFile, accept, find_new_files
 from .detection_pipeline import NEW_FILE_NAME, DetectionPipeline, check_note_file
 from .vocal_separator import default_model_path
 from .rmvpe import default_model_path as default_rmvpe_path
-from .model_download import MODELS, describe_obsolete, download_models, is_installed, obsolete_files, remove_files
+from .model_download import (MODELS, describe_obsolete, download_models, is_installed, newer_model, obsolete_files,
+                             remove_files)
 from .model_files import user_model_dir
 from .language_check import other_language
 from .lyrics import LANGUAGE_NAMES
@@ -220,6 +221,10 @@ class Gui(tk.Frame):
         size = sum(f.size for files in MODELS.values() for f in files) / 1e6
         self.download_btn = tk.Button(self, text="Download models ({0:.0f} MB)".format(size), command=self.download)
         self.download_btn.grid(row=6, column=1, sticky="w", pady=(GAP // 2, 0))
+        newer = newer_model(self.model_txt.get())
+        if newer:
+            self.done_lbl.configure(text="\"Download models\" loads a newer separation model ({0:.0f} MB)".format(
+                newer.size / 1e6))
         # the window opens at the size of its content; it can grow (the entries get wider), but not shrink below it
         root.update_idletasks()
         root.minsize(root.winfo_reqwidth(), root.winfo_reqheight())

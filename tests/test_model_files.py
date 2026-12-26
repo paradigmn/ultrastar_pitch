@@ -9,7 +9,7 @@ import pytest
 
 from ultrastar_pitch import model_download, model_files
 from ultrastar_pitch.model_download import (ModelDownloadError, ModelFile, describe_obsolete, download_model,
-                                            obsolete_files)
+                                            newer_model, obsolete_files)
 from ultrastar_pitch.progress import Cancelled
 
 CONTENT = b"network" * 1000
@@ -90,6 +90,18 @@ def test_the_note_names_the_versions_that_still_use_a_file(server, tmp_path):
                     "(version 2.1 and 2.2) and would download them again")
     assert describe_obsolete([(str(tmp_path / "new.onnx.ab12.part"), 10 ** 6)]) == (
         ["new.onnx.ab12.part (1 MB, interrupted download)"], None)
+
+
+def test_the_model_of_an_earlier_version_has_a_newer_one(isolated, tmp_path, monkeypatch):
+    new, *earlier = model_files.VOCAL_MODEL_FILE_NAMES
+    for name in earlier:
+        path = os.path.join(model_files.user_model_dir(), name)
+        assert newer_model(path) == model_download.MODELS["vocals"][0] and newer_model(path).file_name == new
+        assert newer_model(str(tmp_path / name)) is None                   # a download would not replace this one
+        monkeypatch.setenv(model_files.VOCAL_MODEL_ENV_VAR, path)          # chosen by the user
+        assert newer_model(path) is None
+        monkeypatch.delenv(model_files.VOCAL_MODEL_ENV_VAR)
+    assert newer_model(os.path.join(model_files.user_model_dir(), new)) is newer_model("") is newer_model(None) is None
 
 
 def test_a_running_download_is_not_offered(server, tmp_path):

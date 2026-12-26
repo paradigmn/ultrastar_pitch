@@ -12,7 +12,7 @@ tk = pytest.importorskip("tkinter")
 
 from conftest import read, write  # noqa: E402
 
-from ultrastar_pitch import gui, progress, timing_pipeline  # noqa: E402
+from ultrastar_pitch import gui, model_files, progress, timing_pipeline  # noqa: E402
 from ultrastar_pitch.lyrics import LANGUAGE_NAMES  # noqa: E402
 from ultrastar_pitch.timing_pipeline import TimingResult  # noqa: E402
 
@@ -434,6 +434,24 @@ def test_download(window, monkeypatch):
     window.cancel_btn.invoke()
     wait(window, window.done_lbl, "cancelled")
     assert not window.shown
+
+
+@pytest.fixture
+def separation_model(request, isolated):
+    """the file of a separation model in the user data folder, before the window opens"""
+    folder = isolated / "ultrastar_pitch"
+    folder.mkdir()
+    (folder / request.param).write_bytes(b"x")
+    return request.param
+
+
+@pytest.mark.parametrize("separation_model", model_files.VOCAL_MODEL_FILE_NAMES, indirect=True)
+def test_a_hint_at_the_new_separation_model(separation_model, window):
+    assert window.model_txt.get().endswith(separation_model)
+    new = separation_model == model_files.VOCAL_MODEL_FILE_NAMES[0]
+    assert window.done_lbl.cget("text") == ("" if new else "\"Download models\" loads a newer separation model (32 MB)")
+    window.root.update()
+    assert window.root.winfo_width() >= window.root.winfo_reqwidth()
 
 
 def test_all_widgets_fit_into_the_window(window, new_files):
