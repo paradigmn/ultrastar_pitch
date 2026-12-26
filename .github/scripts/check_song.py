@@ -20,6 +20,8 @@ part of this repository or of a release:
 - "On the run" by Joshua Morin, CC BY-SA 2.5,
 - "Verdächtig" by Systemabsturz, CC0: German, and an umlaut in the file names.
 
+A download that fails is tried again after a pause: GitHub sometimes does not deliver a file for a while.
+
 Exit code 1 on any failure. Needs curl. The check took 1.5 to 3 minutes with 2 cores.
 """
 
@@ -33,7 +35,7 @@ import sys
 import time
 import urllib.parse
 import wave
-from typing import Dict, List, NamedTuple
+from typing import Callable, Dict, List, NamedTuple
 
 WINDOWS = sys.platform == "win32"
 SONGS_URL = ("https://raw.githubusercontent.com/UltraStar-Deluxe/songs/c9246c799050acec96a03183df4b85493d283d51/"
@@ -43,6 +45,7 @@ MAX_SHIFT_S = 0.3           # a line begins at the right time
 MIN_LINES = 0.9             # share of the lines that have to (measured: all 12 and all 19)
 MIN_PITCHES = 0.8           # share of the singing time with the right pitch, in any octave (measured: 0.94)
 DOWNLOAD_TIMEOUT_S = 900
+DOWNLOAD_PAUSES_S = (30, 120)   # before the second and the third attempt of a download
 SONG_TIMEOUT_S = 900
 
 
@@ -91,6 +94,21 @@ def read_note_file(path: str) -> List[List[Note]]:
     return [line for line in lines if line]
 
 
+def patiently(download: Callable[..., bool], *args) -> bool:
+    """ call download(*args) again after a pause if it fails; True if one of the attempts worked """
+    for pause_s in DOWNLOAD_PAUSES_S:
+        if download(*args):
+            return True
+        print("the download failed, next attempt in {0} s".format(pause_s), flush=True)
+        time.sleep(pause_s)
+    return download(*args)
+
+
+def curl(url: str, target: str) -> bool:
+    """ download one file; curl itself tries again for about 7 s """
+    return subprocess.run(["curl", "-fsSL", "--retry", "3", "-o", target, url], check=False).returncode == 0
+
+
 def fetch(song: Song, folder: str) -> None:
     """ the audio file and the note file of a song, unless they are there from an earlier check """
     os.makedirs(folder, exist_ok=True)
@@ -98,7 +116,8 @@ def fetch(song: Song, folder: str) -> None:
         target = os.path.join(folder, name)
         if not os.path.isfile(target):
             url = urllib.parse.quote(SONGS_URL + song.name + "/" + name, safe=":/")
-            subprocess.run(["curl", "-fsSL", "--retry", "3", "-o", target, url], check=True)
+            if not patiently(curl, url, target):
+                sys.exit("FAILED: can't download {0} of {1}".format(name, song.name))
         with open(target, "rb") as handle:
             if hashlib.sha256(handle.read()).hexdigest() != sha256:
                 sys.exit("FAILED: {0} of {1} does not have the expected sha256".format(name, song.name))
@@ -204,7 +223,7 @@ def main() -> int:
     program = [os.path.abspath(part) if os.path.isfile(part) else part for part in args.program]
     work = os.path.abspath(args.work)
     os.makedirs(work, exist_ok=True)
-    if not any(run(program, ["--download-models"], work, DOWNLOAD_TIMEOUT_S) for _ in range(2)):
+    if not patiently(run, program, ["--download-models"], work, DOWNLOAD_TIMEOUT_S):
         print("\nFAILED: the program can't download its models")
         return 1
     failures = ["{0}: {1}".format(song.name, failure)

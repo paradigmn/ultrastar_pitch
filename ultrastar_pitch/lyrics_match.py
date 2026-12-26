@@ -16,10 +16,11 @@ pushes its neighbours away. match_lyrics therefore
 Every line that was left out or added is reported, the result is meant to be checked. A start given by the user
 ("@1:23.5 Where is it", lyrics.syllables) keeps a word within a second of it, and its line is never left out.
 
-Measured on 188 validation songs with lyrics from the web against the note files of the community (hit rate: words
-within 100 ms, missing and additional words count as errors): 79.4 -> 81.8 %, German songs 76.7 -> 82.4 %, words more
-than half a second off 3.1 -> 1.2 % (including the gain of the wildcard alone, 79.8 %). With the complete text of the
-note files (249 songs) it costs 0.1 points, 0.3 % of the lines are left out.
+Measured on 188 validation songs with lyrics from the web against the note files of the community, vocals separated with
+Demucs as in the versions 2.1 and 2.2 (hit rate: words within 100 ms, missing and additional words count as errors):
+79.2 -> 81.8 %, German songs 76.7 -> 82.6 %, words more than half a second off 3.2 -> 1.2 % (including the gain of the
+wildcard alone, 79.8 %). With the complete text of the note files (249 songs) it costs 0.1 points, 0.4 % of the lines
+are left out.
 """
 
 from typing import Dict, List, NamedTuple, Optional, Sequence, Tuple

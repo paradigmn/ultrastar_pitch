@@ -151,8 +151,8 @@ Version 2.1.0 split the words of all other languages as if they were English. Wi
 59.9 % instead of 55.7 % of the note starts match the file within 50 ms (F1), 60.4 % with the syllables of the note
 files (338 songs in the ten languages, 319 of them training songs measured with models that did not hear them). The
 rules find the number of syllables of the note files for 91 to 98 % of the words, in Japanese for 87 %, because the
-files follow two customs there ("hon-tou" and "ho-n-to-u"); this was measured on 357 songs whose words were not looked
-at while the rules were written.
+files follow two customs there ("hon-tou" and "ho-n-to-u"); this was measured on 357 songs whose words had not been
+looked at before. The last refinements of the rules came after that, and for them words of all songs were looked at.
 
 The wildcard and the search for repeats are new in version 2.2.0. They were measured on validation songs, on which their
 settings were chosen as well, so the gain may be a little smaller on other songs:
@@ -164,17 +164,17 @@ settings were chosen as well, so the gain may be a little smaller on other songs
 | text of the note file (249 songs) | words more than half a second off | 2.1 % | 1.5 % (`--exact-lyrics`: 1.4 %) |
 | | lines that start within 100 ms | 86.0 % | 87.0 % |
 
-These numbers were measured with the vocal separation of the versions 2.1 and 2.2 (Demucs). With SC-Former, on the same
-songs, 1.6 instead of 1.5 % of the words are more than half a second off with the text of the note file, and 1.5 instead of
-1.2 % with lyrics from the web; the other measures stay the same within 0.2 points.
+These numbers were measured with the vocal separation of the versions 2.1 and 2.2 (Demucs). With SC-Former (version
+2.3.0), on the same songs, 1.6 instead of 1.5 % of the words are more than half a second off with the text of the note
+file, and 1.5 instead of 1.2 % with lyrics from the web; the other measures stay the same within 0.2 points.
 
 On the 288 songs above, on which none of these settings was chosen, the gain of version 2.2.0 is confirmed, and both
 separations are equally good (lyrics and syllables of the note files):
 
-| measure | 2.1.0 | 2.2.0 (Demucs) | now (SC-Former) |
+| measure | 2.1.0 | 2.2.0 (Demucs) | 2.3.0 (SC-Former) |
 |---|---|---|---|
 | words more than half a second off | 2.5 % | 1.7 % | 1.5 % |
-| words that start within 50 ms | 51 % | 51 % | 52 % |
+| words that start within 50 ms | 50.9 % | 51.4 % | 51.6 % |
 | words that start within 100 ms | 83 % | 84 % | 84 % |
 | lines that start within 100 ms | 81 % | 82 % | 82 % |
 
@@ -186,8 +186,8 @@ The list of uncertain lines was checked on the validation songs with version 2.2
 the lines are listed; they hold 65 % of the words that are more than half a second off, and 59 % of them really have such a
 word. With lyrics from the web 5.0 % are listed, 46 % and 39 %. Correcting them once with `@1:15` removed 39 % of the words
 that are more than half a second off (web: 24 %), simulated with times that are up to half a second off themselves. On the
-288 songs the list finds less: 3.4 % of the lines hold 47 % of these words (version 2.2.0: 53 %), 54 % of them really have
-one, and correcting them once removed 30 %.
+288 songs the list finds less: version 2.3.0 lists 3.4 % of the lines, and they hold 47 % of these words (version 2.2.0:
+53 %); 54 % of the lines really have one, and correcting them once removed 30 %.
 
 The result is a first draft to check and correct in an editor: first the lines the program lists, then ad-libs and
 backing vocals that are as loud as the lead, which can still pull a syllable away from its place. With the lyrics of
@@ -330,7 +330,8 @@ The precision of this method changes greatly with the analyzed audio. For exampl
 
 Measured end-to-end on the 288 songs of the timing measurement above (not used for training or tuning), version 2.1.0
 gets 84.8 % of the notes exact (85.6 % with vocals), version 2.0.0 84.9 % (85.8 %). Version 2.2.0 uses the models of
-2.1.0 and gives the same pitches; with the vocals of SC-Former instead of Demucs it is 85.7 %. These models were trained without the notes whose label four other votes contradict
+2.1.0 and gives the same pitches; version 2.3.0 does so too without vocals and gets 85.7 % with those of SC-Former.
+These models were trained without the notes whose label four other votes contradict
 (RMVPE and the network of version 2.0.0, each on the mix and on the vocals, agree on another pitch class; in listening
 checks of such notes of at least 0.15 s the label alone was right in none of 55 decided cases). On the 94 % of the notes
 without this flag they get 89.0 % (90.0 % with vocals), the models of 2.0.0 88.8 % (89.8 %); on the flagged notes they
@@ -374,6 +375,7 @@ Each module can be used in your own project. Just import it like this:
 ### changelog
 | version | changelog                                                                             |
 |---------|---------------------------------------------------------------------------------------|
+| 2.3.0   | vocal separation (`-s` and automatic timing) with SC-Former Small instead of Demucs: code and weights are published under the MIT license (the recordings it was trained on are not free, see optional models), 32 instead of 91 MB, 2.5 instead of 3.7 GB of memory on the CPU, on independent songs as good as before; new download in the pre-release models-v4 (`ultrastar-pitch --download-models`, gui "Download models"), until then the file of the earlier versions is used |
 | 2.2.0   | automatic timing: lyrics from the web work as they are (lines that are not sung are left out, repeats that are not written out are added, "[Chorus]" and "x2" are resolved, the program lists what it changed; `--exact-lyrics` switches this off), singing that is not in the lyrics hardly pulls the lines away from their place any more (`--no-wildcard` for the alignment of 2.1.0), uncertain lines are listed and a time in the lyrics ("@1:15") corrects them, another run for one of the last five songs takes seconds (`--no-cache` keeps nothing), ten more languages, a question if the lyrics look like another language; pitch detection for all songs of a folder (`ultrastar-pitch FOLDER`, gui "Load folder"), "(new)" behind the title of the new files, `--accept-new` (gui "Accept new files...") lets them take the place of the old ones, `notes_new.txt` is written next to the note file and not into the current folder; cancel button and time left; the Python package installs the CPU package of ONNX Runtime, an NVIDIA graphics card needs one more step (see installation, also for updates); 3.5 GB of free graphics memory are enough (the automatic timing of 2.1.0 stopped with 8 GB or less); the telemetry of ONNX Runtime is switched off; the binaries contain only the hyphenation dictionaries the tool uses; written note files get the usual permissions (linux, macOS); the note file of the automatic timing never replaces the lyrics file, messages instead of tracebacks for a missing file, unusable lyrics and Ctrl+C; the windows binary opens no console windows any more; in python code, `progress` of the pipelines is a `Progress` object instead of a function; automatic tests |
 | 2.1.0   | automatic timing: complete note files from audio and lyrics (`--lyrics`, gui "Create from lyrics..."); pitch model pitchnet_2026_12_12 and note context network trained without the notes whose labels four other votes contradict; vocal separation without the STFT in the model file (91 MB) and with chunks that overlap by 0.16 s (about a quarter faster); new downloads in the pre-release models-v3; linux binary (AppImage); the binaries contain an audio-only FFmpeg 9.0.3 (LGPL); gui layout that adapts to the system fonts; old model files are deleted on request (gui, `--remove-old-models`); python 3.10 or newer; the CPU package of onnxruntime where no GPU package exists (e.g. macOS) |
 | 2.0.0   | new pitch model pitchnet_2026_11_13 (per frame, tuning corrected) and note context network (197 test songs 78.8 % -> 83.8 % of the notes exact), note file format v1/v2, optional RMVPE ensemble and vocal separation, timing check, repetition pooling and soft key prior, note file checks and fixes (rules of ultrastar-scripts) also without the pitch detection for whole folders, pitches keep their octave, evaluation scripts in dev/ |

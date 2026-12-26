@@ -18,7 +18,7 @@ Two additions of version 2.2.0 (align with wildcard and skip_cost; lyrics_match.
   - a wildcard before, between and after the lines takes up what is sung but not in the lyrics (ad-libs, a repeat that
     is not written out). Without it the letters of the lyrics have to cover all singing, which pulled lines away from
     their place. With it cuenet's activity counts half as much. On the 249 validation songs the words more than half a
-    second off went from 2.00 to 1.32 %;
+    second off went from 2.07 to 1.44 % (vocals separated with Demucs, as in the versions 2.1 and 2.2);
   - a line can be left out at a cost per letter, for lyrics with lines that are not sung in the recording.
 """
 
