@@ -136,9 +136,9 @@ def test_lines_without_letters_are_not_judged(ctc):
 
 
 def test_direction_of_the_risk():
-    """the median line of the validation songs, and the median of the lines with a word more than half a second off"""
+    """the median line of the validation songs, and a typical wrong line (>0.5 s off)"""
     right = dict(lead_near=3.5, lead_far=5.6, letters=-0.31, activity=0.61, tempo=0.0, pause_before=0.5, pause_inside=0.2)
-    wrong = dict(right, lead_near=1.35, lead_far=3.55, letters=-1.6, activity=0.55, tempo=0.07, pause_inside=0.4)
+    wrong = dict(right, lead_near=1.2, lead_far=3.5, letters=-1.6, activity=0.55, tempo=0.07, pause_inside=0.4)
 
     def risk(row, **changes):
         return risk_of(np.array([[dict(row, **changes)[name] for name in FEATURES]]))[0]

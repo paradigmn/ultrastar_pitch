@@ -11,10 +11,11 @@ How the pitches are determined (end-to-end numbers: 197 evaluation songs, exact 
   0. Note file hygiene (note_hygiene.py): the structure of the note file is checked (overlapping
      notes, misplaced line breaks, ...) and reported, on request also the style rules of
      barbeque-squared's ultrastar-scripts.
-  1. Pitch model (packaged pitchnet_2026_12_12, a frame model): log probabilities of the 12 pitch
-     classes per 10 ms frame of the whole song, summed per note. With RMVPE the power spectrum is first
-     shifted by the tuning offset of the voice that RMVPE estimates (FRAME_TUNING_CENTS). The model of
-     the 1.x versions (pitchnet_2020_12_14, one feature vector per note window) can still be chosen.
+  1. Pitch model (packaged pitchnet_2026_12_29, a 3-window multiscale frame model): log probabilities
+     of the 12 pitch classes, voicing and octave-register statistics per 10 ms frame of the whole song,
+     summed per note. With RMVPE the spectra are shifted by the tuning offset of the voice (with vocals
+     falling back to mix tuning when unreliable). Legacy models (pitchnet_2026_12_12, pitchnet_2020_12_14)
+     can still be chosen.
   2. RMVPE (optional, rmvpe.onnx): the salience map summed per note and folded to the 12 pitch
      classes (tuning corrected), combined log-linearly with the pitch model (RMVPE weight 0.25 with
      the frame model, 0.6 with the old model: ensemble_weights); without it the pitch model is used alone.
@@ -217,7 +218,9 @@ class DetectionPipeline:
     # the frame model (pitchnet_2026) is much better on its own and wants less RMVPE, more vocals and a
     # weaker key prior; measured on the 249 validation songs of its training (dev/pipeline_weights_val.py:
     # +1.6 points exact on the mix, +1.5 with the vocals over the weights of the old model)
-    FRAME_MODEL_WEIGHTS = {"rmvpe": 0.25, "vocals": 0.5, "prior": 0.15}
+    FRAME_MODEL_WEIGHTS = {"rmvpe": 0.18, "vocals": 0.5, "prior": 0.20}
+    SHARPNESS_GRID = np.arange(-10, 11)
+    SHARPNESS_DEBIAS_S = -0.02
     # RMVPE voicing threshold for the tuning estimate
     RMVPE_THRESHOLD = 0.15
     # the frame model is run on the spectrum shifted by the RMVPE tuning estimate of the source when the estimate
@@ -265,6 +268,9 @@ class DetectionPipeline:
         self.context_model = context_model
         self._context = None
         self._context_path = None
+        self._last_rich = None
+        self._last_tuning = None
+        self._next_tuning_fallback = None
         # what the last transform() used, for the user interface: "pitchnet", "pitchnet+rmvpe" and
         # the audio sources ("mix", "vocals", "mix+vocals")
         self.last_models = ""
@@ -391,25 +397,36 @@ class DetectionPipeline:
         """ the tuning offset (cents) the frame model corrects, 0 for none (FRAME_TUNING_CENTS) """
         if tuning is None or self.FRAME_TUNING_CENTS is None or not tuning.reliable:
             return 0.0
-        return float(tuning.offset_cents) if abs(tuning.offset_cents) >= self.FRAME_TUNING_CENTS else 0.0
+        cents = float(tuning.offset_cents) if abs(tuning.offset_cents) >= self.FRAME_TUNING_CENTS else 0.0
+        if self.pitch_classifier.multiscale:
+            cents = float(np.clip(cents, -50.0, 50.0))
+        return cents
 
     def frame_model_scores(self, samples: np.ndarray, segments, tuning_cents: float = 0.0) -> np.ndarray:
-        """ log probabilities of the 12 pitch classes per note [n, 12] from the frame model (pitchnet_2026):
-            the model runs once over the whole audio, the frame probabilities are summed per note;
-            tuning_cents: tuning offset corrected in the spectrum """
-        logprob, voicing = self.pitch_classifier.predict_frames(samples, tuning_cents)
+        """ log probabilities of the 12 pitch classes per note [n, 12] from the frame model:
+            the model runs once over the whole audio and caches its rich frame outputs for pooling
+            both singable and unpitched notes as well as sharpness refinement """
+        logprob, voicing, rmean, rvar = self.pitch_classifier.predict_frames_rich(samples, tuning_cents)
         self.last_frame_voicing = voicing
+        self._last_rich = (logprob, voicing, rmean, rvar, tuning_cents)
         return self.pitch_classifier.frame_scores_per_note(logprob, segments)
 
     def note_scores(self, samples: np.ndarray, bounds, segments, salience: Optional[np.ndarray] = None) -> np.ndarray:
         """ combined log scores of one audio source: pitchnet, plus RMVPE if available (salience:
             precomputed RMVPE salience of these samples) """
         rmvpe = tuning = None
+        self._last_rich = None
+        self._last_tuning = None
         if salience is None:
             rmvpe = self._get_rmvpe()
             salience = self.salience(rmvpe, samples) if rmvpe is not None else None
         if salience is not None:
             tuning = self.estimate_tuning(salience, segments)
+            if not tuning.reliable and self._next_tuning_fallback is not None and self._next_tuning_fallback.reliable:
+                tuning = self._next_tuning_fallback
+                logger.info("RMVPE: vocals tuning unreliable, falling back to mix tuning (%+.0f cents)",
+                            tuning.offset_cents)
+        self._last_tuning = tuning
         if self.pitch_classifier.frame_based:
             cents = self.frame_tuning(tuning)
             if cents:
@@ -425,6 +442,54 @@ class DetectionPipeline:
         self.last_models = name + "+rmvpe"
         w = self.ensemble_weights()[0]
         return w * self.rmvpe_scores(rmvpe, samples, segments, salience, tuning) + (1 - w) * scores
+
+    def _refine_sharpness_offset(self, seg0: np.ndarray, anchor: float, mix_rich, voc_rich,
+                                 salience: Optional[np.ndarray], vocal_salience: Optional[np.ndarray],
+                                 cm_val: float, cv_val: float) -> float:
+        """ refine timing offset by +-100 ms using duration-weighted pitch sharpness minus 20 ms de-biasing """
+        if len(seg0) == 0:
+            return anchor
+        w_dur = np.minimum(np.maximum(seg0[:, 1] - seg0[:, 0], 1e-4), 0.5)
+        frame_s = pitch_classifier_mod.FRAME_HOP / pitch_classifier_mod.FRAME_SR
+        sources = []
+        for rich, sal, cents in ((mix_rich, salience, cm_val), (voc_rich, vocal_salience, cv_val)):
+            if rich is None:
+                continue
+            prob = np.exp(rich[0].astype(np.float64))
+            c_pn = np.vstack([np.zeros((1, 12)), np.cumsum(prob, axis=0)])
+            c_rm = None
+            if sal is not None:
+                fold = rmvpe_mod.soft_fold_matrix(cents)
+                c_rm = np.vstack([np.zeros((1, 12)), np.cumsum(np.asarray(sal, dtype=np.float64) @ fold, axis=0)])
+            sources.append((c_pn, c_rm))
+        if not sources:
+            return anchor
+        vals = []
+        for g in self.SHARPNESS_GRID:
+            o = anchor + 0.01 * int(g)
+            val = 0.0
+            arr = seg0 + o
+            for c_pn, c_rm in sources:
+                t_pn = len(c_pn) - 1
+                lo = np.clip(np.rint(arr[:, 0] / frame_s).astype(int), 0, t_pn)
+                hi = np.clip(np.rint(arr[:, 1] / frame_s).astype(int), 0, t_pn)
+                hi = np.maximum(hi, np.minimum(lo + 1, t_pn))
+                lo = np.minimum(lo, hi - 1)
+                u = c_pn[hi] - c_pn[lo]
+                p = u / np.maximum(u.sum(axis=1, keepdims=True), 1e-9)
+                if c_rm is not None:
+                    t_rm = len(c_rm) - 1
+                    times_rm = np.arange(t_rm) * rmvpe_mod.FRAME_S
+                    rlo = np.clip(np.searchsorted(times_rm, arr[:, 0]), 0, t_rm)
+                    rhi = np.maximum(np.clip(np.searchsorted(times_rm, arr[:, 1]), 0, t_rm), rlo)
+                    ch = c_rm[rhi] - c_rm[rlo]
+                    rmp = ch / np.maximum(ch.sum(axis=1, keepdims=True), rmvpe_mod.EPS)
+                    sharp = (0.75 * p + 0.25 * rmp).max(axis=1)
+                else:
+                    sharp = p.max(axis=1)
+                val += float(np.average(sharp, weights=w_dur))
+            vals.append(val)
+        return anchor + 0.01 * int(self.SHARPNESS_GRID[int(np.argmax(vals))]) + self.SHARPNESS_DEBIAS_S
 
     # ----------------------------------------------------------------------- #
     # pipeline
@@ -465,9 +530,19 @@ class DetectionPipeline:
             logger.warning("note file: %s", message)
         for message in note_hygiene.summarize(self.last_hygiene, note_hygiene.STYLE, self.fixes):
             logger.info("style: %s", message)
+        if self.fixes:
+            fixed_lines, self.last_fixes = note_hygiene.fix_lines(
+                parser.render_lines(), parser.body_start, parser.ms_per_beat, self.fixes
+            )
+            if self.last_fixes:
+                parser.apply_fixed_lines(fixed_lines)
+                for what, count in self.last_fixes.items():
+                    logger.info("fixed: %d %s", count, what)
         pitches_org = parser.dump_pitches()
-        segments = parser.note_segments()
-        free_segments = parser.note_segments(unpitched=True)
+        orig_segments = parser.note_segments()
+        orig_free_segments = parser.note_segments(unpitched=True)
+        segments = list(orig_segments)
+        free_segments = list(orig_free_segments)
         sample_rate = rmvpe_mod.SR
         bounds = parser.note_bounds(sample_rate)
         free_bounds = parser.note_bounds(sample_rate, unpitched=True)
@@ -477,8 +552,9 @@ class DetectionPipeline:
                            len(bounds) + len(free_bounds))
         # vocals: a #VOCALS header or a saved vocals.wav are used whenever present (free), the
         # separation only on request
+        expected_sep = os.path.basename(self.vocal_model) if self.vocal_model else None
         given_vocals = audio is not None and audio[1] is not None
-        saved_vocals = not given_vocals and parser.has_vocal_audio()
+        saved_vocals = not given_vocals and parser.has_vocal_audio(expected_separator=expected_sep)
         if use_vocals is None:
             use_vocals = separate_vocals or given_vocals or saved_vocals
         salience, vocal_salience = saliences if saliences is not None and self.use_rmvpe else (None, None)
@@ -490,7 +566,7 @@ class DetectionPipeline:
         mix = parser.load_main_audio(sample_rate) if audio is None else np.asarray(audio[0])
         if any(start >= len(mix) for start, end in bounds + free_bounds):
             logger.warning("some notes lie beyond the end of the audio file, check #GAP and the audio file!")
-        # timing check on the RMVPE voicing of the mix; a clear offset is used for the analysis
+        # timing check on the RMVPE voicing of the mix; upgraded to vocals xcorr if vocals are reliable
         self.last_timing = None
         rmvpe = None
         if salience is None:
@@ -498,29 +574,59 @@ class DetectionPipeline:
                 progress.step(SUNG_PITCH)
             rmvpe = self._get_rmvpe()
             salience = self.salience(rmvpe, mix, progress) if rmvpe is not None else None
+        target_orig = orig_segments or orig_free_segments
+        anchor = 0.0
         if salience is not None:
-            # the singable notes, or the freestyle / rap notes of a song without singable notes
-            check = timing_check.check_timing(salience.max(axis=1), segments or free_segments,
-                                              correct=self.correct_timing)
+            check = timing_check.check_timing(salience.max(axis=1), target_orig, correct=self.correct_timing, bias_s=0.0)
             self.last_timing = check
-            logger.info("timing: offset %+.0f ms (peak %.2f), applied %+.0f ms, tempo %+.2f %%",
-                        1000 * check.offset_s, check.height, 1000 * check.applied_s, 100 * check.tempo)
-            for warning in check.warnings:
-                logger.warning(warning)
-            if check.applied_s:
-                segments = [(start + check.applied_s, end + check.applied_s) for start, end in segments]
-                bounds = parser.note_bounds(sample_rate, check.applied_s)
-                free_segments = [(start + check.applied_s, end + check.applied_s) for start, end in free_segments]
-                free_bounds = parser.note_bounds(sample_rate, check.applied_s, unpitched=True)
+            anchor = check.applied_s
+            if anchor:
+                segments = [(start + anchor, end + anchor) for start, end in orig_segments]
+                bounds = parser.note_bounds(sample_rate, anchor)
+                free_segments = [(start + anchor, end + anchor) for start, end in orig_free_segments]
+                free_bounds = parser.note_bounds(sample_rate, anchor, unpitched=True)
         progress.step(PITCHES)
-        scores = self.note_scores(mix, bounds, segments, salience) if segments else np.zeros((0, 12))
-        free_scores = self.note_scores(mix, free_bounds, free_segments, salience) if free_segments else None
+        self._next_tuning_fallback = None
+        if segments:
+            scores = self.note_scores(mix, bounds, segments, salience)
+            mix_rich, tuning_mix = self._last_rich, self._last_tuning
+            if free_segments:
+                if self.pitch_classifier.frame_based and mix_rich is not None:
+                    free_pn = self.pitch_classifier.frame_scores_per_note(mix_rich[0], free_segments)
+                    if salience is not None:
+                        w = self.ensemble_weights()[0]
+                        c_m = mix_rich[4]
+                        free_rm = np.log(rmvpe_mod.chroma_per_note(salience, free_segments, c_m) + EPS)
+                        free_scores = w * free_rm + (1.0 - w) * free_pn
+                    else:
+                        free_scores = free_pn
+                else:
+                    free_scores = self.note_scores(mix, free_bounds, free_segments, salience)
+            else:
+                free_scores = None
+        else:
+            scores = np.zeros((0, 12))
+            free_scores = self.note_scores(mix, free_bounds, free_segments, salience) if free_segments else None
+            mix_rich, tuning_mix = self._last_rich, self._last_tuning
+        # fallback timing check for --no-rmvpe using PitchNet's own voicing stream
+        if salience is None and self.pitch_classifier.frame_based and self.last_frame_voicing is not None:
+            check = timing_check.check_timing(self.last_frame_voicing, target_orig, correct=self.correct_timing)
+            self.last_timing = check
+            anchor = check.applied_s
+            if anchor:
+                segments = [(start + anchor, end + anchor) for start, end in orig_segments]
+                free_segments = [(start + anchor, end + anchor) for start, end in orig_free_segments]
+                if segments and mix_rich is not None:
+                    scores = self.pitch_classifier.frame_scores_per_note(mix_rich[0], segments)
+                if free_segments and mix_rich is not None:
+                    free_scores = self.pitch_classifier.frame_scores_per_note(mix_rich[0], free_segments)
         self.last_sources = "mix"
+        voc_rich, tuning_voc = None, None
         if use_vocals:
             if given_vocals:
                 vocals, source = np.asarray(audio[1]), "separated"
             elif saved_vocals:
-                vocals = parser.load_audio(sample_rate, use_vocals_file=True)
+                vocals = parser.load_audio(sample_rate, use_vocals_file=True, expected_separator=expected_sep)
                 source = parser.audio_source
             else:
                 progress.step(SEPARATION)
@@ -529,7 +635,7 @@ class DetectionPipeline:
                 self.release_models()
                 try:
                     vocals = parser.load_audio(sample_rate, separator=self._get_separator(), progress=progress.part,
-                                               use_vocals_file=True)
+                                               use_vocals_file=True, expected_separator=expected_sep)
                 finally:                        # also after an error or a cancel: the next song begins with RMVPE
                     self.release_models()
                 source = parser.audio_source
@@ -541,35 +647,176 @@ class DetectionPipeline:
                         progress.step(SUNG_PITCH)
                     rmvpe = self._get_rmvpe()
                     vocal_salience = self.salience(rmvpe, vocals, progress) if rmvpe is not None else None
+                # upgrade timing_check to vocals cross-correlation (+10 ms bias) when vocals peak is reliable
+                if vocal_salience is not None:
+                    v_check = timing_check.check_timing(
+                        vocal_salience.max(axis=1), target_orig, correct=self.correct_timing, bias_s=0.01
+                    )
+                    if v_check.height >= timing_check.MIN_HEIGHT and v_check.ratio >= timing_check.MIN_RATIO:
+                        self.last_timing = v_check
+                        anchor = v_check.applied_s
+                        segments = [(start + anchor, end + anchor) for start, end in orig_segments]
+                        bounds = parser.note_bounds(sample_rate, anchor)
+                        free_segments = [(start + anchor, end + anchor) for start, end in orig_free_segments]
+                        free_bounds = parser.note_bounds(sample_rate, anchor, unpitched=True)
                 progress.step(PITCHES)
-                if segments:
-                    scores = (1 - v) * scores + v * self.note_scores(vocals, bounds, segments, vocal_salience)
-                if free_scores is not None:
-                    free_scores = (1 - v) * free_scores + v * self.note_scores(vocals, free_bounds, free_segments,
-                                                                               vocal_salience)
+                self._next_tuning_fallback = tuning_mix
+                try:
+                    if segments:
+                        voc_scores = self.note_scores(vocals, bounds, segments, vocal_salience)
+                        voc_rich, tuning_voc = self._last_rich, self._last_tuning
+                        scores = (1 - v) * scores + v * voc_scores
+                        if free_segments:
+                            if self.pitch_classifier.frame_based and voc_rich is not None:
+                                v_fpn = self.pitch_classifier.frame_scores_per_note(voc_rich[0], free_segments)
+                                if vocal_salience is not None:
+                                    w = self.ensemble_weights()[0]
+                                    c_v = voc_rich[4]
+                                    v_frm = np.log(rmvpe_mod.chroma_per_note(vocal_salience, free_segments, c_v) + EPS)
+                                    v_free = w * v_frm + (1.0 - w) * v_fpn
+                                else:
+                                    v_free = v_fpn
+                            else:
+                                v_free = self.note_scores(vocals, free_bounds, free_segments, vocal_salience)
+                            free_scores = (1 - v) * free_scores + v * v_free
+                    elif free_segments:
+                        v_free = self.note_scores(vocals, free_bounds, free_segments, vocal_salience)
+                        voc_rich, tuning_voc = self._last_rich, self._last_tuning
+                        free_scores = (1 - v) * free_scores + v * v_free
+                finally:
+                    self._next_tuning_fallback = None
                 self.last_sources = "mix+vocals"
+        if self.last_timing is not None:
+            check = self.last_timing
+            logger.info("timing: offset %+.0f ms (peak %.2f, ratio %.2f), applied %+.0f ms, tempo %+.2f %%",
+                        1000 * check.offset_s, check.height, check.ratio, 1000 * check.applied_s, 100 * check.tempo)
+            for warning in check.warnings:
+                logger.warning(warning)
+
+        # De-biased pitch-sharpness refinement (both_d20) + ContextNetV2 when multiscale frame model is active
+        use_o = anchor
+        cm_val = mix_rich[4] if mix_rich is not None else 0.0
+        cv_val = voc_rich[4] if voc_rich is not None else cm_val
+        if self.pitch_classifier.frame_based and mix_rich is not None and orig_segments:
+            seg0_arr = np.asarray(orig_segments, dtype=np.float64).reshape(-1, 2)
+            if self.correct_timing:
+                use_o = self._refine_sharpness_offset(
+                    seg0_arr, anchor, mix_rich, voc_rich, salience, vocal_salience, cm_val, cv_val
+                )
+            final_seg = seg0_arr + use_o
+            if orig_free_segments:
+                fseg_arr = np.asarray(orig_free_segments, dtype=np.float64).reshape(-1, 2) + use_o
+                w_m = context_model_mod.V2_W_MIX if self.pitch_classifier.multiscale else self.ensemble_weights()[0]
+                fpn_m = self.pitch_classifier.frame_scores_per_note(mix_rich[0], fseg_arr)
+                frm_m = np.log(rmvpe_mod.chroma_per_note(salience, fseg_arr, cm_val) + EPS) if salience is not None else fpn_m
+                free_scores = w_m * frm_m + (1.0 - w_m) * fpn_m
+                if voc_rich is not None:
+                    w_v = context_model_mod.V2_W_VOC if self.pitch_classifier.multiscale else self.ensemble_weights()[0]
+                    fpn_v = self.pitch_classifier.frame_scores_per_note(voc_rich[0], fseg_arr)
+                    frm_v = np.log(rmvpe_mod.chroma_per_note(vocal_salience, fseg_arr, cv_val) + EPS) if vocal_salience is not None else fpn_v
+                    free_scores = 0.5 * free_scores + 0.5 * (w_v * frm_v + (1.0 - w_v) * fpn_v)
+        else:
+            final_seg = np.asarray(segments, dtype=np.float64).reshape(-1, 2) if segments else np.zeros((0, 2))
+
         key = None
-        if postproc and segments:
+        network = self._get_context_model() if (postproc and segments) else None
+        if segments and self.pitch_classifier.multiscale and mix_rich is not None and mix_rich[2] is not None:
+            lpm, vm, em, sm, rmm, rsm = self.pitch_classifier.pool_rich_notes(
+                mix_rich[0], mix_rich[1], mix_rich[2], mix_rich[3], final_seg
+            )
+            rm_m = (
+                np.log(rmvpe_mod.chroma_per_note(salience, final_seg, cm_val) + EPS).astype(np.float32)
+                if salience is not None else lpm
+            )
+            has_voc = voc_rich is not None and voc_rich[2] is not None
+            if has_voc:
+                lpv, vv, ev, sv, rmv, rsv = self.pitch_classifier.pool_rich_notes(
+                    voc_rich[0], voc_rich[1], voc_rich[2], voc_rich[3], final_seg
+                )
+                rm_v = (
+                    np.log(rmvpe_mod.chroma_per_note(vocal_salience, final_seg, cv_val) + EPS).astype(np.float32)
+                    if vocal_salience is not None else lpv
+                )
+            else:
+                lpv, vv, ev, sv, rmv, rsv, rm_v = lpm, vm, em, sm, rmm, rsm, rm_m
+            if postproc and network is not None and network.is_v2:
+                context = parser.note_context()
+                durs = (final_seg[:, 1] - final_seg[:, 0]).astype(np.float32)
+                if self.REPETITION_WEIGHT > 0:
+                    logger.info("repeated phrases: %.0f %% of the notes", 100 * repetition_pooling.pooled_fraction(**context))
+
+                def _rep_fn(E_in, **kw):
+                    return repetition_pooling.pool_repetitions_with_counts(
+                        E_in, weight=self.REPETITION_WEIGHT, **kw
+                    )
+
+                def _key_fn(Erep_in):
+                    k_det = int(self.stochastic_postprocessor.detect_key(Erep_in.argmax(axis=1).tolist()))
+                    return k_det, np.log(self.stochastic_postprocessor.key_prior(k_det))
+
+                circ, other, base, _, key = context_model_mod.note_features_v2(
+                    lpm, lpv, rm_m, rm_v, vm, vv, em, ev, sm, sv, rmm, rsm, rmv, rsv,
+                    durs, context["beats"], context["lengths"], context["phrases"], context["texts"],
+                    has_voc, _rep_fn, _key_fn,
+                )
+                logger.info("Song was written in key: %d", key)
+                corrected = network.correct_v2(circ, other, base)
+                pitches_new = corrected.argmax(axis=1)
+                logger.info("note context network: %d of %d notes changed",
+                            int(np.sum(pitches_new != base.argmax(axis=1))), len(pitches_new))
+                self.last_models += "+context"
+            else:
+                em_s = context_model_mod.V2_W_MIX * rm_m + (1.0 - context_model_mod.V2_W_MIX) * lpm
+                if has_voc:
+                    ev_s = context_model_mod.V2_W_VOC * rm_v + (1.0 - context_model_mod.V2_W_VOC) * lpv
+                    scores = (1.0 - context_model_mod.V2_V_MIX) * em_s + context_model_mod.V2_V_MIX * ev_s
+                else:
+                    scores = em_s
+                if postproc:
+                    context = parser.note_context()
+                    pooled = scores
+                    if self.REPETITION_WEIGHT > 0:
+                        logger.info("repeated phrases: %.0f %% of the notes",
+                                    100 * repetition_pooling.pooled_fraction(**context))
+                        pooled = repetition_pooling.pool_repetitions(scores, weight=self.REPETITION_WEIGHT, **context)
+                    key = int(self.stochastic_postprocessor.detect_key(pooled.argmax(axis=1).tolist()))
+                    logger.info("Song was written in key: %d", key)
+                    pitches_new = self.stochastic_postprocessor.correct_scores(
+                        pooled, weight=context_model_mod.V2_K_PRIOR
+                    )
+                else:
+                    pitches_new = scores.argmax(axis=1)
+        elif postproc and segments:
+            if self.pitch_classifier.frame_based and mix_rich is not None and abs(use_o - anchor) > 1e-6:
+                w = self.ensemble_weights()[0]
+                pm_s = self.pitch_classifier.frame_scores_per_note(mix_rich[0], final_seg)
+                rm_s = np.log(rmvpe_mod.chroma_per_note(salience, final_seg, cm_val) + EPS) if salience is not None else pm_s
+                scores = w * rm_s + (1.0 - w) * pm_s if salience is not None else pm_s
+                if voc_rich is not None:
+                    v = self.ensemble_weights()[1]
+                    pv_s = self.pitch_classifier.frame_scores_per_note(voc_rich[0], final_seg)
+                    rv_s = np.log(rmvpe_mod.chroma_per_note(vocal_salience, final_seg, cv_val) + EPS) if vocal_salience is not None else pv_s
+                    vs = w * rv_s + (1.0 - w) * pv_s if vocal_salience is not None else pv_s
+                    scores = (1.0 - v) * scores + v * vs
             context = parser.note_context()
             pooled = scores
             if self.REPETITION_WEIGHT > 0:
                 logger.info("repeated phrases: %.0f %% of the notes", 100 * repetition_pooling.pooled_fraction(**context))
                 pooled = repetition_pooling.pool_repetitions(scores, weight=self.REPETITION_WEIGHT, **context)
-            key = self.stochastic_postprocessor.detect_key(pooled.argmax(axis=1).tolist())
+            key = int(self.stochastic_postprocessor.detect_key(pooled.argmax(axis=1).tolist()))
             logger.info("Song was written in key: %d", key)
             weight = self.ensemble_weights()[2]
-            network = self._get_context_model()
-            if network is None:
+            if network is None or network.is_v2:
                 pitches_new = self.stochastic_postprocessor.correct_scores(pooled, weight=weight)
             else:
-                # the soft key prior as in correct_scores, then the context network corrects the result
                 key_logprior = np.log(self.stochastic_postprocessor.key_prior(key))[None].repeat(len(pooled), axis=0)
                 decided = pooled + weight * key_logprior
-                corrected = network.correct(scores, pooled, key_logprior, decided, [end - start for start, end in segments],
+                corrected = network.correct(scores, pooled, key_logprior, decided,
+                                            [end - start for start, end in final_seg],
                                             context["beats"], context["lengths"], context["phrases"])
                 pitches_new = corrected.argmax(axis=1)
-                logger.info("note context network: %d of %d notes changed", int(np.sum(pitches_new != decided.argmax(axis=1))),
-                            len(pitches_new))
+                logger.info("note context network: %d of %d notes changed",
+                            int(np.sum(pitches_new != decided.argmax(axis=1))), len(pitches_new))
                 self.last_models += "+context"
         else:
             pitches_new = scores.argmax(axis=1)
@@ -579,7 +826,7 @@ class DetectionPipeline:
             # freestyle / rap notes: the same scores with the key prior of the song, each note on its own
             if postproc:
                 if key is None:                             # no singable notes: the key of these notes
-                    key = self.stochastic_postprocessor.detect_key(free_scores.argmax(axis=1).tolist())
+                    key = int(self.stochastic_postprocessor.detect_key(free_scores.argmax(axis=1).tolist()))
                     logger.info("Song was written in key: %d", key)
                 prior = self.ensemble_weights()[2] * np.log(self.stochastic_postprocessor.key_prior(key))
                 free_new = (free_scores + prior[None]).argmax(axis=1)
@@ -589,10 +836,6 @@ class DetectionPipeline:
             logger.info("freestyle / rap notes: %d estimated", len(free_new))
         old, new = (os.path.normcase(os.path.realpath(path)) for path in (notes_org, notes_new))
         lines = parser.render_lines((lambda title: title + NEW_TITLE_MARK) if mark_title and old != new else None)
-        if self.fixes:
-            lines, self.last_fixes = note_hygiene.fix_lines(lines, parser.body_start, parser.ms_per_beat, self.fixes)
-            for what, count in self.last_fixes.items():
-                logger.info("fixed: %d %s", count, what)
         progress.check()                            # the last moment for a cancel
         parser.save_note_file(notes_new, lines)
         return np.array(pitches_org), np.array(pitches_new)

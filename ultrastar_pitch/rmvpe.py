@@ -162,17 +162,36 @@ def estimate_tuning(sal: np.ndarray, segments, threshold: float = 0.15, min_stre
     return tc.estimate_tuning_offset(f0, conf, min_strength=min_strength)
 
 
+def soft_fold_matrix(offset_cents: float = 0.0) -> np.ndarray:
+    """ exact box-overlap folding of the 360 20-cent salience bins onto the 12 pitch classes [360, 12];
+        eliminates the +6.06-cent rounding asymmetry and 20-cent quantisation jumps of hard rounding """
+    centers = BIN_MIDI - offset_cents / 100.0
+    lo = centers - 0.10                                 # +-10 cents = +-0.10 semitone half-bin width
+    hi = centers + 0.10
+    fold = np.zeros((N_CLASS, 12), dtype=np.float64)
+    c0 = np.floor(lo + 0.5).astype(int)
+    c1 = np.floor(hi + 0.5).astype(int)
+    same = c0 == c1
+    idx = np.arange(N_CLASS)
+    fold[idx[same], c0[same] % 12] = 1.0
+    split = ~same
+    if split.any():
+        boundary = c1[split] - 0.5                      # semitone boundary between c0 and c1
+        w0 = np.clip((boundary - lo[split]) / 0.20, 0.0, 1.0)
+        fold[idx[split], c0[split] % 12] += w0
+        fold[idx[split], c1[split] % 12] += 1.0 - w0
+    return fold
+
+
 def chroma_per_note(sal: np.ndarray, segments, offset_cents: float = 0.0, offset_s: float = 0.0) -> np.ndarray:
-    """ salience summed over every note window and folded to the 12 pitch classes [n, 12]
+    """ salience summed over every note window and soft-folded to the 12 pitch classes [n, 12]
         (tuning corrected, rows normalised to sum 1) """
-    cls = np.rint(BIN_MIDI - offset_cents / 100.0).astype(int) % 12
-    fold = np.zeros((N_CLASS, 12))
-    fold[np.arange(N_CLASS), cls] = 1.0
+    fold = soft_fold_matrix(offset_cents)
     cs = np.vstack([np.zeros((1, 12)), np.cumsum(np.asarray(sal, dtype=np.float64) @ fold, axis=0)])
     arr = np.asarray(segments, dtype=np.float64).reshape(-1, 2) + offset_s
     times = frame_times(sal)
-    lo = np.searchsorted(times, arr[:, 0])
-    hi = np.maximum(np.searchsorted(times, arr[:, 1]), lo)
+    lo = np.clip(np.searchsorted(times, arr[:, 0]), 0, len(sal))
+    hi = np.maximum(np.clip(np.searchsorted(times, arr[:, 1]), 0, len(sal)), lo)
     chroma = cs[hi] - cs[lo]
     return chroma / np.maximum(chroma.sum(axis=1, keepdims=True), EPS)
 

@@ -73,17 +73,18 @@ def _softmax(x: np.ndarray) -> np.ndarray:
     return e / e.sum(axis=-1, keepdims=True)
 
 
-def pool_repetitions(scores: np.ndarray, phrases: Sequence[int], texts: Sequence[str],
-                     beats: Sequence[int], lengths: Sequence[int], weight: float = 1.0,
-                     kinds: Sequence[str] = ("text", "rhythm"), rotate: bool = True) -> np.ndarray:
-    """ scores [n_notes, 12] log probabilities; returns the pooled scores: every note of a
-        repeated phrase gets weight * mean of the scores of the same note position in its partner
-        phrases. With rotate every partner is shifted by the transposition r that maximises
-        sum over the notes of P_a(c) * P_b(c - r) (P = softmax of the scores), so transposed
-        repetitions (key change) help as well. Notes without a partner keep their scores """
+def pool_repetitions_with_counts(scores: np.ndarray, phrases: Sequence[int], texts: Sequence[str],
+                                 beats: Sequence[int], lengths: Sequence[int], weight: float = 1.0,
+                                 kinds: Sequence[str] = ("text", "rhythm"), rotate: bool = True,
+                                 shift0_bonus: float = 0.10, normalize: bool = True):
+    """ (pooled scores [n_notes, 12], partner counts [n_notes]).
+        With normalize=True (default), computes the true weighted mean (scores + weight * acc) / (1 + weight * count),
+        avoiding scale distortion between repeated and non-repeated phrases; shift0_bonus favours zero transposition
+        unless another shift fits clearly better """
     scores = np.asarray(scores, dtype=np.float64)
-    if weight == 0 or len(scores) == 0:
-        return scores.copy()
+    n = len(scores)
+    if weight == 0 or n == 0:
+        return scores.copy(), np.zeros(n, dtype=np.float64)
     # every ordered pair of phrases once, even if they match by lyrics and by rhythm
     partners = {}
     for kind in kinds:
@@ -91,20 +92,41 @@ def pool_repetitions(scores: np.ndarray, phrases: Sequence[int], texts: Sequence
             for a, b in itertools.permutations(range(len(occurrences)), 2):
                 partners[(int(occurrences[a][0]), int(occurrences[b][0]))] = (occurrences[a], occurrences[b])
     if not partners:
-        return scores.copy()
+        return scores.copy(), np.zeros(n, dtype=np.float64)
     prob = _softmax(scores)
     acc = np.zeros_like(scores)
-    count = np.zeros(len(scores))
+    count = np.zeros(n, dtype=np.float64)
     for idx_a, idx_b in partners.values():
         shift = 0
         if rotate:
-            fit = [np.sum(prob[idx_a] * np.roll(prob[idx_b], r, axis=1)) for r in range(12)]
+            fit = [float(np.sum(prob[idx_a] * np.roll(prob[idx_b], r, axis=1))) for r in range(12)]
+            fit[0] *= (1.0 + shift0_bonus)
             shift = int(np.argmax(fit))
         acc[idx_a] += np.roll(scores[idx_b], shift, axis=1)
-        count[idx_a] += 1
-    pooled = scores.copy()
-    has = count > 0
-    pooled[has] += weight * acc[has] / count[has][:, None]
+        count[idx_a] += 1.0
+    if normalize:
+        pooled = (scores + weight * acc) / (1.0 + weight * count)[:, None]
+    else:
+        pooled = scores.copy()
+        has = count > 0
+        pooled[has] += weight * acc[has] / count[has][:, None]
+    return pooled, count
+
+
+def pool_repetitions(scores: np.ndarray, phrases: Sequence[int], texts: Sequence[str],
+                     beats: Sequence[int], lengths: Sequence[int], weight: float = 1.0,
+                     kinds: Sequence[str] = ("text", "rhythm"), rotate: bool = True,
+                     shift0_bonus: float = 0.10, normalize: bool = True) -> np.ndarray:
+    """ scores [n_notes, 12] log probabilities; returns the pooled scores: every note of a
+        repeated phrase shares evidence with the same note position in its partner phrases.
+        With rotate every partner is shifted by the transposition r that maximises
+        sum over the notes of P_a(c) * P_b(c - r) (with a slight preference shift0_bonus for r = 0),
+        so transposed repetitions (key change) help without spurious transpositions.
+        Notes without a partner keep their scores """
+    pooled, _ = pool_repetitions_with_counts(
+        scores, phrases, texts, beats, lengths, weight=weight, kinds=kinds,
+        rotate=rotate, shift0_bonus=shift0_bonus, normalize=normalize,
+    )
     return pooled
 
 

@@ -144,7 +144,9 @@ class CtcModel:
             progress(done, total) is called after every chunk and may raise an exception to abort """
         hop = self.hop
         n_frames = len(audio) // hop
-        out = np.zeros((n_frames, len(self.labels)), dtype=np.float32)
+        # initialise to blank-only log posteriors so any unfilled tail frame is treated as blank (not p=1 for all tokens)
+        out = np.full((n_frames, len(self.labels)), -20.0, dtype=np.float32)
+        out[:, self.blank] = 0.0
         chunk, pad = int(CHUNK_S * SR), int(PAD_S * SR)
         for start in range(0, len(audio), chunk):
             a = max(0, start - pad)

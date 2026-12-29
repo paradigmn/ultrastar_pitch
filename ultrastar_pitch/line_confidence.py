@@ -23,7 +23,7 @@ from typing import Dict, List, Sequence, Tuple
 
 import numpy as np
 
-from .ctc_aligner import ACT_WEIGHT_WILDCARD, CUENET_FRAME_S, SR, WILDCARD_COST, CtcModel, Graph, build_graph
+from .ctc_aligner import ACT_WEIGHT, ACT_WEIGHT_WILDCARD, CUENET_FRAME_S, SR, WILDCARD_COST, CtcModel, Graph, build_graph
 
 NEAR_S, FAR_S = 0.5, 3.0        # distances of the other places that a word is compared with
 NO_PATH = -1e30
@@ -36,17 +36,18 @@ FEATURES = ("lead_near",        # score of the best path minus that of the best 
             "pause_before",     # seconds since the line before
             "pause_inside")     # longest pause between two syllables of the line
 # feature: smallest and largest value that counts, weight of the value, weight of its square
+# refitted on 1,400 OOF + 600 planted-line training songs using post-close_line_gaps times (verified on val + holdout)
 WEIGHTS = {
-    "lead_near": (-2.5, 7.0, -0.7123, -0.1368),
-    "lead_far": (-1.5, 7.0, -0.06562, -0.02792),
-    "letters": (-12.0, 0.0, -0.03875, 0.1357),
-    "activity": (0.4, 0.8, 0.5769, -2.164),
-    "tempo": (0.0, 0.5, 3.819, -3.691),
-    "pause_before": (0.0, 3.0, -1.31, 0.3148),
-    "pause_inside": (0.0, 1.5, 1.386, 0.005342),
+    "lead_near": (-2.5, 7.0, -0.6088, -0.1744),
+    "lead_far": (-1.5, 7.0, 0.04901, -0.03985),
+    "letters": (-12.0, 0.0, -0.1552, 0.1071),
+    "activity": (0.4, 0.8, 1.071, -3.045),
+    "tempo": (0.0, 0.5, 3.549, -2.315),
+    "pause_before": (0.0, 3.0, -1.475, 0.3611),
+    "pause_inside": (0.0, 1.5, 1.053, 0.1823),
 }
-BIAS = 0.7192
-RISK_LIMIT = 0.31               # lines with a higher risk are reported
+BIAS = 0.4915
+RISK_LIMIT = 0.33               # lines with a higher risk are reported
 
 
 def start_scores(graph: Graph, blank: int) -> Tuple[List[int], np.ndarray]:
@@ -103,10 +104,14 @@ def lead(scores: np.ndarray, frame: int, distance: int) -> float:
 
 
 def line_features(emission: np.ndarray, sylls: Sequence[dict], times: Sequence[Tuple[float, float]], model: CtcModel,
-                  act: np.ndarray, onset: np.ndarray) -> Tuple[List[int], np.ndarray]:
-    """ (numbers of the lines with letters, [lines, FEATURES]); times: (start, end) of every syllable from the alignment,
-        act, onset: the cuenet probabilities """
-    graph = build_graph(emission, sylls, model, act, onset, act_weight=ACT_WEIGHT_WILDCARD, wildcard=WILDCARD_COST)
+                  act: np.ndarray, onset: np.ndarray, wildcard: bool = True) -> Tuple[List[int], np.ndarray]:
+    """ (numbers of the lines with letters, [lines, FEATURES]); times: (start, end) of every syllable after
+        close_line_gaps, act, onset: the cuenet probabilities, wildcard: match alignment graph """
+    graph = build_graph(
+        emission, sylls, model, act, onset,
+        act_weight=ACT_WEIGHT_WILDCARD if wildcard else ACT_WEIGHT,
+        wildcard=WILDCARD_COST if wildcard else 0.0,
+    )
     hop_s = model.hop / SR
     leads: Dict[int, List[Tuple[float, float]]] = {}
     words, scores = start_scores(graph, model.blank)
@@ -154,8 +159,8 @@ def risk_of(X: np.ndarray) -> np.ndarray:
 
 
 def line_risks(emission: np.ndarray, sylls: Sequence[dict], times: Sequence[Tuple[float, float]], model: CtcModel,
-               act: np.ndarray, onset: np.ndarray) -> Dict[int, float]:
+               act: np.ndarray, onset: np.ndarray, wildcard: bool = True) -> Dict[int, float]:
     """ line -> how likely a word of it is more than half a second off; the arguments are those of line_features. Lines
         without letters are not judged """
-    lines, X = line_features(emission, sylls, times, model, act, onset)
+    lines, X = line_features(emission, sylls, times, model, act, onset, wildcard=wildcard)
     return dict(zip(lines, risk_of(X).tolist())) if lines else {}

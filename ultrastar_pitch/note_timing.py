@@ -40,13 +40,17 @@ Segments = List[List[Tuple[float, float, int]]]
 
 def onset_times(sylls: List[dict], times: List[Tuple[float, float]], probs: np.ndarray, midi: np.ndarray,
                 reranker: Optional[Reranker] = None, sigma_s: float = 0.25, window_s: float = 0.5,
-                min_p: float = ONSET_MIN_P) -> List[Tuple[float, float]]:
+                min_p: float = ONSET_MIN_P, emission: Optional[np.ndarray] = None,
+                ctc_labels: Optional[Sequence[str]] = None) -> List[Tuple[float, float]]:
     """ (start, end) per syllable from the cuenet probabilities [3, T] (activity, onset, offset): the start from the
         joint choice among the onset peaks (joint_starts); the end is the end of the active run (activity >= 0.5)
         that begins within 100 ms of the start (or the next start, whichever comes first) """
     act, on = probs[0], probs[1]
     n = len(on)
-    starts = joint_starts(times, probs, sigma_s, window_s, min_p, midi=midi, sylls=sylls, reranker=reranker)
+    starts = joint_starts(
+        times, probs, sigma_s, window_s, min_p,
+        midi=midi, sylls=sylls, reranker=reranker, emission=emission, ctc_labels=ctc_labels,
+    )
     for i in range(1, len(starts)):                 # keep the order of the syllables
         starts[i] = max(starts[i], starts[i - 1] + FRAME)
     out = []
@@ -123,14 +127,15 @@ def cuenet_melisma(probs: np.ndarray, midi: np.ndarray, start: float, end: float
 
 
 def refine_segments(sylls: List[dict], times: List[Tuple[float, float]], midi: np.ndarray, probs: np.ndarray,
-                    reranker: Optional[Reranker] = None) -> Segments:
+                    reranker: Optional[Reranker] = None, emission: Optional[np.ndarray] = None,
+                    ctc_labels: Optional[Sequence[str]] = None) -> Segments:
     """ per syllable the notes (t0, t1, pitch relative to C4 = RMVPE median, 0 if unvoiced): start and end from
         onset_times, melisma notes from cuenet_melisma """
     out = []
-    spans = onset_times(sylls, times, probs, midi, reranker)
+    spans = onset_times(sylls, times, probs, midi, reranker, emission=emission, ctc_labels=ctc_labels)
     tune = song_tuning(midi)
     for i, (start, end) in enumerate(spans):
-        nxt = spans[i + 1][0] if i + 1 < len(spans) else end
+        nxt = spans[i + 1][0] if i + 1 < len(spans) else end + 0.03
         notes = cuenet_melisma(probs, midi, start, end, nxt, tune=tune)
         segs = []
         for a, b in notes:
@@ -224,13 +229,12 @@ GOLD_BAND = (0.04, 0.10)        # golden share of the note time, inside 1/34 .. 
 
 
 def note_kinds(segments: Segments, probs: Optional[np.ndarray], rap_thr: float = float("inf"),
-               free_thr: float = 0.5, gold: str = "band:0.3") -> List[List[str]]:
+               free_thr: float = 0.5, gold: str = "band:0.3", rap_share: float = 0.7) -> List[List[str]]:
     """ kind of every note from the note kind outputs of cuenet (probs rows 3 / 4 / 5 = golden / freestyle / rap,
         mean over the frames of the note): rap ('R') or freestyle ('F') above their threshold (the more probable
-        one); golden (never a freestyle note): "band:P" the notes with a golden probability >= P, but at least
-        GOLD_BAND[0] and at most GOLD_BAND[1] of the note time (highest probability first); "share:S" the notes with
-        the highest golden probability until S of the note time; "thr:P" every note with a probability >= P;
-        "off" none. A golden rap note is 'G' """
+        one); if freestyle notes reach rap_share of the song time, they become rap ('R') before golden selection so
+        100 %-rap songs can still receive golden rap ('G') notes; golden (never a freestyle note, share computed
+        over scored non-'F' time only): "band:P", "share:S", "thr:P" or "off" """
     kinds = [[":"] * len(segs) for segs in segments]
     if probs is None or probs.shape[0] < 6:
         return kinds
@@ -246,18 +250,20 @@ def note_kinds(segments: Segments, probs: Optional[np.ndarray], rap_thr: float =
             elif pf >= free_thr:
                 kinds[si][k] = "F"
             flat.append((pg, t1 - t0, si, k))
+    if rap_share > 0:
+        kinds = rap_song(segments, kinds, share=rap_share)
     if gold.startswith("thr:"):
         g = float(gold[4:])
         chosen = [(si, k) for pg, _d, si, k in flat if pg >= g and kinds[si][k] != "F"]
     elif gold.startswith(("share:", "band:")):
         share = float(gold[gold.index(":") + 1:])
-        total = sum(d for _pg, d, _si, _k in flat)
+        scored_total = sum(d for _pg, d, si, k in flat if kinds[si][k] != "F")
         if gold.startswith("band:"):                     # threshold P, the share clamped to the rule's band
             above = sum(d for pg, d, si, k in flat if pg >= share and kinds[si][k] != "F")
-            share = min(GOLD_BAND[1], max(GOLD_BAND[0], above / total if total > 0 else 0.0))
+            share = min(GOLD_BAND[1], max(GOLD_BAND[0], above / scored_total if scored_total > 0 else 0.0))
         chosen, acc = [], 0.0
         for pg, d, si, k in sorted(flat, reverse=True):
-            if acc >= share * total or pg < 0.05:
+            if acc >= share * scored_total or pg < 0.05:
                 break
             if kinds[si][k] == "F":                      # freestyle notes give no points, golden makes no sense
                 continue

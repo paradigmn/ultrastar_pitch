@@ -118,7 +118,7 @@ KINDS = OrderedDict([
 _NOTE_RE = re.compile(
     r"^\s*(?P<type>[:*FRG])\s+(?P<start>-?\d+)\s+(?P<length>-?\d+)\s+(?P<pitch>[+-]?\d+)(?=\s|$)"
 )
-_BREAK_RE = re.compile(r"^\s*-\s*(?P<beat>-?\d+)?")
+_BREAK_RE = re.compile(r"^\s*-\s*(?P<beat>-?\d+)?(?:\s+(?P<beat2>-?\d+))?")
 _VOICE_RE = re.compile(r"^\s*P\s*(?P<voice>\d+)\s*$")
 
 
@@ -180,6 +180,7 @@ class _Break:
         self.line = line
         self.match = match
         self.beat = int(match.group("beat")) if match.group("beat") is not None else None
+        self.beat2 = int(match.group("beat2")) if match.group("beat2") is not None else None
         self._beat = self.beat
         self.removed = False
 
@@ -190,6 +191,9 @@ class _Break:
     def render(self) -> str:
         if self._beat is None:
             return "- {0}".format(self.beat)
+        # two-number break "- <hide> <show>": never write hide > show when moving the break beat
+        if self.beat2 is not None and self.beat is not None and self.beat > self.beat2:
+            return self.line[:self.match.start("beat")] + str(self.beat) + self.line[self.match.end("beat2"):]
         return self.line[:self.match.start("beat")] + str(self.beat) + self.line[self.match.end("beat"):]
 
 

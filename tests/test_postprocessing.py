@@ -21,11 +21,11 @@ def voicing(segments, duration=DURATION, seed=0):
     return v
 
 
-@pytest.mark.parametrize("offset", [-0.42, 0.0, 0.02, 0.25, 3.0])
+@pytest.mark.parametrize("offset", [-0.42, 0.0, 0.01, 0.02, 0.03, 0.25, 3.0])
 def test_offset(offset):
     check = check_timing(voicing([(a + offset, b + offset) for a, b in SEGMENTS]), SEGMENTS)
-    assert check.offset_s == pytest.approx(offset, abs=0.011) and check.height > 0.8
-    assert check.applied_s == (check.offset_s if abs(offset) > 0.03 else 0.0)
+    assert check.offset_s == pytest.approx(offset, abs=0.011) and check.height > 0.8 and check.ratio >= 1.15
+    assert check.applied_s == (check.offset_s if abs(offset) >= 0.02 - 1e-6 else 0.0)
     assert bool(check.warnings) == (abs(offset) >= 0.1)
     assert check_timing(voicing(SEGMENTS), SEGMENTS, correct=False).applied_s == 0.0
 

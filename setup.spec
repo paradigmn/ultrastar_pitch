@@ -20,13 +20,13 @@ NAME = "ultrastar_pitch"
 WINDOWS = sys.platform == "win32"
 FFMPEG_BIN = "ffmpeg.exe" if WINDOWS else "ffmpeg"
 FFMPEG_DIR = os.path.join("ffmpeg", "bin")
-MODEL_ONNX = "pitchnet_2026_12_12.onnx"
-CONTEXT_ONNX = "context_gru_ensemble_2026_12_12.onnx"
+MODEL_ONNX = "pitchnet_2026_12_29.onnx"
+CONTEXT_ONNX = "context_v2_ensemble_2026_12_29.onnx"
 # automatic timing: cuenet, the onset reranker and the syllable dictionary (the large models are downloads)
 TIMING_FILES = (
     "cuenet_combo_2026_11_28.onnx",
     "cuenet_kinds_2026_11_28.onnx",
-    "onset_reranker_2026_12_13.npz",
+    "onset_reranker_v2_2026_12_29.onnx",
     "syllable_dict.json",
 )
 # the hyphenation dictionaries lyrics.py uses, with their license texts; pyphen has more than 40 others, some of them

@@ -6,19 +6,19 @@
 
 ### Pitch model
 
-The software takes a timed usdx project file and the corresponding audio file. The song is converted into a mono 16 kHz wav and its power spectrum is computed per 10 ms frame. The neuronal network (`pitchnet_2026_12_12`, 17,155 parameters, structure and training in `dev/pitchnet_2026.ipynb`; it is `pitchnet_2026_11_13` of version 2.0.0, trained on without the training notes whose label four other votes contradict) maps every frame onto a log-frequency axis, stacks the harmonics and yields the log probabilities of the 12 pitch classes per frame, which are summed over the frames of every note.
+The software takes a timed usdx project file and the corresponding audio file. The song is converted into a mono 16 kHz wav and three standardised log-frequency spectrograms (64, 128 and 256 ms Hann windows) are computed per 10 ms frame. The neural network (`pitchnet_2026_12_29`, 48,867 parameters, 3-window multiscale `stem_ch=48, ch=96`, trained on SC-Former vocals and mix with short-note frame weighting and 4-vote label-error ignoring) stacks the harmonics across all three windows and yields per-frame log probabilities of the 12 pitch classes, a voicing logit, and 72-semitone octave-register mean and variance. Legacy single-window (`pitchnet_2026_12_12`) and 1.x (`pitchnet_2020_12_14`) models remain supported via `--pitchnet-model`.
 
 The deep learning model was trained on a large karaoke database. Details for building your own model can be found in the [dev/](../dev/README.md) folder.
 
 ### RMVPE and separated vocals
 
-If the RMVPE model is installed, it first estimates the tuning of the voice and the spectrum is shifted by it before the network runs, so detuned songs (e.g. 432 Hz) are analysed as if they were in tune; its salience map is summed per note, folded to the 12 pitch classes and combined with the probabilities above (log-linear, weight 0.25). With separated vocals the models run on the mix and on the vocals and both votes are combined (vocals weight 0.5).
+If the RMVPE model is installed, it first estimates the tuning of the voice (falling back to the mix tuning if the vocals estimate is unreliable) and the spectra are shifted by it before the network runs, so detuned songs (e.g. 432 Hz) are analysed as if they were in tune; its salience map is summed per note with exact box-overlap soft folding to the 12 pitch classes and combined with the probabilities above (log-linear, weight 0.18 on mix and 0.20 on vocals). With separated vocals the models run on the mix and on the vocals and both votes are combined (vocals weight 0.5).
 
 Measured end-to-end on 197 songs with the models of version 2.0.0, the complete pipeline gets 83.8 % of the notes exact (84.6 % with vocals) against 78.8 % (80.3 %) with the model of the 1.x versions, and only 12.3 % of the notes are more than one semitone off (11.3 % with vocals); the network alone gets 75.4 % against 68.4 %. The old model `pitchnet_2020_12_14` stays in `ultrastar_pitch/binaries/` for comparisons (`--pitchnet-model`), and the numbers of the timing check, the repetition pooling and the key prior below were measured with it.
 
 ### Timing check
 
-With RMVPE the timing of the notes is checked first: the voicing of the mix (how clearly someone sings, per 10 ms) is cross-correlated with the on/off signal of the notes. A clear offset (wrong `#GAP`) is used for the analysis, the note file keeps its timing (end-to-end on 197 songs +3.2 points, 75.3 % -> 78.8 % on the mix and 76.8 % -> 80.3 % with vocals; with the thresholds chosen on one half of the songs and tested on the other +2.9 points; songs that are 60 ms or more off gain 9 to 27 points). Notes and audio that hardly fit together (wrong audio file) and a timing that drifts through the song (wrong `#BPM`) are reported as warnings.
+With RMVPE (or PitchNet's own voicing stream under `--no-rmvpe`) the timing of the notes is checked first: the voicing of the vocals (with `+10 ms` bias, falling back to the mix if vocals are unavailable or unclear) is cross-correlated with the on/off signal of the notes. A clear and distinctive offset (`|offset| >= 20 ms`, peak `>= 0.20`, peak/second-peak ratio `>= 1.15`) is used as the anchor and further refined within `±100 ms` by de-biased pitch sharpness (`-20 ms`), while the note file keeps its timing. Notes and audio that hardly fit together (wrong audio file) and a timing that drifts through the song (wrong `#BPM`) are reported as warnings.
 
 ### Repetitions and key
 
@@ -28,7 +28,7 @@ Then the pseudo key of the song is determined and its pitch class probabilities 
 
 ### Context networks
 
-Finally small recurrent networks (four bidirectional GRUs of 98k parameters each, their log probabilities averaged, about 20 ms per song) read the whole sequence of notes, their scores before and after the pooling, the key, the pauses, the note lengths and the phrase starts, and correct uncertain notes from their neighbours: +2.1 points on the mix (81.7 % -> 83.8 %) and +1.7 with vocals (82.9 % -> 84.6 %), switched off with `--no-context-model`.
+Finally small recurrent networks (`context_v2_ensemble_2026_12_29`, four bidirectional GRUs, `hidden=128`, their log probabilities averaged, ~25 ms per song on CPU) read the whole sequence of notes with separate mix/vocals pitch and RMVPE streams, repetition-pooled scores, circularly equivariant key prior, per-note voicing, entropy, frame stability, octave-register statistics, cross-source disagreements, pauses, note lengths and phrase starts, and correct uncertain notes from their neighbours (switched off with `--no-context-model`).
 
 ## Automatic timing
 

@@ -280,6 +280,20 @@ class ProjectParser:
         self.encoding = encoding
         self._body_start = body_start
 
+    def apply_fixed_lines(self, lines: Sequence[str]):
+        """ replace the loaded lines in memory (e.g. after note_hygiene.fix_lines) and re-parse the note body """
+        self._require_loaded()
+        lines = list(lines)
+        legacy = self.version is None
+        gap = float(self.meta.get("#GAP", 0.0))
+        singable, unpitched, voices = self._parse_body(lines, self._body_start, legacy, gap, self.ms_per_beat)
+        if not singable and not unpitched:
+            return
+        self.singable = singable
+        self.unpitched = unpitched
+        self.file_buffer = lines
+        self.voices = sorted(voices)
+
     @staticmethod
     def read_header(note_file: str) -> Dict[str, object]:
         """ the header of a note file without looking at its notes; keys as in meta, all values are texts """
@@ -711,11 +725,12 @@ class ProjectParser:
         except OSError:
             return {}
 
-    def find_vocals_file(self) -> Optional[str]:
+    def find_vocals_file(self, expected_separator: Optional[str] = None) -> Optional[str]:
         """ path of the saved vocals of this song in the folder of the note file, None if there is none.
             It is vocals.wav, or vocals_<audio name>.wav if vocals.wav belongs to another audio file
             of the folder. A file with a vocals.wav.json next to it is only accepted, if the json
-            names the audio file of this song, a vocals.wav without json (made by hand) is trusted """
+            names the audio file of this song (and, when both name an .onnx separator model, matches
+            expected_separator), a vocals.wav without json (made by hand) is trusted """
         self._require_loaded()
         try:
             audio = self._main_audio()[1]
@@ -725,6 +740,7 @@ class ProjectParser:
         candidates = [VOCALS_FILE_NAME]
         if audio:
             candidates.append("vocals_{0}.wav".format(os.path.splitext(os.path.basename(audio))[0].lower()))
+        exp_sep = os.path.basename(expected_separator).lower() if expected_separator else ""
         for candidate in candidates:
             if candidate not in names:
                 continue
@@ -737,6 +753,9 @@ class ProjectParser:
             try:
                 with open(os.path.join(self.proj_dir, origin), encoding="utf-8") as file:
                     info = json.load(file)
+                saved_sep = os.path.basename(str(info.get("separator", ""))).lower()
+                if exp_sep.endswith(".onnx") and saved_sep.endswith(".onnx") and saved_sep != exp_sep:
+                    continue
                 if audio is None or (
                     str(info.get("audio", "")).lower() == os.path.basename(audio).lower()
                     and info.get("size") == os.path.getsize(audio)
@@ -746,9 +765,11 @@ class ProjectParser:
                 continue
         return None
 
-    def has_vocal_audio(self, use_vocals_file: bool = True) -> bool:
+    def has_vocal_audio(self, use_vocals_file: bool = True, expected_separator: Optional[str] = None) -> bool:
         """ True, if the vocals are available without a separation: a #VOCALS header or a saved vocals file """
-        return bool(self.meta.get("#VOCALS")) or (use_vocals_file and self.find_vocals_file() is not None)
+        return bool(self.meta.get("#VOCALS")) or (
+            use_vocals_file and self.find_vocals_file(expected_separator=expected_separator) is not None
+        )
 
     @contextlib.contextmanager
     def _vocals_lock(self, timeout: float = 60.0):
@@ -894,6 +915,7 @@ class ProjectParser:
         separator: Optional[VocalSeparator] = None,
         progress: Optional[Callable[[int, int], None]] = None,
         use_vocals_file: Optional[bool] = None,
+        expected_separator: Optional[str] = None,
     ) -> np.ndarray:
         """ decode the whole audio of the song to mono, 16 bit samples. Where the audio comes from:
               1. the #VOCALS header
@@ -909,7 +931,8 @@ class ProjectParser:
             raise ValueError("sample_rate has to be an positive integer value")
         use_file = use_vocals_file if use_vocals_file is not None else separator is not None
         key, audio_path = self.find_audio_file()
-        vocals = self.find_vocals_file() if use_file and key != "#VOCALS" else None
+        exp_sep = expected_separator or (getattr(separator, "model_name", None) if separator is not None else None)
+        vocals = self.find_vocals_file(expected_separator=exp_sep) if use_file and key != "#VOCALS" else None
         if vocals is not None:
             logger.info("using the saved vocals %s", vocals)
             samples = self._convert_audio(vocals, sample_rate)

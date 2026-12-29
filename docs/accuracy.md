@@ -12,11 +12,15 @@ song 17 %.
 Measured end-to-end on the 288 songs of the [timing measurement](#automatic-timing) (not used for training or tuning), version 2.1.0
 gets 84.8 % of the notes exact (85.6 % with vocals), version 2.0.0 84.9 % (85.8 %). Version 2.2.0 uses the models of
 2.1.0 and gives the same pitches; version 2.3.0 does so too without vocals and gets 85.7 % with those of SC-Former.
+With the current development models (`pitchnet_2026_12_29` multiscale 3-window frame model + `context_v2_ensemble_2026_12_29`
++ de-biased sharpness refinement and fixed timing check), accuracy rises to **86.5 % on the mix** (`+1.7` points over 2.3.0,
+`213` songs better vs. `51` worse) and **87.2 % with SC-Former vocals** (`+1.4` points, `200` vs. `62`); on notes shorter than
+0.15 s (`43 %` of all holdout notes) from `78.8 -> 80.7 %` (mix) and `80.0 -> 81.3 %` (with vocals). On complete auto-timed
+product files, pitch class accuracy improves from `85.0 -> 85.7 %` (`+0.6` points).
 These models were trained without the notes whose label four other votes contradict
-(RMVPE and the network of version 2.0.0, each on the mix and on the vocals, agree on another pitch class; in listening
-checks of such notes of at least 0.15 s the label alone was right in none of 55 decided cases). On the 94 % of the notes
-without this flag they get 89.0 % (90.0 % with vocals), the models of 2.0.0 88.8 % (89.8 %); on the flagged notes they
-agree with the note file less often (16.6 % against 22.4 %, with vocals 14.4 % against 21.3 %).
+(RMVPE and the frame network, each on the mix and on the vocals, agree on another pitch class; in listening
+checks of such notes of at least 0.15 s the label alone was right in none of 55 decided cases). On the ~94 % of the notes
+without this flag, the current models reach **90.4 %** on the mix (`88.7 %` in 2.3.0) and **91.2 %** with vocals (`89.9 %` in 2.3.0).
 
 How the parts of the pitch detection contribute: [how it works](how-it-works.md).
 
@@ -59,27 +63,33 @@ These numbers were measured with the vocal separation of the versions 2.1 and 2.
 2.3.0), on the same songs, 1.6 instead of 1.5 % of the words are more than half a second off with the text of the note
 file, and 1.5 instead of 1.2 % with lyrics from the web; the other measures stay the same within 0.2 points.
 
-### Versions 2.1.0 to 2.3.0 on the 288 songs
+### Versions 2.1.0 to current (`next`) on the 288 songs
 
-On the 288 songs above, on which none of these settings was chosen, the gain of version 2.2.0 is confirmed, and both
-separations are equally good (lyrics and syllables of the note files):
+On the 288 songs above, on which none of these settings was chosen, the gain of version 2.2.0 is confirmed, both
+separations are equally good, and the V2 onset reranker + fixed monotonic Viterbi (`next`) eliminate all 62 out-of-order
+onset pairs while improving the product path (`F100 83.6 -> 83.7 %`, `text_p100 84.5 -> 84.6 %`) and syllable/melisma structure
+(lyrics and syllables of the note files below):
 
-| measure | 2.1.0 | 2.2.0 (Demucs) | 2.3.0 (SC-Former) |
-|---|---|---|---|
-| words more than half a second off | 2.5 % | 1.7 % | 1.5 % |
-| words that start within 50 ms | 50.9 % | 51.4 % | 51.6 % |
-| words that start within 100 ms | 83 % | 84 % | 84 % |
-| lines that start within 100 ms | 81 % | 82 % | 82 % |
+| measure | 2.1.0 | 2.2.0 (Demucs) | 2.3.0 (SC-Former) | next (Reranker V2 + fixed Viterbi) |
+|---|---|---|---|---|
+| words more than half a second off | 2.5 % | 1.7 % | 1.53 % | 1.51 % |
+| words that start within 50 ms | 50.9 % | 51.4 % | 51.63 % | 51.72 % |
+| words that start within 100 ms | 83 % | 84 % | 84.33 % | 84.39 % |
+| lines that start within 100 ms | 81 % | 82 % | 82.49 % | 82.47 % |
 
-Over all songs the difference between the two separations is not more than chance. German songs lost a little (1.0 instead
-of 0.7 % of the words more than half a second off), English songs gained (2.2 instead of 2.9 %); a few songs make up most
-of both.
+Over all songs the difference between the two separations is not more than chance. German songs lost a little with SC-Former
+(1.0 instead of 0.7 % of the words more than half a second off), English songs gained (2.2 instead of 2.9 %); a few songs make up most
+of both. With Reranker V2 (`next`), English (`+0.20` product path `F100`) and German (`+0.12`) gain cleanly, while the 39 songs in
+other languages show a small dip at the `<50 ms` threshold (`-0.29` product path) with `gt500` and `rel_p100` slightly improved.
 
 ### The list of uncertain lines
 
-The list of uncertain lines was checked on the validation songs with version 2.2.0. With the text of the note file 3.4 % of
-the lines are listed; they hold 65 % of the words that are more than half a second off, and 59 % of them really have such a
-word. With lyrics from the web 5.0 % are listed, 46 % and 39 %. Correcting them once with `@1:15` removed 39 % of the words
-that are more than half a second off (web: 24 %), simulated with times that are up to half a second off themselves. On the
-288 songs the list finds less: version 2.3.0 lists 3.4 % of the lines, and they hold 47 % of these words (version 2.2.0:
-53 %); 54 % of the lines really have one, and correcting them once removed 30 %.
+Evaluating `line_confidence` after `close_line_gaps` with refitted weights (`next`, `RISK_LIMIT = 0.33`) improves both
+recall and precision at nearly the same alert rate:
+
+* On the 249 validation songs (SC-Former + Reranker V2): `3.5 %` of lines listed hold **`70.5 %`** of the gross words
+  (`68.0 %` before), **`64.1 %`** precision (`58.3 %`), AUC `0.9724 -> 0.9802`. With lyrics from the web (188 songs):
+  `4.3 %` listed, **`66.1 %`** gross words held (`61.7 %`), **`53.2 %`** precision (`45.4 %`), AUC `0.9315 -> 0.9546`.
+* On the 288 independent holdout songs: `3.5 %` of lines listed (`3.4 %` in 2.3.0) hold **`50.9 %`** of the gross words
+  (`47.4 %` in 2.3.0), **`58.9 %`** precision (`54.3 %`), AUC `0.9144 -> 0.9217`, and one round of simulated corrections
+  reduces gross errors by **`34 %`** (`1.45 -> 0.96 %`, vs. `-30 %` in 2.3.0).

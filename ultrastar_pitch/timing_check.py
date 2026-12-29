@@ -34,9 +34,11 @@ import numpy as np
 
 FRAME_S = 0.01                  # RMVPE frame
 RANGE_S = 10.0                  # search range of the offset
-# the offset is used for the analysis if it is larger than MIN_SHIFT_S and the peak is clear
-MIN_SHIFT_S = 0.03
+# the offset is used for the analysis if |offset| >= MIN_SHIFT_S and the peak is clear and distinctive
+MIN_SHIFT_S = 0.02
 MIN_HEIGHT = 0.2
+MIN_RATIO = 1.15                # peak / best peak > 0.5 s away; prevents multi-second false jumps
+RATIO_EXCLUDE_S = 0.5
 # warnings
 GAP_WARN_S = 0.1                # offset worth telling the user
 MISMATCH_HEIGHT = 0.15          # below: notes and audio hardly fit together
@@ -53,6 +55,7 @@ class TimingCheck(NamedTuple):
     tempo: float                # best tempo factor - 1 (0.0 = the notes fit the tempo of the audio)
     tempo_gain: float           # increase of the peak height with that tempo factor
     warnings: List[str]
+    ratio: float = 0.0          # peak / second-best peak > RATIO_EXCLUDE_S away
 
 
 def note_mask(n_frames: int, segments) -> np.ndarray:
@@ -75,11 +78,22 @@ def cross_correlation(voicing: np.ndarray, notes: np.ndarray, max_lag: int) -> T
     return lags, c[lags % size] / max(float(np.linalg.norm(v) * np.linalg.norm(n)), EPS)
 
 
-def find_offset(voicing: np.ndarray, segments, range_s: float = RANGE_S) -> Tuple[float, float]:
-    """ (offset in seconds, peak height) of the notes against the voicing signal """
+def find_offset_with_ratio(voicing: np.ndarray, segments, range_s: float = RANGE_S) -> Tuple[float, float, float]:
+    """ (offset in seconds, peak height, peak / second_peak ratio excluding lags within RATIO_EXCLUDE_S of peak) """
     lags, c = cross_correlation(voicing, note_mask(len(voicing), segments), int(round(range_s / FRAME_S)))
     i = int(np.argmax(c))
-    return float(lags[i] * FRAME_S), float(c[i])
+    h = float(c[i])
+    excl = np.abs(lags - lags[i]) <= int(round(RATIO_EXCLUDE_S / FRAME_S))
+    c2 = np.where(excl, -np.inf, c)
+    h2 = float(np.max(c2)) if np.any(~excl) else 0.0
+    ratio = h / max(h2, 1e-6)
+    return float(lags[i] * FRAME_S), h, ratio
+
+
+def find_offset(voicing: np.ndarray, segments, range_s: float = RANGE_S) -> Tuple[float, float]:
+    """ (offset in seconds, peak height) of the notes against the voicing signal """
+    off, h, _ = find_offset_with_ratio(voicing, segments, range_s)
+    return off, h
 
 
 def find_tempo(voicing: np.ndarray, segments, grid: Sequence[float] = TEMPO_GRID,
@@ -94,18 +108,20 @@ def find_tempo(voicing: np.ndarray, segments, grid: Sequence[float] = TEMPO_GRID
     return float(grid[best]), float(heights[best] - heights[zero])
 
 
-def check_timing(voicing: np.ndarray, segments, correct: bool = True) -> TimingCheck:
-    """ voicing: RMVPE confidence per frame (maximum of the salience); segments: (start, end) of the
-        notes in seconds as in the file. correct=False only measures, the offset is not applied """
+def check_timing(voicing: np.ndarray, segments, correct: bool = True, bias_s: float = 0.0) -> TimingCheck:
+    """ voicing: RMVPE (or PitchNet) confidence per frame; segments: (start, end) of the
+        notes in seconds as in the file. correct=False only measures, the offset is not applied;
+        bias_s compensates systematic cross-correlation bias (e.g. +0.01 s on separated vocals) """
     warnings = []
     seg = np.asarray(segments, dtype=np.float64).reshape(-1, 2)
     if len(seg) == 0 or len(voicing) < 10:
         return TimingCheck(0.0, 0.0, 0.0, 0.0, 0.0, warnings)
     voicing = np.asarray(voicing, dtype=np.float64)
-    offset, height = find_offset(voicing, seg)
+    offset, height, ratio = find_offset_with_ratio(voicing, seg)
+    offset += bias_s
     tempo, tempo_gain = find_tempo(voicing, seg)
-    reliable = height >= MIN_HEIGHT
-    applied = offset if correct and reliable and abs(offset) > MIN_SHIFT_S else 0.0
+    reliable = height >= MIN_HEIGHT and ratio >= MIN_RATIO
+    applied = offset if correct and reliable and abs(offset) >= MIN_SHIFT_S - 1e-6 else 0.0
     if height < MISMATCH_HEIGHT:
         warnings.append(
             "notes and audio hardly fit together (correlation {0:.2f}): wrong audio file, another version "
@@ -121,4 +137,4 @@ def check_timing(voicing: np.ndarray, segments, correct: bool = True) -> TimingC
             "the timing drifts through the song: the notes fit best when stretched by {0:+.2f} %, check #BPM "
             "and the audio file (the pitches may be wrong in parts of the song)".format(100 * tempo)
         )
-    return TimingCheck(offset, height, applied, tempo, tempo_gain, warnings)
+    return TimingCheck(offset, height, applied, tempo, tempo_gain, warnings, ratio)

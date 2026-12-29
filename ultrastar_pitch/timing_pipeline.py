@@ -165,16 +165,16 @@ def notes_from_features(sylls: List[dict], emission: np.ndarray, ctc: CtcModel, 
     match = match_lyrics(emission, sylls, ctc, probs[0], probs[1], wildcard=wildcard, exact=exact_lyrics)
     sylls = match.sylls
     times = close_line_gaps(sylls, match.times)
-    segments = refine_segments(sylls, times, midi, probs, reranker)
+    segments = refine_segments(sylls, times, midi, probs, reranker, emission=emission, ctc_labels=ctc.labels)
     segments = pause_convention(sylls, segments, voiced=midi > 0)
     beat_ms, gap_ms, _period_ms = estimate_grid(probs[1])
     kinds = None
     if kind_probs is not None and kind_probs.shape[0] >= 6:
-        kinds = rap_song(segments, note_kinds(segments, kind_probs))
+        kinds = note_kinds(segments, kind_probs)
     gap_ms, notes = make_notes(sylls, segments, beat_ms, gap_ms, kinds)
     # the repeats that were added are reported anyway, and the user has seen to the lines with a given start
     known = set(match.added_lines) | {s["line"] for s in sylls if "start" in s}
-    risks = line_risks(emission, sylls, match.times, ctc, probs[0], probs[1])
+    risks = line_risks(emission, sylls, times, ctc, probs[0], probs[1], wildcard)
     uncertain = []
     for line in sorted(k for k, risk in risks.items() if risk >= RISK_LIMIT and k not in known):
         start = next(n["beat"] for n in notes if n["line"] == line) * beat_ms + gap_ms
@@ -258,7 +258,7 @@ class TimingPipeline:
         try:
             return fn(self._model(name))
         except Exception as err:  # onnxruntime raises a variety of exception types
-            if not self.gpu or name not in ("ctc", "combo", "kinds") or name in self.cpu_fallbacks:
+            if not self.gpu or name not in ("separator", "rmvpe", "ctc", "combo", "kinds") or name in self.cpu_fallbacks:
                 raise
             logger.warning("%s failed on the GPU (%s), computing it on the CPU", name, str(err)[-200:])
             self._models.pop(name, None)    # absent if the model failed while loading (cuenet loads in __init__)
@@ -268,8 +268,10 @@ class TimingPipeline:
     def _run_networks(self, audio_path: str, mix: np.ndarray, progress: Progress) -> Analysis:
         """ all networks on one song """
         progress.step(SEPARATION)
-        vocals = np.asarray(ProjectParser().separate_audio_file(audio_path, SR, self._model("separator"), progress.part),
-                            dtype=np.int16)
+        vocals = np.asarray(
+            self._run("separator", lambda sep: ProjectParser().separate_audio_file(audio_path, SR, sep, progress.part)),
+            dtype=np.int16,
+        )
         progress.step(NOTE_STARTS)
         probs = self._run("combo", lambda net: net.probs(vocals, mix))
         progress.step(NOTE_STARTS)
@@ -278,7 +280,10 @@ class TimingPipeline:
         for samples in (mix, vocals):
             progress.step(SUNG_PITCH)
             # no variable for the model, it would keep it in memory during the next step
-            saliences.append(self._model("rmvpe").salience(samples.astype(np.float32) / 32768.0, progress=progress.part))
+            saliences.append(
+                self._run("rmvpe", lambda model, s=samples: model.salience(s.astype(np.float32) / 32768.0,
+                                                                           progress=progress.part))
+            )
         salience_mix, salience = saliences
         midi = rmvpe_midi(salience)
         progress.step(ALIGNMENT)

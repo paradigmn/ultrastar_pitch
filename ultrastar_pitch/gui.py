@@ -862,9 +862,12 @@ class LyricsDialog(tk.Toplevel):
     def _ask_for_language(self, text: str) -> Optional[str]:
         """ the selected language, or that of the lyrics if they look like another one and the user agrees; None: the
             user does not want to go on """
+        from .lyrics import clean_lyrics
+
         keys = list(LANGUAGE_NAMES)
         selected = keys[self.language.current()]
-        other = other_language(text, selected)
+        check_text = text if self.exact_chk_state.get() else clean_lyrics(text, selected).text
+        other = other_language(check_text, selected)
         if other is None or self._language_kept == (selected, other):
             return selected
         answer = messagebox.askyesnocancel(

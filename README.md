@@ -64,12 +64,12 @@ research. Whether that restricts the weights is not settled (details in
 [THIRD_PARTY_NOTICES.md](https://github.com/paradigmn/ultrastar_pitch/blob/master/THIRD_PARTY_NOTICES.md)).
 
 ## how good is it?
-Measured with version 2.3.0 on 288 songs that were not used for training or tuning, against their note files:
+Measured on 288 songs that were not used for training or tuning, against their note files:
 
-* **pitches:** 85 % of the notes are right, 86 % with separated vocals
-* **automatic timing:** 84 % of the words start within 0.1 s, 1.5 % are more than half a second off
+* **pitches:** 86.5 % of the notes are right on the mix, 87.2 % with separated vocals (version 2.3.0: 84.8 % / 85.7 %)
+* **automatic timing:** 84.6 % of the words start within 0.1 s, 1.4–1.5 % are more than half a second off; the list of uncertain lines (3.5 % of lines) holds 51 % of the gross errors (59 % precision)
 
-It depends on the song: with separated vocals half of the songs get between 82 and 93 % of the pitches right, one in twenty
+It depends on the song: with separated vocals half of the songs get between 82 and 93 % of the pitches right (version 2.3.0), one in twenty
 less than about 65 %. More numbers: [accuracy](https://github.com/paradigmn/ultrastar_pitch/blob/master/docs/accuracy.md)
 
 ## documentation

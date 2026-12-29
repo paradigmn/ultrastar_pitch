@@ -53,6 +53,6 @@ R 425 14 5  home
 : 489 7 7  brid
 : 497 7 5 ges
 : 505 7 4  made
-: 513 6 2  of
+: 513 7 2  of
 : 521 15 0  stone
 E

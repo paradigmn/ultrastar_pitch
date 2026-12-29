@@ -312,7 +312,15 @@ class VocalSeparator:
             low, high = max(0, start), min(n_samples, end)
             chunk = np.pad(wav_norm[:, low:high], ((0, 0), (low - start, end - high)))
             try:
-                vocals = self._vocals(chunk)
+                scale = 1.0
+                if self._mask:
+                    # prevent SC-Former collapse on quiet chunks (<= -36 dBFS); linear rescaling preserves 0 dB chunks
+                    rms = float(np.sqrt(np.mean(chunk ** 2)))
+                    if 1e-6 < rms < 0.03:
+                        scale = 0.03 / rms
+                vocals = self._vocals(chunk * np.float32(scale) if scale != 1.0 else chunk)
+                if scale != 1.0:
+                    vocals = vocals / np.float32(scale)
             except SeparationFailedError:
                 raise
             except Exception as err:  # e.g. out of memory

@@ -243,7 +243,7 @@ def create_notes(args, parser: argparse.ArgumentParser, detection_pipeline: Dete
     """ --lyrics: the automatic timing, a complete note file from the audio file and its lyrics; returns the
         exit code """
     from .language_check import other_language
-    from .lyrics import LyricsError, read_lyrics_file
+    from .lyrics import LyricsError, clean_lyrics, read_lyrics_file
     from .timing_pipeline import TimingModelError, TimingPipeline, lyrics_report, output_problem
 
     audio = args.input
@@ -272,7 +272,8 @@ def create_notes(args, parser: argparse.ArgumentParser, detection_pipeline: Dete
         text = read_lyrics_file(args.lyrics)
     except LyricsError as err:
         sys.exit("error: {0}".format(err))
-    other = other_language(text, args.language)
+    check_text = text if args.exact_lyrics else clean_lyrics(text, args.language).text
+    other = other_language(check_text, args.language)
     if other:
         print("warning: the lyrics look like {0} ({1}), but --language is {2}. Words may get the wrong syllables."
               .format(LANGUAGE_NAMES[other], other, args.language))
@@ -437,7 +438,7 @@ def run(console: Console):
     parser.add_argument(
         "--pitchnet-model",
         default=None,
-        help="path of another pitch classifier onnx (default: the built-in pitchnet_2026_12_12; the model of "
+        help="path of another pitch classifier onnx (default: the built-in pitchnet_2026_12_29; the model of "
         "the 1.x versions is ultrastar_pitch/binaries/pitchnet_2020_12_14.onnx)",
     )
     parser.add_argument(
@@ -624,6 +625,8 @@ def run(console: Console):
         sys.exit(remove_old_models())
     if args.graphics_card:
         sys.exit(graphics_card(args, console))
+    if args.gui and args.lyrics:
+        parser.error("--gui and --lyrics can't be combined")
     if args.accept_new and (args.check_only or args.lyrics or args.output):
         parser.error("--accept-new can't be combined with --check-only, --lyrics or -o")
     if args.check_only:
