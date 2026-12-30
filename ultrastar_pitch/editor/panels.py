@@ -44,12 +44,15 @@ from ..timing_pipeline import default_ctc_path
 from ..vocal_separator import default_model_path as default_vocal_path
 from .lyrics_panel import YassLyricsPanel
 from .models import (
+    MIN_CANDIDATE_PROB,
     NOTE_KIND_LABELS,
+    PITCH_UNCERTAIN_THRESHOLD,
     HygieneIssue,
     Note,
     SongLine,
     SongProject,
     format_clock,
+    format_prob_pct,
     format_time,
     pitch_to_name,
 )
@@ -162,7 +165,16 @@ class LineListPanel(QFrame):
                     continue
                 notes = self._project.notes_in_line(line.index)
                 text = self._project.line_text(line.index) or "(empty)"
-                has_uncertain = line.is_uncertain
+                pitch_confs = [
+                    n.active_pitch_confidence
+                    for n in notes
+                    if n.active_pitch_confidence is not None
+                ]
+                min_pitch_conf = min(pitch_confs) if pitch_confs else None
+                has_uncertain_pitch = (
+                    min_pitch_conf is not None and min_pitch_conf < PITCH_UNCERTAIN_THRESHOLD
+                )
+                has_uncertain = line.is_uncertain or has_uncertain_pitch
                 has_changed = any(n.pitch_changed for n in notes)
                 has_err = line.index in err_lines
 
@@ -182,8 +194,10 @@ class LineListPanel(QFrame):
                     tags.append(f"P{line.voice}")
                 if has_err:
                     tags.append("● Error")
-                if has_uncertain and line.risk is not None:
+                if line.is_uncertain and line.risk is not None:
                     tags.append(f"⚠ {int(line.risk * 100)}%")
+                if has_uncertain_pitch and min_pitch_conf is not None:
+                    tags.append(f"? {format_prob_pct(min_pitch_conf)}")
                 if has_changed:
                     tags.append("Δ Pitch")
                 if line.anchor_ms is not None:
@@ -842,18 +856,23 @@ class InspectorPanel(QTabWidget):
 
         if note.has_pitch_candidates:
             self.lbl_no_cands.setVisible(False)
-            top3 = note.pitch_candidates[:3]
+            top3 = [
+                (cp, pr)
+                for idx, (cp, pr) in enumerate(note.pitch_candidates[:3])
+                if idx == 0 or pr >= MIN_CANDIDATE_PROB
+            ]
             for slot, b in enumerate(self._cand_btns):
                 if slot < len(top3):
                     cand_p, prob = top3[slot]
-                    pct = int(round(prob * 100))
+                    pct_txt = format_prob_pct(prob)
                     self._candidate_pitches[slot] = cand_p
                     b.blockSignals(True)
-                    b.setText(f"{pitch_to_name(cand_p)} {pct}%")
+                    b.setText(f"{pitch_to_name(cand_p)} {pct_txt}")
                     b.setChecked(cand_p == note.pitch)
+                    extra = " (all other pitch classes <1%)" if len(top3) == 1 else ""
                     b.setToolTip(
                         f"Candidate #{slot + 1}: {pitch_to_name(cand_p)} (UltraStar {cand_p}) – "
-                        f"{pct}% probability (key {slot + 1})"
+                        f"{pct_txt} probability (key {slot + 1}){extra}"
                     )
                     b.setVisible(True)
                     b.blockSignals(False)

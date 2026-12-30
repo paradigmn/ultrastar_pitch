@@ -43,7 +43,7 @@ from ..timing_pipeline import (
 )
 from ..version import __version__
 from ..vocal_separator import default_model_path as default_vocal_path
-from .models import Note, SongProject, load_ultrastar_file
+from .models import MIN_CANDIDATE_PROB, Note, SongProject, load_ultrastar_file
 
 logger = logging.getLogger(__name__)
 
@@ -125,10 +125,13 @@ def probs_to_top3_candidates(
     probs_12: np.ndarray,
     ref_pitch: int,
     k: int = 3,
+    min_prob: float = MIN_CANDIDATE_PROB,
 ) -> List[Tuple[int, float]]:
     """
-    Convert a 12-class pitch-class probability vector into the Top-K most likely
+    Convert a 12-class pitch-class probability vector into up to Top-K most likely
     UltraStar pitches projected into the octave closest to `ref_pitch`.
+    Rank #1 is always included; runner-ups below `min_prob` (default 1%) are omitted
+    so negligible 0% candidates do not clutter the Inspector or Piano-Roll.
     """
     arr = np.asarray(probs_12, dtype=np.float64).ravel()
     if arr.size != 12 or not np.all(np.isfinite(arr)):
@@ -138,9 +141,12 @@ def probs_to_top3_candidates(
         arr = arr / total
     order = np.argsort(-arr, kind="stable")[: max(1, min(int(k), 12))]
     out: List[Tuple[int, float]] = []
-    for pc in order:
+    for rank, pc in enumerate(order):
+        prob = float(arr[int(pc)])
+        if rank > 0 and prob < min_prob:
+            continue
         usdx_pitch = int(ProjectParser.nearest_octave(int(pc), int(ref_pitch)))
-        out.append((usdx_pitch, float(arr[int(pc)])))
+        out.append((usdx_pitch, prob))
     return out
 
 

@@ -28,11 +28,13 @@ from PySide6.QtGui import (
 from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QLineEdit, QPushButton, QVBoxLayout, QWidget
 
 from .models import (
+    MIN_CANDIDATE_PROB,
     HygieneIssue,
     Note,
     SongLine,
     SongProject,
     format_clock,
+    format_prob_pct,
     format_time,
     pitch_to_name,
 )
@@ -1251,9 +1253,10 @@ class PianoRollWidget(QWidget):
         """
         Return list of (rank_1based, cand_pitch, cand_prob) to display as clickable
         alternative pitch bars on the canvas for `note`.
-        - Selected/hovered note: shows all alternative pitches from Top-3.
-        - Unselected notes: only shows competing candidates when the note is uncertain
-          (active pitch probability < 85% and alternative >= 12%) so confident notes stay clean.
+        - Never shows negligible (<1%) candidates.
+        - Selected/hovered note: shows all meaningful alternative pitches (>=1%) from Top-3.
+        - Unselected notes: shows competing candidates when the note has noticeable uncertainty
+          (active pitch probability < 92% and alternative >= 6%) so confident notes stay clean.
         """
         if not note.pitch_candidates:
             return []
@@ -1261,9 +1264,9 @@ class PianoRollWidget(QWidget):
         active_prob = note.active_pitch_confidence or 1.0
         out: List[Tuple[int, int, float]] = []
         for rank, (cand_pitch, prob) in enumerate(note.pitch_candidates[:3], start=1):
-            if cand_pitch == note.pitch:
+            if cand_pitch == note.pitch or prob < MIN_CANDIDATE_PROB:
                 continue
-            if is_focus or (active_prob < 0.85 and prob >= 0.12):
+            if is_focus or (active_prob < 0.92 and prob >= 0.06):
                 out.append((rank, cand_pitch, prob))
         return out
 
@@ -1334,9 +1337,9 @@ class PianoRollWidget(QWidget):
                 p.drawRoundedRect(cr, 4.0, 4.0)
 
                 # Label inside candidate bar (e.g. "1: C5 54%"), or compact pill beside if narrow
-                pct = int(round(prob * 100))
-                full_lbl = f"{rank}: {pitch_to_name(cand_pitch)} {pct}%"
-                short_lbl = f"{rank}: {pct}%"
+                pct_txt = format_prob_pct(prob)
+                full_lbl = f"{rank}: {pitch_to_name(cand_pitch)} {pct_txt}"
+                short_lbl = f"{rank}: {pct_txt}"
                 inner = cr.adjusted(4.0, 0.0, -4.0, 0.0)
                 p.setPen(QColor("#ffffff") if is_hov else col)
                 if inner.width() >= fm.horizontalAdvance(full_lbl):
@@ -1786,7 +1789,7 @@ class PianoRollWidget(QWidget):
                     self.select_note(c_note.id)
                     self.candidate_pitch_selected.emit(c_note.id, c_pitch)
                     self.status_hint.emit(
-                        f"Applied candidate #{c_rank} ({pitch_to_name(c_pitch)}, {int(round(c_prob * 100))}%) "
+                        f"Applied candidate #{c_rank} ({pitch_to_name(c_pitch)}, {format_prob_pct(c_prob)}) "
                         f"to '{c_note.text.strip()}'"
                     )
                     return

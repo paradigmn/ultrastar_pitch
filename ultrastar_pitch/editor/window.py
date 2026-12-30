@@ -56,6 +56,7 @@ from .models import (
     check_hygiene,
     create_demo_song,
     format_clock,
+    format_prob_pct,
     load_ultrastar_file,
     parse_version_tuple,
     pitch_to_name,
@@ -1699,11 +1700,17 @@ class SongEditorWindow(QMainWindow):
             self._begin_audio_load(hydrate_cache=False)
 
         meta = f"{outcome.models_used}, {outcome.sources_used}".strip(", ")
+        n_unc = sum(1 for n in new_notes if n.is_pitch_uncertain)
+        unc_suffix = (
+            f" • {n_unc} uncertain pitch(es) (see 'Uncertain' filter)"
+            if n_unc
+            else " • all pitches confident"
+        )
         warn_suffix = (
             f" • ⚠ {outcome.timing_warnings[0]}" if outcome.timing_warnings else ""
         )
         self.transport.hide_job(
-            f"Pitch detection done ({meta}): {changed} note(s) changed • Top-3 candidates ready{warn_suffix}"
+            f"Pitch detection done ({meta}): {changed} note(s) changed{unc_suffix}{warn_suffix}"
         )
 
     def _run_cached_retime(self, line_index: int, anchor_ms: float) -> None:
@@ -2236,7 +2243,7 @@ class SongEditorWindow(QMainWindow):
                 cand_pitch, cand_prob = note.pitch_candidates[slot]
                 self._apply_candidate_pitch(note.id, cand_pitch)
                 self.transport.hide_job(
-                    f"Candidate #{slot + 1} ({pitch_to_name(cand_pitch)}, {int(round(cand_prob * 100))}%) "
+                    f"Candidate #{slot + 1} ({pitch_to_name(cand_pitch)}, {format_prob_pct(cand_prob)}) "
                     f"selected for '{note.text.strip()}'"
                 )
                 return True

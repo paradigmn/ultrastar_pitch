@@ -698,7 +698,7 @@ def test_detection_pipeline_exposes_probs_rmvpe_and_in_memory_mode(tmp_path):
 
 def test_worker_helpers_candidates_onsets_and_anchored_lyrics():
     import numpy as np
-    from ultrastar_pitch.editor.models import Note, SongLine, SongProject
+    from ultrastar_pitch.editor.models import Note, SongLine, SongProject, format_prob_pct
     from ultrastar_pitch.editor.workers import (
         extract_cuenet_onsets,
         format_anchor_timestamp,
@@ -708,14 +708,23 @@ def test_worker_helpers_candidates_onsets_and_anchored_lyrics():
     )
     from ultrastar_pitch.lyrics import LyricsError
 
-    # Top-3 candidates preserve nearest octave to reference pitch
-    probs = np.full(12, 0.01, dtype=np.float32)
+    # Top-3 candidates preserve nearest octave to reference pitch and drop <1% ('0%') noise
+    probs = np.full(12, 0.001, dtype=np.float32)
     probs[2] = 0.60  # D
     probs[0] = 0.25  # C
     probs[11] = 0.06  # B
     cands = probs_to_top3_candidates(probs, ref_pitch=14)  # D5
     assert [p for p, _ in cands] == [14, 12, 11]  # D5, C5, B4
     assert cands[0][1] > cands[1][1] > cands[2][1]
+
+    # Confident note with negligible (<1%) runner-ups keeps only meaningful candidates (no 0% entries)
+    sharp = np.full(12, 1e-5, dtype=np.float32)
+    sharp[4] = 0.999
+    sharp_cands = probs_to_top3_candidates(sharp, ref_pitch=4)
+    assert len(sharp_cands) == 1 and sharp_cands[0][0] == 4
+    assert format_prob_pct(sharp_cands[0][1]) == ">99%"
+    assert format_prob_pct(0.841) == "84%"
+    assert format_prob_pct(0.002) == "<1%"
 
     # CueNet onset peak picking + NMS
     stream = np.zeros(40, dtype=np.float32)
@@ -853,10 +862,23 @@ def test_real_detect_pitches_end_to_end_in_window_and_undo(qapp, tmp_path):
         truth = [n.pitch % 12 for n in notes]
         assert [n.pitch % 12 for n in win.project.notes] == truth
         assert all(n.original_pitch == 0 for n in win.project.notes)
-        assert all(len(n.pitch_candidates) == 3 for n in win.project.notes)
+        assert all(1 <= len(n.pitch_candidates) <= 3 for n in win.project.notes)
+        assert all(all(p >= 0.01 for _, p in n.pitch_candidates[1:]) for n in win.project.notes)
         assert all(n.pitch_candidates[0][0] == n.pitch for n in win.project.notes)
         assert not win._is_pipeline_running()
         assert win.btn_detect.isEnabled()
+
+        # Inject a note with uncertain pitch candidates -> 'Uncertain' line filter surfaces it
+        win.project.notes[0].pitch_candidates = [(win.project.notes[0].pitch, 0.62), (win.project.notes[0].pitch + 1, 0.31)]
+        win._refresh_all(select_note_id=win.project.notes[0].id)
+        win.line_panel._set_filter("uncertain")
+        assert win.line_panel.list_widget.count() >= 1
+        assert "? 62%" in win.line_panel.list_widget.item(0).text()
+        # Inspector hides 0% candidates and shows only valid pills
+        assert win.inspector._cand_btns[0].isVisible() and "62%" in win.inspector._cand_btns[0].text()
+        assert win.inspector._cand_btns[1].isVisible() and "31%" in win.inspector._cand_btns[1].text()
+        assert not win.inspector._cand_btns[2].isVisible()
+        win.line_panel._set_filter("all")
 
         # Undo cleanly restores pre-detection state (pitches & empty candidates)
         win.undo_stack.undo()
@@ -1002,7 +1024,8 @@ def test_timing_retime_and_analysis_cache_hydration(qapp, tmp_path, monkeypatch)
         assert win.project.lines[1].is_uncertain and win.project.lines[1].risk == pytest.approx(0.72)
         assert len(win.project.analysis.rmvpe_pitch) == n_frames
         assert len(win.project.analysis.onsets) >= 2
-        assert all(len(n.pitch_candidates) == 3 for n in win.project.notes)
+        assert all(1 <= len(n.pitch_candidates) <= 3 for n in win.project.notes)
+        assert all(all(p >= 0.01 for _, p in n.pitch_candidates[1:]) for n in win.project.notes)
 
         # Wait for fallback 16 kHz vocals -> 44.1 kHz playback track
         deadline = time.monotonic() + 5.0

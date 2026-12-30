@@ -23,6 +23,19 @@ from ..project_parser import ProjectParser, ProjectParserError, set_output_mode
 
 NOTE_NAMES = ("C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B")
 
+MIN_CANDIDATE_PROB = 0.01       # hide runner-up candidates below 1% (never show '0%')
+PITCH_UNCERTAIN_THRESHOLD = 0.90  # flag notes with top-1 probability below 90% in 'Uncertain' filter
+
+
+def format_prob_pct(prob: float) -> str:
+    """Format a model probability (0..1) honestly without misleading '100%' or '0%' labels."""
+    if prob >= 0.995:
+        return ">99%"
+    pct = int(round(prob * 100.0))
+    if pct <= 0:
+        return "<1%"
+    return f"{min(99, pct)}%"
+
 NOTE_KIND_LABELS = {
     ":": "Normal",
     "*": "Golden",
@@ -113,6 +126,12 @@ class Note:
             if p == self.pitch:
                 return prob
         return self.pitch_candidates[0][1]
+
+    @property
+    def is_pitch_uncertain(self) -> bool:
+        """True when pitch detection ran and the active pitch has noticeable competition (<90%)."""
+        conf = self.active_pitch_confidence
+        return conf is not None and conf < PITCH_UNCERTAIN_THRESHOLD
 
     @property
     def end(self) -> int:
