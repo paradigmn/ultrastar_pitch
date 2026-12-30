@@ -1,0 +1,1271 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+Modular dockable panels for the ultrastar_pitch Qt Song Editor mockup:
+- LineListPanel (left sidebar, Yass-style line navigator with confidence/diff/error filters)
+- LyricsStripPanel (bottom-center syllable strip & quick-edit bar)
+- InspectorPanel (right sidebar: Note & Line, Lyrics, Hygiene, Song & Pipeline)
+- TransportBar (bottom playback, audio mix, synth toggle, zoom, and async job progress)
+"""
+
+from __future__ import annotations
+
+from typing import Dict, List, Optional, Sequence, Set
+
+from PySide6.QtCore import QPointF, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QIcon, QPainter, QPen, QPixmap, QPolygonF
+from PySide6.QtWidgets import (
+    QButtonGroup,
+    QCheckBox,
+    QComboBox,
+    QDoubleSpinBox,
+    QFormLayout,
+    QFrame,
+    QGroupBox,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QListWidget,
+    QListWidgetItem,
+    QProgressBar,
+    QPushButton,
+    QScrollArea,
+    QSlider,
+    QSpinBox,
+    QTabWidget,
+    QVBoxLayout,
+    QWidget,
+)
+
+from .lyrics_panel import YassLyricsPanel
+from .models import (
+    NOTE_KIND_LABELS,
+    HygieneIssue,
+    Note,
+    SongLine,
+    SongProject,
+    format_clock,
+    format_time,
+    pitch_to_name,
+)
+from .theme import COLORS
+
+
+# --------------------------------------------------------------------------- #
+# Left Sidebar: Line / Page Navigator
+# --------------------------------------------------------------------------- #
+
+class LineListPanel(QFrame):
+    """Yass-inspired line list with search & quick filters (All / Uncertain / Diff / Errors)."""
+
+    line_selected = Signal(int)
+
+    def __init__(self, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self.setProperty("role", "panel")
+        self.setMinimumWidth(210)
+        self.setMaximumWidth(340)
+
+        self._project: Optional[SongProject] = None
+        self._issues: List[HygieneIssue] = []
+        self._filter_mode: str = "all"  # 'all' | 'uncertain' | 'changed' | 'errors'
+        self._updating = False
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(8, 8, 8, 8)
+        layout.setSpacing(6)
+
+        header_row = QHBoxLayout()
+        self.title_lbl = QLabel("LINES")
+        self.title_lbl.setProperty("role", "section")
+        self.count_lbl = QLabel("0")
+        self.count_lbl.setProperty("role", "muted")
+        header_row.addWidget(self.title_lbl)
+        header_row.addStretch(1)
+        header_row.addWidget(self.count_lbl)
+        layout.addLayout(header_row)
+
+        self.search_edit = QLineEdit()
+        self.search_edit.setPlaceholderText("Search line or text…")
+        self.search_edit.textChanged.connect(self._rebuild_list)
+        layout.addWidget(self.search_edit)
+
+        # Filter pills
+        pills = QHBoxLayout()
+        pills.setSpacing(4)
+        self._filter_btns: Dict[str, QPushButton] = {}
+        for key, text in (
+            ("all", "All"),
+            ("uncertain", "Uncertain"),
+            ("changed", "Δ Pitch"),
+            ("errors", "Errors"),
+        ):
+            btn = QPushButton(text)
+            btn.setCheckable(True)
+            btn.setProperty("role", "pill")
+            btn.setChecked(key == "all")
+            btn.clicked.connect(lambda checked, k=key: self._set_filter(k))
+            pills.addWidget(btn)
+            self._filter_btns[key] = btn
+        layout.addLayout(pills)
+
+        self.list_widget = QListWidget()
+        self.list_widget.setWordWrap(True)
+        self.list_widget.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.list_widget.currentRowChanged.connect(self._on_row_changed)
+        layout.addWidget(self.list_widget, 1)
+
+    def _set_filter(self, mode: str) -> None:
+        self._filter_mode = mode
+        for k, btn in self._filter_btns.items():
+            btn.setChecked(k == mode)
+        self._rebuild_list()
+
+    def refresh(self, project: SongProject, issues: List[HygieneIssue], active_line: int) -> None:
+        self._project = project
+        self._issues = issues
+        self._rebuild_list(select_line=active_line)
+
+    def set_active_line(self, line_index: int) -> None:
+        self._updating = True
+        try:
+            for row in range(self.list_widget.count()):
+                item = self.list_widget.item(row)
+                if item.data(Qt.ItemDataRole.UserRole) == line_index:
+                    self.list_widget.setCurrentRow(row)
+                    break
+        finally:
+            self._updating = False
+
+    def _rebuild_list(self, select_line: Optional[int] = None) -> None:
+        if self._project is None:
+            return
+        self._updating = True
+        try:
+            if select_line is None and self.list_widget.currentItem() is not None:
+                select_line = self.list_widget.currentItem().data(Qt.ItemDataRole.UserRole)
+            self.list_widget.clear()
+
+            err_lines: Set[int] = {
+                i.line_index for i in self._issues if i.severity == "error" and i.line_index is not None
+            }
+            query = self.search_edit.text().strip().lower()
+            shown = 0
+
+            for line in self._project.lines:
+                if self._project.active_voice is not None and line.voice != self._project.active_voice:
+                    continue
+                notes = self._project.notes_in_line(line.index)
+                text = self._project.line_text(line.index) or "(empty)"
+                has_uncertain = line.is_uncertain
+                has_changed = any(n.pitch_changed for n in notes)
+                has_err = line.index in err_lines
+
+                if self._filter_mode == "uncertain" and not has_uncertain:
+                    continue
+                if self._filter_mode == "changed" and not has_changed:
+                    continue
+                if self._filter_mode == "errors" and not has_err:
+                    continue
+                if query and query not in text.lower() and query != str(line.index + 1):
+                    continue
+
+                b0, _ = self._project.line_beat_range(line.index)
+                t_str = format_time(self._project.beat_to_ms(b0))
+                tags: List[str] = []
+                if self._project.is_duet and self._project.active_voice is None:
+                    tags.append(f"P{line.voice}")
+                if has_err:
+                    tags.append("● Error")
+                if has_uncertain and line.risk is not None:
+                    tags.append(f"⚠ {int(line.risk * 100)}%")
+                if has_changed:
+                    tags.append("Δ Pitch")
+                if line.anchor_ms is not None:
+                    tags.append(f"@{format_clock(line.anchor_ms)}")
+
+                badge_line = "  ".join(tags)
+                header = f"{line.index + 1:02d}  [{t_str}]" + (f"   {badge_line}" if badge_line else "")
+                item = QListWidgetItem(f"{header}\n{text}")
+                item.setData(Qt.ItemDataRole.UserRole, line.index)
+                if has_err:
+                    item.setForeground(QColor("#fca5a5"))
+                elif has_uncertain:
+                    item.setForeground(QColor("#fde68a"))
+                self.list_widget.addItem(item)
+                shown += 1
+
+                if select_line == line.index:
+                    self.list_widget.setCurrentItem(item)
+
+            self.count_lbl.setText(f"{shown}/{len(self._project.lines)}")
+        finally:
+            self._updating = False
+
+    def _on_row_changed(self, row: int) -> None:
+        if self._updating or row < 0:
+            return
+        item = self.list_widget.item(row)
+        if item is not None:
+            self.line_selected.emit(int(item.data(Qt.ItemDataRole.UserRole)))
+
+
+# --------------------------------------------------------------------------- #
+# Center Bottom: Lyrics & Syllables Strip
+# --------------------------------------------------------------------------- #
+
+class LyricsStripPanel(QFrame):
+    """Yass-style interactive syllable strip for the currently active line."""
+
+    note_clicked = Signal(int)
+    split_requested = Signal()
+    merge_requested = Signal()
+    snap_rmvpe_requested = Signal()
+    set_anchor_requested = Signal()
+
+    def __init__(self, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self.setProperty("role", "panel")
+        self.setMinimumHeight(112)
+        self.setMaximumHeight(148)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(10, 7, 10, 7)
+        layout.setSpacing(6)
+
+        # Top row: active line header + quick actions
+        top = QHBoxLayout()
+        top.setSpacing(6)
+        self.line_title = QLabel("LINE 1")
+        self.line_title.setProperty("role", "section")
+        self.line_badge = QLabel("")
+        self.line_badge.setVisible(False)
+        top.addWidget(self.line_title)
+        top.addWidget(self.line_badge)
+        top.addStretch(1)
+
+        self.btn_split = QPushButton("Split syllable")
+        self.btn_split.setToolTip("Split selected note into two halves (S)")
+        self.btn_split.clicked.connect(self.split_requested.emit)
+
+        self.btn_merge = QPushButton("Merge")
+        self.btn_merge.setToolTip("Merge selected note with the next note (M)")
+        self.btn_merge.clicked.connect(self.merge_requested.emit)
+
+        self.btn_rmvpe = QPushButton("Snap to RMVPE")
+        self.btn_rmvpe.setToolTip("Snap pitch of selected note to the RMVPE curve")
+        self.btn_rmvpe.clicked.connect(self.snap_rmvpe_requested.emit)
+
+        self.btn_anchor = QPushButton("Set @Anchor")
+        self.btn_anchor.setToolTip("Set time anchor (@m:ss) for fast cached retiming")
+        self.btn_anchor.clicked.connect(self.set_anchor_requested.emit)
+
+        for b in (self.btn_split, self.btn_merge, self.btn_rmvpe, self.btn_anchor):
+            b.setProperty("role", "pill")
+            top.addWidget(b)
+        layout.addLayout(top)
+
+        # Middle row: scrollable syllable chips
+        self.scroll = QScrollArea()
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.scroll.setFixedHeight(38)
+
+        self._chips_host = QWidget()
+        self._chips_layout = QHBoxLayout(self._chips_host)
+        self._chips_layout.setContentsMargins(0, 2, 0, 2)
+        self._chips_layout.setSpacing(5)
+        self.scroll.setWidget(self._chips_host)
+        layout.addWidget(self.scroll)
+
+        # Bottom row: full readable lyrics sentence with current syllable highlighted
+        self.preview_lbl = QLabel("")
+        self.preview_lbl.setTextFormat(Qt.TextFormat.RichText)
+        self.preview_lbl.setStyleSheet(f"color: {COLORS['text_secondary']}; font-size: 13px;")
+        layout.addWidget(self.preview_lbl)
+
+    def refresh(
+        self,
+        project: SongProject,
+        active_line: int,
+        selected_note_id: Optional[int],
+        selected_note_ids: Optional[Sequence[int]] = None,
+    ) -> None:
+        sel_set: Set[int] = (
+            set(selected_note_ids)
+            if selected_note_ids is not None
+            else ({selected_note_id} if selected_note_id is not None else set())
+        )
+        line = project.lines[active_line] if 0 <= active_line < len(project.lines) else None
+        notes = project.notes_in_line(active_line)
+        b0, _ = project.line_beat_range(active_line)
+        t_str = format_time(project.beat_to_ms(b0))
+        sel_suffix = f"  •  {len(sel_set)} selected" if len(sel_set) > 1 else ""
+        voice_suffix = f"  •  P{line.voice}" if (project.is_duet and line is not None) else ""
+        self.line_title.setText(
+            f"LINE {active_line + 1}{voice_suffix}  •  {t_str}  •  {len(notes)} syllables{sel_suffix}"
+        )
+
+        if line is not None and line.is_uncertain and line.risk is not None:
+            self.line_badge.setText(f"⚠ Uncertain ({int(line.risk * 100)}%)")
+            self.line_badge.setProperty("role", "badge-warn")
+            self.line_badge.style().unpolish(self.line_badge)
+            self.line_badge.style().polish(self.line_badge)
+            self.line_badge.setVisible(True)
+        elif line is not None and line.anchor_ms is not None:
+            self.line_badge.setText(f"Anchor @{format_clock(line.anchor_ms)}")
+            self.line_badge.setProperty("role", "badge-info")
+            self.line_badge.style().unpolish(self.line_badge)
+            self.line_badge.style().polish(self.line_badge)
+            self.line_badge.setVisible(True)
+        else:
+            self.line_badge.setVisible(False)
+
+        # Clear previous chips
+        while self._chips_layout.count():
+            item = self._chips_layout.takeAt(0)
+            if item.widget() is not None:
+                item.widget().deleteLater()
+
+        html_parts: List[str] = []
+        for n in notes:
+            txt = n.text if n.text else "·"
+            type_tag = "  ★" if n.kind == "*" else (f"  [{n.kind}]" if n.kind in ("F", "R", "G") else "")
+            chip = QPushButton(f"{txt.strip() or '·'}  ({pitch_to_name(n.pitch)}){type_tag}")
+            chip.setProperty("role", "chip")
+            is_sel = n.id in sel_set
+            chip.setProperty("selected", "true" if is_sel else "false")
+            chip.clicked.connect(lambda checked=False, nid=n.id: self.note_clicked.emit(nid))
+            self._chips_layout.addWidget(chip)
+
+            esc = (
+                txt.replace("&", "&amp;")
+                .replace("<", "&lt;")
+                .replace(">", "&gt;")
+            )
+            if is_sel:
+                html_parts.append(
+                    f"<span style='color:#ffffff; background:{COLORS['accent_soft']}; "
+                    f"padding:1px 4px; border-radius:3px; font-weight:600;'>{esc}</span>"
+                )
+            else:
+                html_parts.append(esc)
+
+        self._chips_layout.addStretch(1)
+        self.preview_lbl.setText("".join(html_parts))
+
+        has_sel = selected_note_id is not None
+        self.btn_split.setEnabled(has_sel)
+        self.btn_merge.setEnabled(has_sel)
+        self.btn_rmvpe.setEnabled(has_sel)
+
+
+# --------------------------------------------------------------------------- #
+# Right Sidebar: Inspector (Note & Line | Hygiene | Song & Pipeline)
+# --------------------------------------------------------------------------- #
+
+class InspectorPanel(QTabWidget):
+    """Right-hand tabbed inspector mirroring Yass Lyrics & ultrastar_pitch's analysis/hygiene capabilities."""
+
+    note_property_changed = Signal(int, tuple, tuple, str)  # note_id, old_state, new_state, desc
+    snap_note_to_rmvpe = Signal(int)
+    apply_candidate_pitch = Signal(int, int)                # note_id, target_pitch
+    revert_note_pitch = Signal(int)
+    retime_with_anchor = Signal(int, float)                 # line_index, anchor_ms
+    clear_line_anchor = Signal(int)
+    linebreak_changed = Signal(int, int)                    # line_index, new_break_beat
+    issue_clicked = Signal(object, object)                  # Optional[int] line_idx, Optional[int] note_id
+    autofix_requested = Signal()
+    header_changed = Signal(str, str)                       # key, value
+    bpm_gap_changed = Signal(float, float)
+    manage_models_requested = Signal()
+    lyrics_selection_changed = Signal(object, str, bool)    # note_ids, granularity, auto_zoom
+    play_selection_requested = Signal()
+
+    def __init__(self, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self.setMinimumWidth(300)
+        self.setMaximumWidth(440)
+        self.tabBar().setUsesScrollButtons(False)
+
+        self._project: Optional[SongProject] = None
+        self._current_note_id: Optional[int] = None
+        self._candidate_pitches: List[Optional[int]] = [None, None, None]
+        self._current_line_idx: int = 0
+        self._issues: List[HygieneIssue] = []
+        self._updating = False
+
+        self._build_note_tab()
+        self._build_lyrics_tab()
+        self._build_hygiene_tab()
+        self._build_song_tab()
+
+    def show_note_tab(self) -> None:
+        self.setCurrentWidget(self._note_tab)
+
+    def show_lyrics_tab(self) -> None:
+        self.setCurrentWidget(self.lyrics_panel)
+
+    def show_hygiene_tab(self) -> None:
+        self.setCurrentWidget(self._hygiene_tab)
+
+    def show_song_tab(self) -> None:
+        self.setCurrentWidget(self._song_tab)
+
+    def set_playhead_note(self, note_id: Optional[int]) -> None:
+        self.lyrics_panel.set_playhead_note(note_id)
+
+    # ---- Tab 1: Note & Line ---------------------------------------------- #
+
+    def _build_note_tab(self) -> None:
+        tab = QWidget()
+        v = QVBoxLayout(tab)
+        v.setContentsMargins(10, 10, 10, 10)
+        v.setSpacing(10)
+
+        # Group 1: Selected Note
+        self._note_grp = QGroupBox("Selected Note")
+        form = QFormLayout(self._note_grp)
+        form.setSpacing(7)
+
+        self.ed_text = QLineEdit()
+        self.ed_text.editingFinished.connect(self._commit_note_fields)
+        form.addRow("Syllable:", self.ed_text)
+
+        self.cb_kind = QComboBox()
+        for k, lbl in NOTE_KIND_LABELS.items():
+            self.cb_kind.addItem(f"{k}  {lbl}", k)
+        self.cb_kind.currentIndexChanged.connect(self._commit_note_fields)
+        form.addRow("Note type:", self.cb_kind)
+
+        beat_row = QHBoxLayout()
+        self.sp_start = QSpinBox()
+        self.sp_start.setRange(0, 100000)
+        self.sp_start.valueChanged.connect(self._commit_note_fields)
+        self.sp_dur = QSpinBox()
+        self.sp_dur.setRange(1, 5000)
+        self.sp_dur.valueChanged.connect(self._commit_note_fields)
+        beat_row.addWidget(QLabel("Start:"))
+        beat_row.addWidget(self.sp_start)
+        beat_row.addWidget(QLabel("Dur:"))
+        beat_row.addWidget(self.sp_dur)
+        form.addRow("Timing:", beat_row)
+
+        pitch_row = QHBoxLayout()
+        self.sp_pitch = QSpinBox()
+        self.sp_pitch.setRange(-24, 48)
+        self.sp_pitch.valueChanged.connect(self._commit_note_fields)
+        self.lbl_pitch_name = QLabel("C4")
+        self.lbl_pitch_name.setProperty("role", "badge-info")
+        pitch_row.addWidget(self.sp_pitch)
+        pitch_row.addWidget(self.lbl_pitch_name)
+        pitch_row.addStretch(1)
+        form.addRow("Pitch:", pitch_row)
+
+        # RMVPE comparison row
+        rmvpe_row = QHBoxLayout()
+        self.lbl_rmvpe = QLabel("–")
+        self.lbl_rmvpe.setProperty("role", "muted")
+        self.btn_apply_rmvpe = QPushButton("Apply")
+        self.btn_apply_rmvpe.setProperty("role", "pill")
+        self.btn_apply_rmvpe.clicked.connect(
+            lambda: self._current_note_id and self.snap_note_to_rmvpe.emit(self._current_note_id)
+        )
+        rmvpe_row.addWidget(self.lbl_rmvpe, 1)
+        rmvpe_row.addWidget(self.btn_apply_rmvpe)
+        form.addRow("RMVPE:", rmvpe_row)
+
+        # Top-3 most likely pitch candidates (clickable pills, keys 1/2/3)
+        cand_row = QHBoxLayout()
+        cand_row.setSpacing(4)
+        self.lbl_no_cands = QLabel("Not analyzed")
+        self.lbl_no_cands.setProperty("role", "muted")
+        cand_row.addWidget(self.lbl_no_cands)
+        self._cand_btns: List[QPushButton] = []
+        for slot in range(3):
+            b = QPushButton("")
+            b.setCheckable(True)
+            b.setProperty("role", "pill")
+            b.setVisible(False)
+            b.clicked.connect(lambda checked=False, idx=slot: self._on_candidate_slot_clicked(idx))
+            cand_row.addWidget(b)
+            self._cand_btns.append(b)
+        cand_row.addStretch(1)
+        form.addRow("Top 3:", cand_row)
+
+        # Original pitch diff row
+        orig_row = QHBoxLayout()
+        self.lbl_orig = QLabel("Unchanged")
+        self.lbl_orig.setProperty("role", "muted")
+        self.btn_revert_orig = QPushButton("Revert")
+        self.btn_revert_orig.setProperty("role", "pill")
+        self.btn_revert_orig.clicked.connect(
+            lambda: self._current_note_id and self.revert_note_pitch.emit(self._current_note_id)
+        )
+        orig_row.addWidget(self.lbl_orig, 1)
+        orig_row.addWidget(self.btn_revert_orig)
+        form.addRow("Original:", orig_row)
+
+        v.addWidget(self._note_grp)
+
+        # Group 2: Active Line & @timestamp Anchor
+        line_grp = QGroupBox("Active Line && Timing Anchor")
+        lform = QFormLayout(line_grp)
+        lform.setSpacing(7)
+
+        self.lbl_line_conf = QLabel("Confident")
+        self.lbl_line_conf.setProperty("role", "badge-ok")
+        lform.addRow("Confidence:", self.lbl_line_conf)
+
+        self.lbl_line_note = QLabel("–")
+        self.lbl_line_note.setWordWrap(True)
+        self.lbl_line_note.setProperty("role", "muted")
+        lform.addRow("Note:", self.lbl_line_note)
+
+        self.sp_break = QSpinBox()
+        self.sp_break.setRange(0, 100000)
+        self.sp_break.editingFinished.connect(self._on_break_edited)
+        lform.addRow("Break (-):", self.sp_break)
+
+        anchor_row = QHBoxLayout()
+        self.ed_anchor = QLineEdit()
+        self.ed_anchor.setPlaceholderText("e.g. 0:16.8")
+        self.btn_clear_anchor = QPushButton("×")
+        self.btn_clear_anchor.setFixedWidth(26)
+        self.btn_clear_anchor.setToolTip("Remove anchor")
+        self.btn_clear_anchor.clicked.connect(lambda: self.clear_line_anchor.emit(self._current_line_idx))
+        anchor_row.addWidget(self.ed_anchor, 1)
+        anchor_row.addWidget(self.btn_clear_anchor)
+        lform.addRow("@Anchor:", anchor_row)
+
+        self.btn_retime = QPushButton("Retime with anchor (Cache)")
+        self.btn_retime.setProperty("role", "primary")
+        self.btn_retime.setToolTip(
+            "Uses the cached analysis (~seconds instead of minutes) to realign this line from the anchor"
+        )
+        self.btn_retime.clicked.connect(self._on_retime_clicked)
+        lform.addRow(self.btn_retime)
+
+        v.addWidget(line_grp)
+        v.addStretch(1)
+        self._note_tab = tab
+        self.addTab(tab, "Note && Line")
+
+    # ---- Tab 2: Yass-style Lyrics ---------------------------------------- #
+
+    def _build_lyrics_tab(self) -> None:
+        self.lyrics_panel = YassLyricsPanel(self)
+        self.lyrics_panel.selection_changed.connect(self.lyrics_selection_changed.emit)
+        self.lyrics_panel.play_selection_requested.connect(self.play_selection_requested.emit)
+        self.addTab(self.lyrics_panel, "Lyrics")
+
+    # ---- Tab 3: Hygiene & Issues ----------------------------------------- #
+
+    def _build_hygiene_tab(self) -> None:
+        tab = QWidget()
+        v = QVBoxLayout(tab)
+        v.setContentsMargins(10, 10, 10, 10)
+        v.setSpacing(8)
+
+        summary = QHBoxLayout()
+        self.lbl_err_badge = QLabel("0 Errors")
+        self.lbl_err_badge.setProperty("role", "badge-error")
+        self.lbl_style_badge = QLabel("0 Style")
+        self.lbl_style_badge.setProperty("role", "badge-warn")
+        summary.addWidget(self.lbl_err_badge)
+        summary.addWidget(self.lbl_style_badge)
+        summary.addStretch(1)
+        v.addLayout(summary)
+
+        self.btn_autofix = QPushButton("Fix all fixable issues")
+        self.btn_autofix.setProperty("role", "primary")
+        self.btn_autofix.clicked.connect(self.autofix_requested.emit)
+        v.addWidget(self.btn_autofix)
+
+        self.issue_list = QListWidget()
+        self.issue_list.setWordWrap(True)
+        self.issue_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.issue_list.itemClicked.connect(self._on_issue_item_clicked)
+        v.addWidget(self.issue_list, 1)
+
+        hint = QLabel("Click an issue to jump directly to the affected note or line.")
+        hint.setWordWrap(True)
+        hint.setProperty("role", "muted")
+        v.addWidget(hint)
+
+        self._hygiene_tab = tab
+        idx = self.addTab(tab, "DRC")
+        self.setTabToolTip(idx, "Design Rule Check (structure errors & style rules)")
+
+    # ---- Tab 4: Song Headers & Pipeline ---------------------------------- #
+
+    def _build_song_tab(self) -> None:
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+
+        inner = QWidget()
+        v = QVBoxLayout(inner)
+        v.setContentsMargins(10, 10, 10, 10)
+        v.setSpacing(10)
+
+        # Headers
+        hdr_grp = QGroupBox("UltraStar Headers")
+        hform = QFormLayout(hdr_grp)
+        hform.setSpacing(6)
+        self._header_edits: Dict[str, QLineEdit] = {}
+        for key, label in (
+            ("#ARTIST", "Artist:"),
+            ("#TITLE", "Title:"),
+            ("#LANGUAGE", "Language:"),
+            ("#GENRE", "Genre:"),
+            ("#YEAR", "Year:"),
+            ("#VERSION", "Format:"),
+        ):
+            ed = QLineEdit()
+            ed.editingFinished.connect(lambda k=key, e=ed: self._on_header_edited(k, e.text()))
+            hform.addRow(label, ed)
+            self._header_edits[key] = ed
+
+        self._audio_header_key = "#MP3"
+        self._ed_audio = QLineEdit()
+        self._ed_audio.editingFinished.connect(
+            lambda: self._on_header_edited(self._audio_header_key, self._ed_audio.text())
+        )
+        hform.addRow("Audio:", self._ed_audio)
+
+        ed_voc = QLineEdit()
+        ed_voc.editingFinished.connect(lambda e=ed_voc: self._on_header_edited("#VOCALS", e.text()))
+        hform.addRow("Vocals:", ed_voc)
+        self._header_edits["#VOCALS"] = ed_voc
+
+        self.sp_bpm = QDoubleSpinBox()
+        self.sp_bpm.setRange(20.0, 600.0)
+        self.sp_bpm.setDecimals(2)
+        self.sp_bpm.editingFinished.connect(self._on_bpm_gap_edited)
+        hform.addRow("#BPM:", self.sp_bpm)
+
+        self.sp_gap = QDoubleSpinBox()
+        self.sp_gap.setRange(0.0, 600000.0)
+        self.sp_gap.setDecimals(0)
+        self.sp_gap.setSuffix(" ms")
+        self.sp_gap.editingFinished.connect(self._on_bpm_gap_edited)
+        hform.addRow("#GAP:", self.sp_gap)
+        v.addWidget(hdr_grp)
+
+        # Pipeline Options
+        pipe_grp = QGroupBox("Analysis Options")
+        pv = QVBoxLayout(pipe_grp)
+        pv.setSpacing(5)
+        self.chk_postproc = QCheckBox("Post-processing (Key + Context GRU)")
+        self.chk_postproc.setChecked(True)
+        self.chk_rmvpe_timing = QCheckBox("Timing correction for analysis (RMVPE)")
+        self.chk_rmvpe_timing.setChecked(True)
+        self.chk_sep_vocals = QCheckBox("Separate vocals && save as vocals.wav")
+        self.chk_sep_vocals.setChecked(True)
+        self.chk_fix_all = QCheckBox("Apply DRC fixes on export")
+        self.chk_fix_all.setChecked(False)
+        for c in (self.chk_postproc, self.chk_rmvpe_timing, self.chk_sep_vocals, self.chk_fix_all):
+            pv.addWidget(c)
+        v.addWidget(pipe_grp)
+
+        # Model Status
+        mdl_grp = QGroupBox("Models (Offline)")
+        mv = QVBoxLayout(mdl_grp)
+        mv.setSpacing(5)
+        for name, detail, ok in (
+            ("pitchnet + context_gru", "Bundled • 2.1 MB", True),
+            ("cuenet + reranker", "Bundled • 9.6 MB", True),
+            ("rmvpe.onnx", "Installed • 186 MB", True),
+            ("Vocal Separation", "Installed • 91 MB", True),
+            ("ctc_lyrics.onnx", "Installed • 189 MB", True),
+        ):
+            row = QHBoxLayout()
+            lbl = QLabel(f"{name}")
+            det = QLabel(detail)
+            det.setProperty("role", "muted")
+            dot = QLabel("✓" if ok else "!")
+            dot.setProperty("role", "badge-ok" if ok else "badge-warn")
+            row.addWidget(lbl)
+            row.addStretch(1)
+            row.addWidget(det)
+            row.addWidget(dot)
+            mv.addLayout(row)
+
+        btn_models = QPushButton("Manage models…")
+        btn_models.clicked.connect(self.manage_models_requested.emit)
+        mv.addWidget(btn_models)
+        v.addWidget(mdl_grp)
+        v.addStretch(1)
+
+        scroll.setWidget(inner)
+        self._song_tab = scroll
+        self.addTab(scroll, "Song")
+
+    # ---- Refresh methods ------------------------------------------------- #
+
+    def refresh(
+        self,
+        project: SongProject,
+        selected_note_id: Optional[int],
+        active_line: int,
+        issues: List[HygieneIssue],
+        *,
+        selected_note_ids: Optional[Sequence[int]] = None,
+        scroll_lyrics: bool = False,
+    ) -> None:
+        self._project = project
+        self._current_note_id = selected_note_id
+        self._current_line_idx = active_line
+        self._issues = issues
+        sel_ids = (
+            list(selected_note_ids)
+            if selected_note_ids is not None
+            else ([selected_note_id] if selected_note_id is not None else [])
+        )
+        self._updating = True
+        try:
+            self._refresh_note_section(project, selected_note_id, len(sel_ids))
+            self._refresh_line_section(project, active_line)
+            self._refresh_hygiene_section(issues)
+            self._refresh_song_section(project)
+            self.lyrics_panel.refresh(
+                project,
+                issues,
+                sel_ids,
+                scroll_to_selection=scroll_lyrics,
+            )
+        finally:
+            self._updating = False
+
+    def _refresh_note_section(
+        self, project: SongProject, note_id: Optional[int], selected_count: int = 1
+    ) -> None:
+        self._note_grp.setTitle(
+            f"Selected Note (1 of {selected_count} selected)"
+            if selected_count > 1
+            else "Selected Note"
+        )
+        note = project.note_by_id(note_id) if note_id is not None else None
+        enabled = note is not None
+        for w in (self.ed_text, self.cb_kind, self.sp_start, self.sp_dur, self.sp_pitch):
+            w.setEnabled(enabled)
+        if note is None:
+            self.ed_text.setText("")
+            self.lbl_pitch_name.setText("–")
+            self.lbl_rmvpe.setText("–")
+            self.btn_apply_rmvpe.setEnabled(False)
+            self.lbl_no_cands.setText("–")
+            self.lbl_no_cands.setVisible(True)
+            for slot, b in enumerate(self._cand_btns):
+                b.setVisible(False)
+                self._candidate_pitches[slot] = None
+            self.lbl_orig.setText("–")
+            self.btn_revert_orig.setEnabled(False)
+            return
+
+        self.ed_text.setText(note.text)
+        idx = self.cb_kind.findData(note.kind)
+        if idx >= 0:
+            self.cb_kind.setCurrentIndex(idx)
+        self.sp_start.setValue(note.start)
+        self.sp_dur.setValue(max(1, note.duration))
+        self.sp_pitch.setValue(note.pitch)
+        self.lbl_pitch_name.setText(f"{pitch_to_name(note.pitch)} ({note.pitch})")
+
+        if note.rmvpe_pitch is not None:
+            rmvpe_int = int(round(note.rmvpe_pitch))
+            diff = note.rmvpe_pitch - note.pitch
+            self.lbl_rmvpe.setText(f"{pitch_to_name(rmvpe_int)} ({note.rmvpe_pitch:+.1f} st, Δ {diff:+.1f})")
+            self.btn_apply_rmvpe.setEnabled(abs(diff) >= 0.45)
+        else:
+            self.lbl_rmvpe.setText("Not available")
+            self.btn_apply_rmvpe.setEnabled(False)
+
+        if note.has_pitch_candidates:
+            self.lbl_no_cands.setVisible(False)
+            top3 = note.pitch_candidates[:3]
+            for slot, b in enumerate(self._cand_btns):
+                if slot < len(top3):
+                    cand_p, prob = top3[slot]
+                    pct = int(round(prob * 100))
+                    self._candidate_pitches[slot] = cand_p
+                    b.blockSignals(True)
+                    b.setText(f"{pitch_to_name(cand_p)} {pct}%")
+                    b.setChecked(cand_p == note.pitch)
+                    b.setToolTip(
+                        f"Candidate #{slot + 1}: {pitch_to_name(cand_p)} (UltraStar {cand_p}) – "
+                        f"{pct}% probability (key {slot + 1})"
+                    )
+                    b.setVisible(True)
+                    b.blockSignals(False)
+                else:
+                    self._candidate_pitches[slot] = None
+                    b.setVisible(False)
+        else:
+            self.lbl_no_cands.setText("Not analyzed")
+            self.lbl_no_cands.setVisible(True)
+            for slot, b in enumerate(self._cand_btns):
+                self._candidate_pitches[slot] = None
+                b.setVisible(False)
+
+        if note.pitch_changed and note.original_pitch is not None:
+            self.lbl_orig.setText(f"{pitch_to_name(note.original_pitch)} ({note.original_pitch}) → {pitch_to_name(note.pitch)}")
+            self.btn_revert_orig.setEnabled(True)
+        else:
+            self.lbl_orig.setText("Unchanged")
+            self.btn_revert_orig.setEnabled(False)
+
+    def _refresh_line_section(self, project: SongProject, line_idx: int) -> None:
+        if not (0 <= line_idx < len(project.lines)):
+            return
+        line = project.lines[line_idx]
+        if line.risk is None:
+            self.lbl_line_conf.setText("Not analyzed")
+            self.lbl_line_conf.setProperty("role", "muted")
+        elif line.risk >= 0.35:
+            self.lbl_line_conf.setText(f"Uncertain ({int(line.risk * 100)}% risk)")
+            self.lbl_line_conf.setProperty("role", "badge-warn")
+        else:
+            self.lbl_line_conf.setText(f"Confident ({int((1 - line.risk) * 100)}%)")
+            self.lbl_line_conf.setProperty("role", "badge-ok")
+        self.lbl_line_conf.style().unpolish(self.lbl_line_conf)
+        self.lbl_line_conf.style().polish(self.lbl_line_conf)
+
+        default_hint = (
+            "No timing/pitch analysis available yet"
+            if line.risk is None
+            else "No issues"
+        )
+        self.lbl_line_note.setText(line.status_note or default_hint)
+        self.sp_break.setEnabled(line.index > 0)
+        self.sp_break.setValue(line.break_beat if line.break_beat is not None else 0)
+
+        if line.anchor_ms is not None:
+            self.ed_anchor.setText(format_time(line.anchor_ms))
+        else:
+            b0, _ = project.line_beat_range(line.index)
+            self.ed_anchor.setText("")
+            self.ed_anchor.setPlaceholderText(f"Current: {format_time(project.beat_to_ms(b0))}")
+
+    def _refresh_hygiene_section(self, issues: List[HygieneIssue]) -> None:
+        errs = [i for i in issues if i.severity == "error"]
+        styles = [i for i in issues if i.severity == "style"]
+        fixable = [i for i in issues if i.fixable]
+
+        self.lbl_err_badge.setText(f"{len(errs)} Error" if len(errs) == 1 else f"{len(errs)} Errors")
+        self.lbl_style_badge.setText(f"{len(styles)} Style hint" if len(styles) == 1 else f"{len(styles)} Style hints")
+        self.btn_autofix.setEnabled(bool(fixable))
+        self.btn_autofix.setText(
+            f"Fix all {len(fixable)} fixable issues" if fixable else "No auto-fixes needed"
+        )
+        hygiene_idx = self.indexOf(self._hygiene_tab)
+        if hygiene_idx >= 0:
+            self.setTabText(hygiene_idx, f"DRC ({len(issues)})" if issues else "DRC ✓")
+
+        self.issue_list.clear()
+        if not issues:
+            ok = QListWidgetItem("✓ No structure or style issues found.")
+            ok.setForeground(QColor("#86efac"))
+            self.issue_list.addItem(ok)
+            return
+
+        for idx, issue in enumerate(issues):
+            prefix = "● ERROR" if issue.severity == "error" else "▲ STYLE"
+            if issue.fixable:
+                fix_tag = f"  [Auto-Fix: {issue.fix_category}]" if issue.fix_category else "  [Auto-Fix]"
+            else:
+                fix_tag = ""
+            item = QListWidgetItem(f"{prefix}{fix_tag}\n{issue.message}")
+            item.setData(Qt.ItemDataRole.UserRole, idx)
+            item.setForeground(QColor("#fca5a5" if issue.severity == "error" else "#fde68a"))
+            self.issue_list.addItem(item)
+
+    def _refresh_song_section(self, project: SongProject) -> None:
+        for key, ed in self._header_edits.items():
+            ed.setText(project.headers.get(key, ""))
+            ed.setCursorPosition(0)
+        if project.version_major >= 2 or "#AUDIO" in project.headers:
+            self._audio_header_key = "#AUDIO"
+        else:
+            self._audio_header_key = "#MP3"
+        self._ed_audio.setText(project.headers.get(self._audio_header_key, ""))
+        self._ed_audio.setCursorPosition(0)
+        self.sp_bpm.setValue(project.bpm)
+        self.sp_gap.setValue(project.gap_ms)
+
+    # ---- Signal handlers ------------------------------------------------- #
+
+    def _commit_note_fields(self) -> None:
+        if self._updating or self._project is None or self._current_note_id is None:
+            return
+        note = self._project.note_by_id(self._current_note_id)
+        if note is None:
+            return
+        old_state = (note.start, note.duration, note.pitch, note.kind, note.text)
+        new_state = (
+            self.sp_start.value(),
+            self.sp_dur.value(),
+            self.sp_pitch.value(),
+            str(self.cb_kind.currentData()),
+            self.ed_text.text(),
+        )
+        if new_state != old_state:
+            self.note_property_changed.emit(note.id, old_state, new_state, "Edit note in Inspector")
+
+    def _on_candidate_slot_clicked(self, slot: int) -> None:
+        if self._updating or self._current_note_id is None:
+            return
+        cand_pitch = self._candidate_pitches[slot]
+        if cand_pitch is not None:
+            self.apply_candidate_pitch.emit(self._current_note_id, cand_pitch)
+
+    def _on_break_edited(self) -> None:
+        if self._updating:
+            return
+        self.linebreak_changed.emit(self._current_line_idx, self.sp_break.value())
+
+    def _on_retime_clicked(self) -> None:
+        if self._project is None:
+            return
+        raw = self.ed_anchor.text().strip().lstrip("@")
+        ms: Optional[float] = None
+        if raw:
+            try:
+                if ":" in raw:
+                    m, s = raw.split(":", 1)
+                    ms = (int(m) * 60 + float(s.replace(",", "."))) * 1000.0
+                else:
+                    ms = float(raw.replace(",", ".")) * 1000.0
+            except ValueError:
+                ms = None
+        if ms is None:
+            b0, _ = self._project.line_beat_range(self._current_line_idx)
+            ms = self._project.beat_to_ms(b0)
+        self.retime_with_anchor.emit(self._current_line_idx, ms)
+
+    def _on_issue_item_clicked(self, item: QListWidgetItem) -> None:
+        idx = item.data(Qt.ItemDataRole.UserRole)
+        if idx is None or not (0 <= idx < len(self._issues)):
+            return
+        issue = self._issues[idx]
+        self.issue_clicked.emit(issue.line_index, issue.note_id)
+
+    def _on_header_edited(self, key: str, value: str) -> None:
+        if self._updating:
+            return
+        self.header_changed.emit(key, value)
+
+    def _on_bpm_gap_edited(self) -> None:
+        if self._updating:
+            return
+        self.bpm_gap_changed.emit(self.sp_bpm.value(), self.sp_gap.value())
+
+
+# --------------------------------------------------------------------------- #
+# Bottom Transport, Playback Mix, Zoom & Job Progress Bar
+# --------------------------------------------------------------------------- #
+
+def _make_metronome_icon(color_hex: str, tilt: float = 1.0) -> QIcon:
+    """Draw a crisp 14x14 monochrome vector metronome icon (trapezoid body + pendulum)."""
+    pm = QPixmap(14, 14)
+    pm.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    col = QColor(color_hex)
+    p.setPen(QPen(col, 1.3, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    # Metronome body (trapezoid)
+    body = QPolygonF([QPointF(2.5, 12.2), QPointF(11.5, 12.2), QPointF(8.9, 2.0), QPointF(5.1, 2.0)])
+    p.drawPolygon(body)
+    # Base tick line
+    p.drawLine(QPointF(3.8, 9.8), QPointF(10.2, 9.8))
+    # Pendulum arm (tilts right or left on beat pulse)
+    tip_x = 7.0 + 4.0 * tilt
+    p.drawLine(QPointF(7.0, 10.6), QPointF(tip_x, 3.0))
+    # Pendulum weight
+    wx = 7.0 + 2.4 * tilt
+    p.setBrush(col)
+    p.drawEllipse(QPointF(wx, 5.8), 1.3, 1.3)
+    p.end()
+    return QIcon(pm)
+
+
+class TransportBar(QFrame):
+    """Yass-style playback bar with Audio mix, MIDI & Metronome toggles, zoom, and job progress."""
+
+    play_toggle_requested = Signal()
+    stop_requested = Signal()
+    rewind_line_requested = Signal()
+    play_before_requested = Signal()
+    play_page_requested = Signal()
+    play_after_requested = Signal()
+    audio_source_changed = Signal(str)
+    midi_toggled = Signal(bool)
+    metronome_toggled = Signal(bool)
+    speed_changed = Signal(float)
+    hzoom_changed = Signal(int)
+    vzoom_changed = Signal(int)
+    fit_line_requested = Signal()
+    cancel_job_requested = Signal()
+
+    def __init__(self, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self.setProperty("role", "transport")
+        self.setFixedHeight(50)
+
+        h = QHBoxLayout(self)
+        h.setContentsMargins(10, 6, 10, 6)
+        h.setSpacing(6)
+
+        # Playback controls (Yass shortcuts B / Space / P / N)
+        self.btn_rewind = QPushButton("⏮")
+        self.btn_rewind.setToolTip("Jump to line start")
+        self.btn_rewind.setFixedWidth(32)
+        self.btn_rewind.clicked.connect(self.rewind_line_requested.emit)
+
+        self.btn_before = QPushButton("B")
+        self.btn_before.setToolTip("Play before selection (B; Shift+B: MIDI; Ctrl+B: Audio + MIDI)")
+        self.btn_before.setFixedWidth(30)
+        self.btn_before.clicked.connect(self.play_before_requested.emit)
+
+        self.btn_play = QPushButton("▶  Play")
+        self.btn_play.setProperty("role", "primary")
+        self.btn_play.setToolTip("Play / Pause from playhead (Space plays selection; Shift+Space: MIDI; Ctrl+Space: Audio + MIDI)")
+        self.btn_play.setMinimumWidth(82)
+        self.btn_play.clicked.connect(self.play_toggle_requested.emit)
+
+        self.btn_page = QPushButton("P")
+        self.btn_page.setToolTip("Play entire line (P; Shift+P: MIDI; Ctrl+P: Audio + MIDI)")
+        self.btn_page.setFixedWidth(30)
+        self.btn_page.clicked.connect(self.play_page_requested.emit)
+
+        self.btn_after = QPushButton("N")
+        self.btn_after.setToolTip("Play after selection (N; Shift+N: MIDI; Ctrl+N: Audio + MIDI)")
+        self.btn_after.setFixedWidth(30)
+        self.btn_after.clicked.connect(self.play_after_requested.emit)
+
+        self.btn_stop = QPushButton("⏹")
+        self.btn_stop.setToolTip("Stop")
+        self.btn_stop.setFixedWidth(32)
+        self.btn_stop.clicked.connect(self.stop_requested.emit)
+
+        for b in (self.btn_rewind, self.btn_before, self.btn_play, self.btn_page, self.btn_after, self.btn_stop):
+            h.addWidget(b)
+
+        # Time & beat readout
+        self.clock_lbl = QLabel("0:01.80 / 0:48.00   •   Beat 0")
+        self.clock_lbl.setStyleSheet(
+            f"font-family: 'JetBrains Mono', 'Cascadia Mono', monospace; "
+            f"color: {COLORS['text_primary']}; padding: 0 8px;"
+        )
+        h.addWidget(self.clock_lbl)
+
+        h.addWidget(self._vsep())
+
+        # Audio source XOR segmented buttons (Mix / Vocals / Mute), MIDI & Metronome toggles
+        h.addWidget(QLabel("Audio:"))
+        self._audio_source: str = "vocals"
+        self._audio_group = QButtonGroup(self)
+        self._audio_group.setExclusive(True)
+        self._audio_buttons: Dict[str, QPushButton] = {}
+
+        audio_seg = QWidget()
+        al = QHBoxLayout(audio_seg)
+        al.setContentsMargins(0, 0, 0, 0)
+        al.setSpacing(0)
+        for idx, (src_key, label, tip) in enumerate((
+            ("mix", "Mix", "Play full song mix audio"),
+            ("vocals", "Vocals", "Play isolated vocals track"),
+            ("mute", "Mute", "Mute audio track (MIDI / Metronome only)"),
+        )):
+            btn = QPushButton(label)
+            btn.setCheckable(True)
+            btn.setChecked(src_key == self._audio_source)
+            btn.setToolTip(tip)
+            if idx == 0:
+                radii = "border-top-left-radius: 5px; border-bottom-left-radius: 5px; border-top-right-radius: 0; border-bottom-right-radius: 0;"
+                extra_border = ""
+            elif idx == 1:
+                radii = "border-radius: 0;"
+                extra_border = "margin-left: -1px;"
+            else:
+                radii = "border-top-left-radius: 0; border-bottom-left-radius: 0; border-top-right-radius: 5px; border-bottom-right-radius: 5px;"
+                extra_border = "margin-left: -1px;"
+            checked_qss = (
+                "background-color: #3f1d24; border-color: #ef4444; color: #fecaca;"
+                if src_key == "mute"
+                else f"background-color: {COLORS['accent_soft']}; border-color: {COLORS['accent']}; color: #ffffff;"
+            )
+            btn.setStyleSheet(
+                f"QPushButton {{ padding: 4px 8px; {radii} {extra_border} }}"
+                f"QPushButton:checked {{ {checked_qss} }}"
+            )
+            btn.clicked.connect(lambda checked=False, k=src_key: self._on_audio_btn_clicked(k))
+            self._audio_group.addButton(btn)
+            al.addWidget(btn)
+            self._audio_buttons[src_key] = btn
+        h.addWidget(audio_seg)
+
+        self.btn_midi = QPushButton("♪ MIDI")
+        self.btn_midi.setCheckable(True)
+        self.btn_midi.setChecked(False)
+        self.btn_midi.setToolTip("Toggle MIDI reference note playback (I)")
+        self.btn_midi.toggled.connect(self.midi_toggled.emit)
+        h.addWidget(self.btn_midi)
+
+        self._metro_icon_idle = _make_metronome_icon(COLORS["text_primary"], tilt=1.0)
+        self._metro_icon_left = _make_metronome_icon("#ffffff", tilt=-1.0)
+        self._metro_icon_right = _make_metronome_icon("#ffffff", tilt=1.0)
+        self._metro_icon_downbeat = _make_metronome_icon(COLORS["warning"], tilt=1.0)
+        self._metro_side = 1
+        self._metro_reset_timer = QTimer(self)
+        self._metro_reset_timer.setSingleShot(True)
+        self._metro_reset_timer.setInterval(95)
+        self._metro_reset_timer.timeout.connect(self._reset_metronome_icon)
+
+        self.btn_metronome = QPushButton("Metronome")
+        self.btn_metronome.setIcon(self._metro_icon_idle)
+        self.btn_metronome.setIconSize(QSize(14, 14))
+        self.btn_metronome.setCheckable(True)
+        self.btn_metronome.setChecked(False)
+        self.btn_metronome.setToolTip("Toggle beat metronome click during playback (K)")
+        self.btn_metronome.toggled.connect(self.metronome_toggled.emit)
+        h.addWidget(self.btn_metronome)
+
+        self.cb_speed = QComboBox()
+        for rate in (0.5, 0.75, 1.0, 1.25):
+            self.cb_speed.addItem(f"{rate:g}×", rate)
+        self.cb_speed.setCurrentIndex(2)
+        self.cb_speed.currentIndexChanged.connect(
+            lambda: self.speed_changed.emit(float(self.cb_speed.currentData()))
+        )
+        h.addWidget(self.cb_speed)
+
+        h.addWidget(self._vsep())
+
+        # Zoom controls
+        h.addWidget(QLabel("Zoom:"))
+        self.sl_hzoom = QSlider(Qt.Orientation.Horizontal)
+        self.sl_hzoom.setRange(1, 50)
+        self.sl_hzoom.setValue(14)
+        self.sl_hzoom.setFixedWidth(64)
+        self.sl_hzoom.setToolTip("Horizontal zoom (Ctrl + Wheel)")
+        self.sl_hzoom.valueChanged.connect(self.hzoom_changed.emit)
+        h.addWidget(self.sl_hzoom)
+
+        self.sl_vzoom = QSlider(Qt.Orientation.Horizontal)
+        self.sl_vzoom.setRange(8, 40)
+        self.sl_vzoom.setValue(22)
+        self.sl_vzoom.setFixedWidth(48)
+        self.sl_vzoom.setToolTip("Vertical zoom (Ctrl + Shift + Wheel)")
+        self.sl_vzoom.valueChanged.connect(self.vzoom_changed.emit)
+        h.addWidget(self.sl_vzoom)
+
+        self.btn_fit = QPushButton("Fit line")
+        self.btn_fit.setProperty("role", "pill")
+        self.btn_fit.clicked.connect(self.fit_line_requested.emit)
+        h.addWidget(self.btn_fit)
+
+        h.addStretch(1)
+
+        # Inline job progress (shown during simulated pitch/timing/download jobs)
+        self.job_box = QWidget()
+        jl = QHBoxLayout(self.job_box)
+        jl.setContentsMargins(0, 0, 0, 0)
+        jl.setSpacing(6)
+        self.job_lbl = QLabel("")
+        self.job_lbl.setProperty("role", "muted")
+        self.job_lbl.setMinimumWidth(110)
+        self.job_bar = QProgressBar()
+        self.job_bar.setFixedWidth(88)
+        self.btn_cancel_job = QPushButton("Stop")
+        self.btn_cancel_job.setProperty("role", "pill")
+        self.btn_cancel_job.clicked.connect(self.cancel_job_requested.emit)
+        jl.addWidget(self.job_lbl)
+        jl.addWidget(self.job_bar)
+        jl.addWidget(self.btn_cancel_job)
+        self.job_box.setVisible(False)
+        h.addWidget(self.job_box)
+
+        self.status_lbl = QLabel("Ready  •  Demo song loaded")
+        self.status_lbl.setProperty("role", "muted")
+        h.addWidget(self.status_lbl)
+
+    @staticmethod
+    def _vsep() -> QFrame:
+        line = QFrame()
+        line.setFrameShape(QFrame.Shape.VLine)
+        line.setStyleSheet(f"color: {COLORS['border']};")
+        return line
+
+    def set_playing(self, playing: bool) -> None:
+        self.btn_play.setText("⏸  Pause" if playing else "▶  Play")
+        if not playing:
+            self._metro_reset_timer.stop()
+            self._reset_metronome_icon()
+
+    def _on_audio_btn_clicked(self, src_key: str) -> None:
+        if src_key == self._audio_source:
+            return
+        self._audio_source = src_key
+        self.audio_source_changed.emit(src_key)
+
+    def set_audio_source(self, src_key: str) -> None:
+        if src_key not in self._audio_buttons:
+            return
+        self._audio_source = src_key
+        btn = self._audio_buttons[src_key]
+        btn.blockSignals(True)
+        btn.setChecked(True)
+        btn.blockSignals(False)
+
+    def set_midi_enabled(self, enabled: bool) -> None:
+        self.btn_midi.blockSignals(True)
+        self.btn_midi.setChecked(enabled)
+        self.btn_midi.blockSignals(False)
+
+    def set_metronome_enabled(self, enabled: bool) -> None:
+        self.btn_metronome.blockSignals(True)
+        self.btn_metronome.setChecked(enabled)
+        self.btn_metronome.blockSignals(False)
+        if not enabled:
+            self._metro_reset_timer.stop()
+            self._reset_metronome_icon()
+
+    def pulse_metronome_beat(self, downbeat: bool = False) -> None:
+        self._metro_side = -self._metro_side
+        if downbeat:
+            self.btn_metronome.setIcon(self._metro_icon_downbeat)
+        else:
+            self.btn_metronome.setIcon(
+                self._metro_icon_left if self._metro_side < 0 else self._metro_icon_right
+            )
+        self._metro_reset_timer.start()
+
+    def _reset_metronome_icon(self) -> None:
+        self.btn_metronome.setIcon(self._metro_icon_idle)
+
+    def set_clock(self, ms: float, total_ms: float, beat: float) -> None:
+        self.clock_lbl.setText(f"{format_time(ms)} / {format_time(total_ms)}   •   Beat {int(round(beat))}")
+
+    def set_zoom_values(self, px_per_beat: float, px_per_semi: float) -> None:
+        self.sl_hzoom.blockSignals(True)
+        self.sl_vzoom.blockSignals(True)
+        self.sl_hzoom.setValue(int(round(px_per_beat)))
+        self.sl_vzoom.setValue(int(round(px_per_semi)))
+        self.sl_hzoom.blockSignals(False)
+        self.sl_vzoom.blockSignals(False)
+
+    def show_job(self, text: str, percent: int) -> None:
+        self.status_lbl.setVisible(False)
+        self.job_box.setVisible(True)
+        self.job_lbl.setText(text)
+        self.job_bar.setValue(percent)
+
+    def hide_job(self, status_text: str) -> None:
+        self.job_box.setVisible(False)
+        self.status_lbl.setVisible(True)
+        self.status_lbl.setText(status_text)
