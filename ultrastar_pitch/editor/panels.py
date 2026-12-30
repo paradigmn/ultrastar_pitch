@@ -1297,6 +1297,22 @@ class TransportBar(QFrame):
         btn.setChecked(True)
         btn.blockSignals(False)
 
+    def set_audio_availability(self, has_mix: bool, has_vocals: bool) -> None:
+        mix_btn = self._audio_buttons["mix"]
+        voc_btn = self._audio_buttons["vocals"]
+        mix_btn.setEnabled(has_mix)
+        mix_btn.setToolTip(
+            "Play full song mix audio"
+            if has_mix
+            else "No mix audio file found (#MP3 / #AUDIO)"
+        )
+        voc_btn.setEnabled(has_vocals)
+        voc_btn.setToolTip(
+            "Play isolated vocals track"
+            if has_vocals
+            else "No vocals track found (#VOCALS / vocals.wav) – enable vocal separation or run 'From Lyrics…'"
+        )
+
     def set_midi_enabled(self, enabled: bool) -> None:
         self.btn_midi.blockSignals(True)
         self.btn_midi.setChecked(enabled)

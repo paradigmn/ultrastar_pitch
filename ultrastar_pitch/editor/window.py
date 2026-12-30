@@ -644,6 +644,7 @@ class SongEditorWindow(QMainWindow):
             scroll_lyrics=not self._syncing_from_lyrics,
         )
         self._update_clock(self.roll.playhead_ms)
+        self._sync_audio_availability()
         self._sync_overlays()
         self.audio.sync_project(self.project)
         self.roll.update()
@@ -1148,10 +1149,117 @@ class SongEditorWindow(QMainWindow):
     # Navigation, View Modes & Overlays
     # ----------------------------------------------------------------------- #
 
+    def _audio_availability(self) -> Tuple[bool, bool]:
+        """Return (has_mix, has_vocals) based on real audio files/buffers (True for built-in Demo)."""
+        is_demo = (
+            self.project.file_path is None
+            and self.project.analysis.audio_mix_path is None
+            and self.project.analysis.audio_vocals_path is None
+            and bool(self.project.analysis.waveform_vocals)
+        )
+        has_mix = (
+            is_demo
+            or (self._mix_16k is not None)
+            or self.audio.mixer.has_track("mix")
+            or bool(
+                self.project.analysis.audio_mix_path
+                and os.path.isfile(self.project.analysis.audio_mix_path)
+            )
+        )
+        has_vocals = (
+            is_demo
+            or (self._vocals_16k is not None)
+            or self.audio.mixer.has_track("vocals")
+            or bool(
+                self.project.analysis.audio_vocals_path
+                and os.path.isfile(self.project.analysis.audio_vocals_path)
+            )
+        )
+        return has_mix, has_vocals
+
+    def _background_availability(self) -> dict[str, bool]:
+        has_mix, has_vocals = self._audio_availability()
+        return {
+            "none": True,
+            "waveform": has_mix or has_vocals,
+            "spectrum_mix": has_mix,
+            "spectrum_vocals": has_vocals,
+        }
+
+    def _sync_audio_availability(self) -> None:
+        """Enable/disable Waveform, Spectrum, Vocal Spectrum, and Audio Mix/Vocals controls from real tracks."""
+        has_mix, has_vocals = self._audio_availability()
+        bg_avail = {
+            "waveform": has_mix or has_vocals,
+            "spectrum_mix": has_mix,
+            "spectrum_vocals": has_vocals,
+        }
+        bg_tips = {
+            "waveform": (
+                "Waveform background (W to cycle)",
+                "Waveform background not available – no audio file loaded",
+            ),
+            "spectrum_mix": (
+                "Log-frequency spectrogram of mix (MIDI C2–C7, Magma, key W)",
+                "Mix spectrum not available – no audio file (#MP3 / #AUDIO) found",
+            ),
+            "spectrum_vocals": (
+                "Log-frequency spectrogram of vocals (MIDI C2–C7, Magma, key W)",
+                "Vocal spectrum not available – no #VOCALS / vocals.wav found (enable vocal separation or run 'From Lyrics…')",
+            ),
+        }
+
+        curr_bg = self.roll.background_mode
+        if curr_bg != "none" and not bg_avail.get(curr_bg, False):
+            fallback = "spectrum_mix" if (curr_bg == "spectrum_vocals" and has_mix) else "none"
+            self.roll.set_background_mode(fallback)
+            curr_bg = fallback
+
+        for mode, is_avail in bg_avail.items():
+            tip = bg_tips[mode][0] if is_avail else bg_tips[mode][1]
+            btn = self._bg_buttons[mode]
+            btn.blockSignals(True)
+            btn.setEnabled(is_avail)
+            btn.setChecked(curr_bg == mode)
+            btn.setToolTip(tip)
+            btn.blockSignals(False)
+            act = self._bg_actions[mode]
+            act.blockSignals(True)
+            act.setEnabled(is_avail)
+            act.setChecked(curr_bg == mode)
+            act.blockSignals(False)
+        self._bg_actions["none"].blockSignals(True)
+        self._bg_actions["none"].setChecked(curr_bg == "none")
+        self._bg_actions["none"].blockSignals(False)
+
+        self.transport.set_audio_availability(has_mix, has_vocals)
+        cur_src = self.transport._audio_source
+        if cur_src == "vocals" and not has_vocals:
+            target = "mix" if has_mix else "mute"
+            self.transport.set_audio_source(target)
+            self.audio.set_audio_source(target)
+            if target != "mute":
+                self.roll.waveform_source = target
+        elif cur_src == "mix" and not has_mix:
+            target = "vocals" if has_vocals else "mute"
+            self.transport.set_audio_source(target)
+            self.audio.set_audio_source(target)
+            if target != "mute":
+                self.roll.waveform_source = target
+
     def _on_bg_button_clicked(self, mode: str, checked: bool) -> None:
         self._set_background_mode(mode if checked else "none")
 
     def _set_background_mode(self, mode: str) -> None:
+        if mode != "none" and not self._background_availability().get(mode, False):
+            self._sync_audio_availability()
+            if mode == "spectrum_vocals":
+                self.transport.hide_job(
+                    "Vocal Spectrum not available – no #VOCALS / vocals.wav found"
+                )
+            else:
+                self.transport.hide_job("Audio background not available – no local audio file found")
+            return
         if mode in ("spectrum_mix", "spectrum_vocals"):
             self.transport.hide_job("Computing log-frequency spectrogram (16 kHz, MIDI C2–C7)…")
             QApplication.processEvents()
@@ -1177,9 +1285,13 @@ class SongEditorWindow(QMainWindow):
             self.transport.hide_job("Background: Off")
 
     def _cycle_background_mode(self) -> None:
-        order = ("none", "waveform", "spectrum_mix", "spectrum_vocals")
+        avail = self._background_availability()
+        order = [m for m in ("none", "waveform", "spectrum_mix", "spectrum_vocals") if avail.get(m, False)]
+        if len(order) <= 1:
+            self.transport.hide_job("No audio file loaded for Waveform / Spectrum background")
+            return
         curr = self.roll.background_mode
-        nxt = order[(order.index(curr) + 1) % len(order)] if curr in order else "waveform"
+        nxt = order[(order.index(curr) + 1) % len(order)] if curr in order else order[1]
         self._set_background_mode(nxt)
 
     def _set_spectrum_short_window(self, enabled: bool) -> None:
@@ -1352,15 +1464,7 @@ class SongEditorWindow(QMainWindow):
         self.roll.set_decoded_audio_16k(self._mix_16k, self._vocals_16k)
         has_mix = mix_44k is not None
         has_voc = vocals_44k is not None or self.audio.mixer.has_track("vocals")
-        # If Vocals is selected but only Mix exists, switch cleanly to Mix so playback is immediately audible
-        if has_mix and not has_voc and self.transport._audio_source == "vocals":
-            self.transport.set_audio_source("mix")
-            self.audio.set_audio_source("mix")
-            self.roll.waveform_source = "mix"
-        elif has_voc and not has_mix and self.transport._audio_source == "mix":
-            self.transport.set_audio_source("vocals")
-            self.audio.set_audio_source("vocals")
-            self.roll.waveform_source = "vocals"
+        self._sync_audio_availability()
         self._update_clock(self.roll.playhead_ms)
         if not self._is_pipeline_running():
             if has_mix and has_voc:

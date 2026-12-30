@@ -590,9 +590,17 @@ def test_audio_decode_and_window_auto_selects_available_track(qapp, tmp_path):
         qapp.processEvents()
         assert win.audio.mixer.has_track("mix")
         assert not win.audio.mixer.has_track("vocals")
-        # Auto-switched from Vocals -> Mix since only Mix exists
+        # Auto-switched from Vocals -> Mix since only Mix exists; Vocal Spectrum & Vocals button disabled
         assert win.transport._audio_source == "mix"
         assert win.roll._spectrum_cache.is_real_audio("mix")
+        assert win._bg_buttons["spectrum_mix"].isEnabled()
+        assert not win._bg_buttons["spectrum_vocals"].isEnabled()
+        assert not win._bg_actions["spectrum_vocals"].isEnabled()
+        assert not win.transport._audio_buttons["vocals"].isEnabled()
+        # Cycling background via W skips unavailable Vocal Spectrum cleanly
+        for expected in ("waveform", "spectrum_mix", "none"):
+            win._cycle_background_mode()
+            assert win.roll.background_mode == expected
     finally:
         win.project.modified = False
         win.close()
@@ -1097,6 +1105,8 @@ def test_timing_retime_and_analysis_cache_hydration(qapp, tmp_path, monkeypatch)
         assert len(win2.project.analysis.onsets) >= 2
         assert win2.project.notes[0].rmvpe_pitch is not None
         assert win2.audio.mixer.has_track("vocals")
+        assert win2._bg_buttons["spectrum_vocals"].isEnabled()
+        assert win2.transport._audio_buttons["vocals"].isEnabled()
         assert win2._overlay_buttons["show_rmvpe"].isEnabled() and win2._overlay_buttons["show_rmvpe"].isChecked()
         assert win2._overlay_buttons["show_onsets"].isEnabled() and win2._overlay_buttons["show_onsets"].isChecked()
     finally:
