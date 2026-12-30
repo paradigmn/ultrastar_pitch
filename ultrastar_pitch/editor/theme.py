@@ -128,7 +128,7 @@ QPushButton:checked, QToolButton:checked {{
 }}
 QPushButton:disabled, QToolButton:disabled {{
     color: {COLORS["text_muted"]};
-    background-color: {COLORS["bg_panel"]};
+    background-color: {COLORS["bg_base"]};
     border-color: {COLORS["border"]};
 }}
 

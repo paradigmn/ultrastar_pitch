@@ -97,9 +97,14 @@ def test_editor_defaults_and_controls(demo_window, qapp):
     assert not win._overlay_buttons["show_pitch_candidates"].isChecked()
     assert win.roll.show_rmvpe and win._overlay_buttons["show_rmvpe"].isChecked()
 
-    # Right inspector tabs include DRC (not Hygiene)
+    # Right inspector has 5 clean tabs (Note | Lyrics | AI | DRC | Song) and AI & Timing jumps to AI tab
     drc_idx = win.inspector.indexOf(win.inspector._hygiene_tab)
     assert win.inspector.tabText(drc_idx).startswith("DRC (")
+    ai_idx = win.inspector.indexOf(win.inspector._ai_tab)
+    assert win.inspector.tabText(ai_idx) == "AI"
+    win.btn_ai_tab.click()
+    assert win.inspector.currentWidget() is win.inspector._ai_tab
+    win.inspector.show_note_tab()
 
     # Audio XOR buttons: Mix / Vocals / Mute
     btns = win.transport._audio_buttons
@@ -1048,15 +1053,24 @@ def test_timing_retime_and_analysis_cache_hydration(qapp, tmp_path, monkeypatch)
         assert len(win.project.analysis.onsets) >= 2
         assert all(1 <= len(n.pitch_candidates) <= 3 for n in win.project.notes)
         assert all(all(p >= 0.01 for _, p in n.pitch_candidates[1:]) for n in win.project.notes)
+        # Separated vocals.wav + sidecar are saved directly in the song folder by default
+        assert (tmp_path / "vocals.wav").is_file()
+        assert (tmp_path / "vocals.wav.json").is_file()
+        assert win.project.analysis.audio_vocals_path == str(tmp_path / "vocals.wav")
+        probe = ProjectParser()
+        probe.load_note_file(str(txt_path))
+        assert probe.find_vocals_file() == str(tmp_path / "vocals.wav")
 
-        # Wait for fallback 16 kHz vocals -> 44.1 kHz playback track
+        # Wait for vocals track to become playable
         deadline = time.monotonic() + 5.0
         while not win.audio.mixer.has_track("vocals") and time.monotonic() < deadline:
             qapp.processEvents()
             time.sleep(0.02)
         assert win.audio.mixer.has_track("vocals")
 
-        # 2. Cached retime with @Anchor updates GAP & anchor and reverts cleanly via Ctrl+Z
+        # 2. Cached retime with @Anchor preserves Original Diff, updates GAP/anchor, and reverts via Ctrl+Z
+        orig_diff_pitch = win.project.notes[0].pitch + 2
+        win.project.notes[0].original_pitch = orig_diff_pitch
         old_gap = win.project.gap_ms
         win._run_cached_retime(1, 2500.0)
         deadline = time.monotonic() + 10.0
@@ -1067,6 +1081,11 @@ def test_timing_retime_and_analysis_cache_hydration(qapp, tmp_path, monkeypatch)
         assert win.project.gap_ms == pytest.approx(120.0)
         assert win.project.lines[1].anchor_ms == pytest.approx(2500.0)
         assert not win.project.lines[1].is_uncertain
+        # Original Diff survives Retime with Anchor (button stays enabled & checked!)
+        assert win.project.notes[0].original_pitch == orig_diff_pitch
+        assert win.project.notes[0].pitch_changed
+        assert win._overlay_buttons["show_original_ghosts"].isEnabled()
+        assert win._overlay_buttons["show_original_ghosts"].isChecked()
 
         win.undo_stack.undo()
         assert win.project.gap_ms == pytest.approx(old_gap)
@@ -1075,6 +1094,12 @@ def test_timing_retime_and_analysis_cache_hydration(qapp, tmp_path, monkeypatch)
         win.project.modified = False
         win.close()
         qapp.processEvents()
+
+    # Remove vocals.wav before Part 3 so Part 3 still verifies hydrating vocals from analysis_cache
+    for fname in ("vocals.wav", "vocals.wav.json"):
+        p = tmp_path / fname
+        if p.exists():
+            p.unlink()
 
     # 3. Background analysis_cache hydration when reopening an existing .txt file
     cache_root = tmp_path / "cache"

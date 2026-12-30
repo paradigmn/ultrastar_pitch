@@ -37,7 +37,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .. import model_download
+from .. import model_download, onnx_providers, webgpu
 from .. import rmvpe as rmvpe_mod
 from ..line_confidence import RISK_LIMIT
 from ..timing_pipeline import default_ctc_path
@@ -404,21 +404,27 @@ class InspectorPanel(QTabWidget):
     apply_candidate_pitch = Signal(int, int)                # note_id, target_pitch
     revert_note_pitch = Signal(int)
     retime_with_anchor = Signal(int, float)                 # line_index, anchor_ms
+    set_anchor_at_playhead_requested = Signal()
     clear_line_anchor = Signal(int)
     linebreak_changed = Signal(int, int)                    # line_index, new_break_beat
     issue_clicked = Signal(object, object)                  # Optional[int] line_idx, Optional[int] note_id
     autofix_requested = Signal()
     header_changed = Signal(str, str)                       # key, value
     bpm_gap_changed = Signal(float, float)
+    detect_pitches_requested = Signal()
+    create_from_lyrics_requested = Signal()
+    batch_folder_requested = Signal()
+    accept_new_requested = Signal()
     manage_models_requested = Signal()
     graphics_card_requested = Signal()
+    options_changed = Signal()
     lyrics_selection_changed = Signal(object, str, bool)    # note_ids, granularity, auto_zoom
     play_selection_requested = Signal()
 
     def __init__(self, parent: Optional[QWidget] = None):
         super().__init__(parent)
-        self.setMinimumWidth(300)
-        self.setMaximumWidth(440)
+        self.setMinimumWidth(310)
+        self.setMaximumWidth(450)
         self.tabBar().setUsesScrollButtons(False)
 
         self._project: Optional[SongProject] = None
@@ -430,6 +436,7 @@ class InspectorPanel(QTabWidget):
 
         self._build_note_tab()
         self._build_lyrics_tab()
+        self._build_ai_tab()
         self._build_hygiene_tab()
         self._build_song_tab()
 
@@ -438,6 +445,9 @@ class InspectorPanel(QTabWidget):
 
     def show_lyrics_tab(self) -> None:
         self.setCurrentWidget(self.lyrics_panel)
+
+    def show_ai_tab(self) -> None:
+        self.setCurrentWidget(self._ai_tab)
 
     def show_hygiene_tab(self) -> None:
         self.setCurrentWidget(self._hygiene_tab)
@@ -450,6 +460,8 @@ class InspectorPanel(QTabWidget):
 
     def set_pipeline_busy(self, busy: bool) -> None:
         self.btn_retime.setEnabled(not busy)
+        self.btn_ai_detect.setEnabled(not busy)
+        self.btn_ai_from_lyrics.setEnabled(not busy)
 
     # ---- Tab 1: Note & Line ---------------------------------------------- #
 
@@ -544,8 +556,8 @@ class InspectorPanel(QTabWidget):
 
         v.addWidget(self._note_grp)
 
-        # Group 2: Active Line & @timestamp Anchor
-        line_grp = QGroupBox("Active Line && Timing Anchor")
+        # Group 2: Active Line (Timing / Retime actions live cleanly in the unified AI tab)
+        line_grp = QGroupBox("Active Line")
         lform = QFormLayout(line_grp)
         lform.setSpacing(7)
 
@@ -563,29 +575,21 @@ class InspectorPanel(QTabWidget):
         self.sp_break.editingFinished.connect(self._on_break_edited)
         lform.addRow("Break (-):", self.sp_break)
 
-        anchor_row = QHBoxLayout()
-        self.ed_anchor = QLineEdit()
-        self.ed_anchor.setPlaceholderText("e.g. 0:16.8")
-        self.btn_clear_anchor = QPushButton("×")
-        self.btn_clear_anchor.setFixedWidth(26)
-        self.btn_clear_anchor.setToolTip("Remove anchor")
-        self.btn_clear_anchor.clicked.connect(lambda: self.clear_line_anchor.emit(self._current_line_idx))
-        anchor_row.addWidget(self.ed_anchor, 1)
-        anchor_row.addWidget(self.btn_clear_anchor)
-        lform.addRow("@Anchor:", anchor_row)
-
-        self.btn_retime = QPushButton("Retime with anchor (Cache)")
-        self.btn_retime.setProperty("role", "primary")
-        self.btn_retime.setToolTip(
-            "Uses the cached analysis (~seconds instead of minutes) to realign this line from the anchor"
-        )
-        self.btn_retime.clicked.connect(self._on_retime_clicked)
-        lform.addRow(self.btn_retime)
+        note_anchor_row = QHBoxLayout()
+        self.lbl_note_anchor = QLabel("None")
+        self.lbl_note_anchor.setProperty("role", "muted")
+        btn_open_ai = QPushButton("AI Timing / Retime →")
+        btn_open_ai.setProperty("role", "pill")
+        btn_open_ai.clicked.connect(self.show_ai_tab)
+        note_anchor_row.addWidget(self.lbl_note_anchor, 1)
+        note_anchor_row.addWidget(btn_open_ai)
+        lform.addRow("@Anchor:", note_anchor_row)
 
         v.addWidget(line_grp)
         v.addStretch(1)
         self._note_tab = tab
-        self.addTab(tab, "Note && Line")
+        idx_note = self.addTab(tab, "Note")
+        self.setTabToolTip(idx_note, "Selected note & active line properties")
 
     # ---- Tab 2: Yass-style Lyrics ---------------------------------------- #
 
@@ -595,7 +599,157 @@ class InspectorPanel(QTabWidget):
         self.lyrics_panel.play_selection_requested.connect(self.play_selection_requested.emit)
         self.addTab(self.lyrics_panel, "Lyrics")
 
-    # ---- Tab 3: Hygiene & Issues ----------------------------------------- #
+    # ---- Tab 3: Unified AI Workflow (Pitch, Timing, Retime, Batch, Models) #
+
+    def _build_ai_tab(self) -> None:
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+
+        inner = QWidget()
+        v = QVBoxLayout(inner)
+        v.setContentsMargins(10, 10, 10, 10)
+        v.setSpacing(10)
+
+        # 1. Pitch Detection + all its options right in one place
+        pitch_grp = QGroupBox("1. Pitch Detection")
+        pv = QVBoxLayout(pitch_grp)
+        pv.setSpacing(6)
+
+        self.lbl_audio_tracks = QLabel("Audio: –")
+        self.lbl_audio_tracks.setProperty("role", "muted")
+        self.lbl_audio_tracks.setWordWrap(True)
+        pv.addWidget(self.lbl_audio_tracks)
+
+        self.chk_postproc = QCheckBox("Post-processing (Key + Context GRU)")
+        self.chk_postproc.setChecked(True)
+        self.chk_rmvpe_timing = QCheckBox("RMVPE timing offset check")
+        self.chk_rmvpe_timing.setChecked(True)
+        self.chk_sep_vocals = QCheckBox("Separate vocals && save vocals.wav in song folder")
+        self.chk_sep_vocals.setChecked(False)
+        self.chk_sep_vocals.setToolTip(
+            "Isolate vocals with the separation model if no #VOCALS / vocals.wav exists yet "
+            "(slower; an existing vocals.wav in the song folder is always used automatically)"
+        )
+        for c in (self.chk_postproc, self.chk_rmvpe_timing, self.chk_sep_vocals):
+            c.toggled.connect(lambda _checked=False: self.options_changed.emit())
+            pv.addWidget(c)
+
+        self.btn_ai_detect = QPushButton("Detect Pitches")
+        self.btn_ai_detect.setProperty("role", "primary")
+        self.btn_ai_detect.setToolTip("Run pitch detection on the open song using the options above")
+        self.btn_ai_detect.clicked.connect(self.detect_pitches_requested.emit)
+        pv.addWidget(self.btn_ai_detect)
+        v.addWidget(pitch_grp)
+
+        # 2. Automatic Timing (From Lyrics & Cached @Anchor Retiming)
+        time_grp = QGroupBox("2. Automatic Timing && @Anchor Retime")
+        tv = QVBoxLayout(time_grp)
+        tv.setSpacing(7)
+
+        timing_desc = QLabel(
+            "Create a full timed & pitch-detected song from audio + lyrics, "
+            "or realign the current song quickly using @Anchor timestamps."
+        )
+        timing_desc.setWordWrap(True)
+        timing_desc.setProperty("role", "muted")
+        tv.addWidget(timing_desc)
+
+        self.btn_ai_from_lyrics = QPushButton("Create from Lyrics…")
+        self.btn_ai_from_lyrics.setToolTip("Align lyrics to audio (TimingPipeline) and save vocals.wav in song folder")
+        self.btn_ai_from_lyrics.clicked.connect(self.create_from_lyrics_requested.emit)
+        tv.addWidget(self.btn_ai_from_lyrics)
+
+        self.lbl_ai_line = QLabel("Active line: Line 1")
+        self.lbl_ai_line.setProperty("role", "muted")
+        tv.addWidget(self.lbl_ai_line)
+
+        anchor_row = QHBoxLayout()
+        anchor_row.setSpacing(4)
+        self.ed_anchor = QLineEdit()
+        self.ed_anchor.setPlaceholderText("e.g. 0:16.8")
+        self.btn_set_anchor_here = QPushButton("Playhead")
+        self.btn_set_anchor_here.setProperty("role", "pill")
+        self.btn_set_anchor_here.setToolTip("Fill @Anchor with the current playhead timestamp")
+        self.btn_set_anchor_here.clicked.connect(self.set_anchor_at_playhead_requested.emit)
+        self.btn_clear_anchor = QPushButton("×")
+        self.btn_clear_anchor.setFixedWidth(26)
+        self.btn_clear_anchor.setToolTip("Remove anchor on this line")
+        self.btn_clear_anchor.clicked.connect(lambda: self.clear_line_anchor.emit(self._current_line_idx))
+        anchor_row.addWidget(self.ed_anchor, 1)
+        anchor_row.addWidget(self.btn_set_anchor_here)
+        anchor_row.addWidget(self.btn_clear_anchor)
+        tv.addLayout(anchor_row)
+
+        self.btn_retime = QPushButton("Retime with Anchor (Cache)")
+        self.btn_retime.setToolTip(
+            "Realign all lines using cached audio analysis (~seconds) and keep Original Diff"
+        )
+        self.btn_retime.clicked.connect(self._on_retime_clicked)
+        tv.addWidget(self.btn_retime)
+        v.addWidget(time_grp)
+
+        # 3. Folder Batch & Accept New
+        batch_grp = QGroupBox("3. Folder Batch")
+        bh = QHBoxLayout(batch_grp)
+        bh.setSpacing(6)
+        btn_batch = QPushButton("Batch Folder…")
+        btn_batch.setToolTip("Detect pitches or run DRC checks across a folder of songs")
+        btn_batch.clicked.connect(self.batch_folder_requested.emit)
+        btn_accept = QPushButton("Accept New…")
+        btn_accept.setToolTip("Promote reviewed <name>_new.txt files with .bak backups")
+        btn_accept.clicked.connect(self.accept_new_requested.emit)
+        bh.addWidget(btn_batch)
+        bh.addWidget(btn_accept)
+        v.addWidget(batch_grp)
+
+        # 4. Models & Hardware (Offline)
+        mdl_grp = QGroupBox("4. Models && Device (Offline)")
+        mv = QVBoxLayout(mdl_grp)
+        mv.setSpacing(5)
+        self.lbl_gpu_device = QLabel("Device: CPU")
+        self.lbl_gpu_device.setProperty("role", "muted")
+        mv.addWidget(self.lbl_gpu_device)
+
+        self._model_status_rows: List[Tuple[str, QLabel, QLabel]] = []
+        for key, name, detail in (
+            ("pitchnet", "pitchnet + context_gru", "Bundled • 2.1 MB"),
+            ("cuenet", "cuenet + reranker", "Bundled • 9.6 MB"),
+            ("rmvpe", "rmvpe.onnx", "Optional • 186 MB"),
+            ("vocals", "Vocal Separation", "Optional • 32 MB"),
+            ("lyrics", "ctc_lyrics.onnx", "Optional • 189 MB"),
+        ):
+            row = QHBoxLayout()
+            lbl = QLabel(name)
+            det = QLabel(detail)
+            det.setProperty("role", "muted")
+            dot = QLabel("✓")
+            dot.setProperty("role", "badge-ok")
+            row.addWidget(lbl)
+            row.addStretch(1)
+            row.addWidget(det)
+            row.addWidget(dot)
+            mv.addLayout(row)
+            self._model_status_rows.append((key, det, dot))
+        self.refresh_model_status()
+
+        mdl_btns = QHBoxLayout()
+        btn_models = QPushButton("Manage Models…")
+        btn_models.clicked.connect(self.manage_models_requested.emit)
+        btn_gpu = QPushButton("GPU…")
+        btn_gpu.clicked.connect(self.graphics_card_requested.emit)
+        mdl_btns.addWidget(btn_models, 2)
+        mdl_btns.addWidget(btn_gpu, 1)
+        mv.addLayout(mdl_btns)
+        v.addWidget(mdl_grp)
+        v.addStretch(1)
+
+        scroll.setWidget(inner)
+        self._ai_tab = scroll
+        idx_ai = self.addTab(scroll, "AI")
+        self.setTabToolTip(idx_ai, "Unified AI workflow: Pitch Detection, Timing, Anchors, Batch & Models")
+
+    # ---- Tab 4: DRC (Hygiene & Issues) ----------------------------------- #
 
     def _build_hygiene_tab(self) -> None:
         tab = QWidget()
@@ -618,6 +772,10 @@ class InspectorPanel(QTabWidget):
         self.btn_autofix.clicked.connect(self.autofix_requested.emit)
         v.addWidget(self.btn_autofix)
 
+        self.chk_fix_all = QCheckBox("Apply DRC fixes automatically on Save")
+        self.chk_fix_all.setChecked(False)
+        v.addWidget(self.chk_fix_all)
+
         self.issue_list = QListWidget()
         self.issue_list.setWordWrap(True)
         self.issue_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
@@ -633,7 +791,7 @@ class InspectorPanel(QTabWidget):
         idx = self.addTab(tab, "DRC")
         self.setTabToolTip(idx, "Design Rule Check (structure errors & style rules)")
 
-    # ---- Tab 4: Song Headers & Pipeline ---------------------------------- #
+    # ---- Tab 5: Song Headers --------------------------------------------- #
 
     def _build_song_tab(self) -> None:
         scroll = QScrollArea()
@@ -688,62 +846,6 @@ class InspectorPanel(QTabWidget):
         self.sp_gap.editingFinished.connect(self._on_bpm_gap_edited)
         hform.addRow("#GAP:", self.sp_gap)
         v.addWidget(hdr_grp)
-
-        # Pipeline Options
-        pipe_grp = QGroupBox("Analysis Options")
-        pv = QVBoxLayout(pipe_grp)
-        pv.setSpacing(5)
-        self.chk_postproc = QCheckBox("Post-processing (Key + Context GRU)")
-        self.chk_postproc.setChecked(True)
-        self.chk_rmvpe_timing = QCheckBox("Timing correction for analysis (RMVPE)")
-        self.chk_rmvpe_timing.setChecked(True)
-        self.chk_sep_vocals = QCheckBox("Separate vocals && save as vocals.wav")
-        self.chk_sep_vocals.setChecked(False)
-        self.chk_sep_vocals.setToolTip(
-            "Isolate vocals with the separation model if no #VOCALS / vocals.wav exists "
-            "(slower; existing vocals are always used automatically)"
-        )
-        self.chk_fix_all = QCheckBox("Apply DRC fixes on export")
-        self.chk_fix_all.setChecked(False)
-        for c in (self.chk_postproc, self.chk_rmvpe_timing, self.chk_sep_vocals, self.chk_fix_all):
-            pv.addWidget(c)
-        v.addWidget(pipe_grp)
-
-        # Model Status (reflects real installed optional models)
-        mdl_grp = QGroupBox("Models (Offline)")
-        mv = QVBoxLayout(mdl_grp)
-        mv.setSpacing(5)
-        self._model_status_rows: List[Tuple[str, QLabel, QLabel]] = []
-        for key, name, detail in (
-            ("pitchnet", "pitchnet + context_gru", "Bundled • 2.1 MB"),
-            ("cuenet", "cuenet + reranker", "Bundled • 9.6 MB"),
-            ("rmvpe", "rmvpe.onnx", "Optional • 186 MB"),
-            ("vocals", "Vocal Separation", "Optional • 32 MB"),
-            ("lyrics", "ctc_lyrics.onnx", "Optional • 189 MB"),
-        ):
-            row = QHBoxLayout()
-            lbl = QLabel(name)
-            det = QLabel(detail)
-            det.setProperty("role", "muted")
-            dot = QLabel("✓")
-            dot.setProperty("role", "badge-ok")
-            row.addWidget(lbl)
-            row.addStretch(1)
-            row.addWidget(det)
-            row.addWidget(dot)
-            mv.addLayout(row)
-            self._model_status_rows.append((key, det, dot))
-        self.refresh_model_status()
-
-        mdl_btns = QHBoxLayout()
-        btn_models = QPushButton("Manage models…")
-        btn_models.clicked.connect(self.manage_models_requested.emit)
-        btn_gpu = QPushButton("Graphics card (GPU)…")
-        btn_gpu.clicked.connect(self.graphics_card_requested.emit)
-        mdl_btns.addWidget(btn_models)
-        mdl_btns.addWidget(btn_gpu)
-        mv.addLayout(mdl_btns)
-        v.addWidget(mdl_grp)
         v.addStretch(1)
 
         scroll.setWidget(inner)
@@ -751,12 +853,14 @@ class InspectorPanel(QTabWidget):
         self.addTab(scroll, "Song")
 
     def refresh_model_status(self) -> None:
-        """Update the Song tab's model indicators from actual local model paths."""
+        """Update the AI tab's model & device indicators from actual local state."""
         import os
 
-        rmvpe_ok = bool(rmvpe_mod.default_model_path())
-        vocals_ok = bool(default_vocal_path())
+        rmvpe_path = rmvpe_mod.default_model_path()
+        vocals_path = default_vocal_path()
         ctc_path = default_ctc_path()
+        rmvpe_ok = bool(rmvpe_path)
+        vocals_ok = bool(vocals_path)
         lyrics_ok = bool(ctc_path and os.path.isfile(ctc_path + ".json"))
         mb = {k: sum(f.size for f in files) / 1e6 for k, files in model_download.MODELS.items()}
         status_map = {
@@ -773,6 +877,19 @@ class InspectorPanel(QTabWidget):
             dot.setProperty("role", "badge-ok" if ok else "badge-warn")
             dot.style().unpolish(dot)
             dot.style().polish(dot)
+
+        if onnx_providers.gpu_available():
+            dev_txt = "Device: NVIDIA CUDA GPU"
+        else:
+            installed_paths = [p for p in (rmvpe_path, vocals_path, ctc_path) if p]
+            st = webgpu.status(installed_paths)
+            if st == webgpu.ON:
+                dev_txt = f"Device: WebGPU ({webgpu.tested_card()})"
+            elif st == webgpu.CHANGED:
+                dev_txt = "Device: CPU (GPU re-test needed)"
+            else:
+                dev_txt = "Device: CPU"
+        self.lbl_gpu_device.setText(dev_txt)
 
     # ---- Refresh methods ------------------------------------------------- #
 
@@ -919,11 +1036,37 @@ class InspectorPanel(QTabWidget):
         self.sp_break.setValue(line.break_beat if line.break_beat is not None else 0)
 
         if line.anchor_ms is not None:
-            self.ed_anchor.setText(format_time(line.anchor_ms))
+            anchor_str = format_time(line.anchor_ms)
+            self.ed_anchor.setText(anchor_str)
+            self.lbl_note_anchor.setText(f"@{anchor_str}")
         else:
             b0, _ = project.line_beat_range(line.index)
             self.ed_anchor.setText("")
             self.ed_anchor.setPlaceholderText(f"Current: {format_time(project.beat_to_ms(b0))}")
+            self.lbl_note_anchor.setText("None")
+
+        # Update AI tab's active line & audio track summary
+        conf_suffix = (
+            f" • ⚠ {int(line.risk * 100)}% risk"
+            if (line.risk is not None and line.risk >= RISK_LIMIT)
+            else ""
+        )
+        self.lbl_ai_line.setText(f"Active line: Line {line.index + 1}{conf_suffix}")
+        import os
+
+        mix_ok = bool(project.analysis.audio_mix_path and os.path.isfile(project.analysis.audio_mix_path))
+        voc_path = project.analysis.audio_vocals_path
+        voc_ok = bool(voc_path and os.path.isfile(voc_path))
+        if mix_ok and voc_ok:
+            self.lbl_audio_tracks.setText(
+                f"✓ Mix + {os.path.basename(voc_path)} ready (both used automatically)"
+            )
+        elif mix_ok:
+            self.lbl_audio_tracks.setText("Mix audio ready (no vocals.wav in song folder yet)")
+        elif voc_ok:
+            self.lbl_audio_tracks.setText(f"Vocals audio ready ({os.path.basename(voc_path)})")
+        else:
+            self.lbl_audio_tracks.setText("No local audio file linked (#MP3 / #AUDIO)")
 
     def _refresh_hygiene_section(self, issues: List[HygieneIssue]) -> None:
         errs = [i for i in issues if i.severity == "error"]
