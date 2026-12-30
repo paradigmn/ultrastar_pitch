@@ -39,11 +39,22 @@ dependencies = [
     "scipy",
 ]
 
+[project.optional-dependencies]
+# Qt Song Editor and audio playback (PySide6-Essentials <6.10 keeps manylinux_2_28 wheels for the AlmaLinux 8 AppImage);
+# the CLI and Python API work without this extra
+gui = [
+    "PySide6-Essentials>=6.7,<6.10",
+    "miniaudio>=1.61",
+]
+
 [project.urls]
 Homepage = "https://github.com/paradigmn/ultrastar_pitch"
 
 [project.scripts]
 ultrastar-pitch = "ultrastar_pitch.ultrastar_pitch:main"
+
+[project.gui-scripts]
+ultrastar-pitch-gui = "ultrastar_pitch.editor:main"
 
 [dependency-groups]
 dev = [
@@ -69,7 +80,7 @@ version = {attr = "ultrastar_pitch.version.__version__"}
 [tool.setuptools]
 include-package-data = true
 zip-safe = false
-packages = ["ultrastar_pitch", "ultrastar_pitch.binaries"]
+packages = ["ultrastar_pitch", "ultrastar_pitch.binaries", "ultrastar_pitch.editor"]
 
 [tool.setuptools.package-data]
 ultrastar_pitch = [
