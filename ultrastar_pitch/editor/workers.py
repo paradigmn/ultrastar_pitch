@@ -12,9 +12,11 @@ Background QThread workers and real AI pipeline adapters for the ultrastar_pitch
 from __future__ import annotations
 
 import copy
+import json
 import logging
 import os
 import tempfile
+import wave
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
@@ -31,7 +33,7 @@ from ..line_confidence import RISK_LIMIT
 from ..note_timing import render_note_file
 from ..pitch_classifier import PitchClassifier
 from ..progress import Cancelled, Progress
-from ..project_parser import ProjectParser
+from ..project_parser import VOCALS_FILE_NAME, ProjectParser, set_output_mode
 from ..stochastic_postprocessor import StochasticPostprocessor
 from ..timing_pipeline import (
     Analysis,
@@ -636,6 +638,110 @@ class TimingJobOutcome:
     sources_used: str = ""
 
 
+def save_vocals_wav_next_to_audio(
+    audio_path: str,
+    vocals_16k_i16: np.ndarray,
+    *,
+    separator_name: str = "",
+    sample_rate: int = 16000,
+) -> Optional[str]:
+    """
+    Save separated 16 kHz mono int16 vocals as `vocals.wav` (or `vocals_<stem>.wav` if
+    `vocals.wav` belongs to another audio file in the same folder) alongside its `.json`
+    metadata sidecar, matching `ProjectParser._save_vocals()` / `find_vocals_file()`.
+    Returns the written path, or None if the folder is not writable.
+    """
+    abs_audio = os.path.abspath(audio_path)
+    folder = os.path.dirname(abs_audio)
+    if not os.path.isdir(folder) or vocals_16k_i16 is None or vocals_16k_i16.size == 0:
+        return None
+    audio_name = os.path.basename(abs_audio)
+    stem = os.path.splitext(audio_name)[0]
+    try:
+        entries = {name.lower(): name for name in os.listdir(folder)}
+        target = VOCALS_FILE_NAME
+        if VOCALS_FILE_NAME in entries:
+            json_name = entries.get(VOCALS_FILE_NAME + ".json")
+            same_audio = False
+            if json_name:
+                try:
+                    with open(os.path.join(folder, json_name), encoding="utf-8") as fh:
+                        same_audio = str(json.load(fh).get("audio", "")).lower() == audio_name.lower()
+                except (OSError, ValueError, AttributeError):
+                    same_audio = False
+            if not same_audio:
+                target = f"vocals_{stem.lower()}.wav"
+
+        dest = os.path.join(folder, entries.get(target, target))
+        pcm = np.ascontiguousarray(vocals_16k_i16, dtype="<i2")
+        meta = {
+            "audio": audio_name,
+            "size": os.path.getsize(abs_audio),
+            "separator": os.path.basename(separator_name) if separator_name else "",
+            "sample_rate": int(sample_rate),
+        }
+        wav_tmp = dest + ".tmp"
+        json_tmp = dest + ".json.tmp"
+        try:
+            with open(json_tmp, "w", encoding="utf-8") as jf:
+                json.dump(meta, jf)
+            with wave.open(wav_tmp, "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(int(sample_rate))
+                wf.writeframes(pcm.tobytes())
+            set_output_mode(wav_tmp, dest)
+            set_output_mode(json_tmp, dest + ".json")
+            outdated = os.path.isfile(dest)
+            for ending in ("", ".json") if outdated else (".json", ""):
+                os.replace(dest + ending + ".tmp", dest + ending)
+        finally:
+            for leftover in (wav_tmp, json_tmp):
+                if os.path.isfile(leftover):
+                    try:
+                        os.remove(leftover)
+                    except OSError:
+                        pass
+            if not os.path.isfile(dest) and os.path.isfile(dest + ".json"):
+                try:
+                    os.remove(dest + ".json")
+                except OSError:
+                    pass
+        logger.info("Saved separated vocals to %s", dest)
+        return dest
+    except OSError as err:
+        logger.warning("Could not save vocals.wav into %s: %s", folder, err)
+        return None
+
+
+def _carry_original_pitches_from_snapshot(project: SongProject, snapshot: SongProject) -> None:
+    """Preserve pre-retime `original_pitch` per line/syllable so Original Diff survives retiming."""
+    old_by_line: Dict[int, List[int]] = {}
+    for ln in snapshot.lines:
+        vals = [
+            n.original_pitch if n.original_pitch is not None else n.pitch
+            for n in snapshot.notes_in_line(ln.index)
+            if n.text.strip() != "~"
+        ]
+        old_by_line[ln.index] = vals
+
+    for ln in project.lines:
+        prev_vals = old_by_line.get(ln.index, [])
+        cursor = 0
+        last_orig: Optional[int] = None
+        for note in project.notes_in_line(ln.index):
+            if note.text.strip() == "~":
+                if last_orig is not None:
+                    note.original_pitch = last_orig
+                continue
+            if cursor < len(prev_vals):
+                note.original_pitch = prev_vals[cursor]
+                last_orig = prev_vals[cursor]
+                cursor += 1
+            else:
+                last_orig = note.original_pitch
+
+
 def _build_timed_project_with_pitches(
     audio_path: str,
     result: TimingResult,
@@ -647,6 +753,8 @@ def _build_timed_project_with_pitches(
     postproc: bool,
     progress: Optional[Progress],
     reset_original_pitch: bool = True,
+    save_vocals_file: bool = True,
+    separator_model: Optional[str] = None,
 ) -> Tuple[SongProject, str, str]:
     """Render `TimingResult` into a `SongProject`, run `DetectionPipeline`, and hydrate overlays."""
     text = render_note_file(hdr_lines, result.beat_ms, result.gap_ms, result.notes)
@@ -665,11 +773,15 @@ def _build_timed_project_with_pitches(
             project.modified = True
             project.analysis.audio_mix_path = abs_audio
 
-            # Attach vocals.wav if a matching one already sits next to the audio file
+            # Attach existing vocals.wav next to the audio, or save separated vocals there by default
             probe = ProjectParser()
             probe.load_note_file(timed_path)
             probe.proj_dir = os.path.dirname(abs_audio)
-            project.analysis.audio_vocals_path = probe.find_vocals_file()
+            found_voc = probe.find_vocals_file()
+            if found_voc is None and save_vocals_file and analysis.vocals is not None and analysis.vocals.size > 0:
+                sep_name = separator_model or getattr(pipe, "vocal_model", None) or default_vocal_path() or ""
+                found_voc = save_vocals_wav_next_to_audio(abs_audio, analysis.vocals, separator_name=sep_name)
+            project.analysis.audio_vocals_path = found_voc
 
             pipe.fixes = ()
             pipe.transform(
@@ -711,6 +823,7 @@ def run_timing_from_lyrics_job(
     *,
     exact_lyrics: bool = False,
     use_cache: bool = True,
+    save_vocals_file: bool = True,
     postproc: bool = True,
     detection_pipeline: Optional[DetectionPipeline] = None,
     timing_pipeline: Optional[TimingPipeline] = None,
@@ -734,6 +847,8 @@ def run_timing_from_lyrics_job(
         postproc=postproc,
         progress=progress,
         reset_original_pitch=True,
+        save_vocals_file=save_vocals_file,
+        separator_model=getattr(tp, "vocal_model", None),
     )
     return TimingJobOutcome(
         project=project,
@@ -752,6 +867,7 @@ def run_cached_retime_job(
     anchor_ms: float,
     *,
     postproc: bool = True,
+    save_vocals_file: bool = True,
     detection_pipeline: Optional[DetectionPipeline] = None,
     timing_pipeline: Optional[TimingPipeline] = None,
     progress: Optional[Progress] = None,
@@ -795,8 +911,13 @@ def run_cached_retime_job(
         detection_pipeline=detection_pipeline,
         postproc=postproc,
         progress=progress,
-        reset_original_pitch=True,
+        reset_original_pitch=False,
+        save_vocals_file=save_vocals_file,
+        separator_model=getattr(tp, "vocal_model", None),
     )
+
+    # Preserve original pitches from snapshot so Original Diff stays intact across retiming
+    _carry_original_pitches_from_snapshot(project, project_snapshot)
 
     # Preserve existing song headers, format version & file path while applying the new BPM/GAP
     merged_headers = copy.deepcopy(project_snapshot.headers)

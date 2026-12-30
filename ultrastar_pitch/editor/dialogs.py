@@ -137,8 +137,11 @@ class CreateFromLyricsDialog(QDialog):
         self.chk_exact.toggled.connect(self._update_language_warning)
         self.chk_cache = QCheckBox("Use analysis cache (re-running after @anchor edits takes only seconds)")
         self.chk_cache.setChecked(True)
+        self.chk_save_vocals = QCheckBox("Save separated vocals as vocals.wav in song folder")
+        self.chk_save_vocals.setChecked(True)
         form.addRow("", self.chk_exact)
         form.addRow("", self.chk_cache)
+        form.addRow("", self.chk_save_vocals)
         v.addWidget(meta_grp)
 
         # Lyrics editor with @timestamp anchor explanation + Load from file button
@@ -311,6 +314,7 @@ class CreateFromLyricsDialog(QDialog):
             "lyrics_text": self.txt_lyrics.toPlainText(),
             "exact_lyrics": self.chk_exact.isChecked(),
             "use_cache": self.chk_cache.isChecked(),
+            "save_vocals": self.chk_save_vocals.isChecked(),
         }
 
 
