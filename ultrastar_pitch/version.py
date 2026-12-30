@@ -7,4 +7,4 @@
 @author        paradigm
 """
 
-__version__ = "2.4.0dev"
+__version__ = "3.0.0dev"
