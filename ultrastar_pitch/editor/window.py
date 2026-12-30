@@ -194,6 +194,10 @@ class SongEditorWindow(QMainWindow):
         act_open.triggered.connect(self._open_file)
         m_file.addAction(act_open)
 
+        self.act_create_lyrics = QAction("Create from Lyrics…", self)
+        self.act_create_lyrics.triggered.connect(self._open_lyrics_dialog)
+        m_file.addAction(self.act_create_lyrics)
+
         act_demo = QAction("Restore Demo Song", self)
         act_demo.triggered.connect(self._load_demo)
         m_file.addAction(act_demo)
@@ -290,7 +294,7 @@ class SongEditorWindow(QMainWindow):
             ("Show RMVPE Pitch Curve", "show_rmvpe"),
             ("Show Top-3 Pitch Candidates", "show_pitch_candidates"),
             ("Show CueNet Onsets", "show_onsets"),
-            ("Show Original Pitch Diff", "show_original_ghosts"),
+            ("Show Original Diff (Pitch & Timing)", "show_original_ghosts"),
         ):
             a = QAction(label, self, checkable=True)
             a.setChecked(False)
@@ -340,8 +344,6 @@ class SongEditorWindow(QMainWindow):
         m_ai = mb.addMenu("Analysis")
         self.act_detect_pitch = QAction("Detect Pitches", self)
         self.act_detect_pitch.triggered.connect(self._run_pitch_detection)
-        self.act_create_lyrics = QAction("Create from Lyrics…", self)
-        self.act_create_lyrics.triggered.connect(self._open_lyrics_dialog)
         act_fix = QAction("Run DRC Auto-Fix", self)
         act_fix.triggered.connect(self._run_autofix)
         act_batch = QAction("Batch Process Folder…", self)
@@ -440,17 +442,9 @@ class SongEditorWindow(QMainWindow):
         spacer.setSizePolicy(spacer.sizePolicy().horizontalPolicy().Expanding, spacer.sizePolicy().verticalPolicy())
         tb.addWidget(spacer)
 
-        # Pipeline actions (quick-run + 1-click jump to unified AI tab with all options & timing tools)
-        self.btn_detect = QPushButton("Detect Pitches")
-        self.btn_detect.setProperty("role", "primary")
-        self.btn_detect.clicked.connect(self._run_pitch_detection)
-        tb.addWidget(self.btn_detect)
-
-        self.btn_ai_tab = QPushButton("AI & Timing")
-        self.btn_ai_tab.setProperty("role", "pill")
-        self.btn_ai_tab.setToolTip(
-            "Open the unified AI tab (Pitch options, Create from Lyrics, @Anchor Retime, Batch, Models & GPU)"
-        )
+        # Single unified entry point to the AI workflow tab (all Pitch/Timing/Batch/Model actions & options)
+        self.btn_ai_tab = QPushButton("AI Timing + Pitch")
+        self.btn_ai_tab.setProperty("role", "primary")
         self.btn_ai_tab.clicked.connect(lambda: self.inspector.show_ai_tab())
         tb.addWidget(self.btn_ai_tab)
 
@@ -1345,7 +1339,9 @@ class SongEditorWindow(QMainWindow):
             "show_rmvpe": bool(self.project.analysis.rmvpe_pitch),
             "show_pitch_candidates": any(n.has_pitch_candidates for n in self.project.notes),
             "show_onsets": bool(self.project.analysis.onsets),
-            "show_original_ghosts": any(n.pitch_changed for n in self.project.notes),
+            "show_original_ghosts": any(
+                n.pitch_changed or self.project.note_timing_changed(n) for n in self.project.notes
+            ),
         }
 
     def _sync_overlays(self, *, auto_enable: Sequence[str] = ()) -> None:
@@ -1365,8 +1361,8 @@ class SongEditorWindow(QMainWindow):
                 "CueNet onsets not available yet – run 'From Lyrics…' or cached retiming",
             ),
             "show_original_ghosts": (
-                "Show dashed ghosts for notes whose pitch differs from original",
-                "No pitch changes compared to original file yet",
+                "Show dashed ghosts for notes whose pitch or timing changed compared to original",
+                "No pitch or timing changes compared to original yet",
             ),
         }
         auto_set = set(auto_enable)
@@ -1726,13 +1722,12 @@ class SongEditorWindow(QMainWindow):
         pp = "On" if self.inspector.chk_postproc.isChecked() else "Off"
         tm = "On" if self.inspector.chk_rmvpe_timing.isChecked() else "Off"
         sep = "On" if self.inspector.chk_sep_vocals.isChecked() else "Off"
-        self.btn_detect.setToolTip(
-            f"Run pitch detection (Post-proc: {pp} • RMVPE timing: {tm} • Separate vocals: {sep})\n"
-            "Configure options in the 'AI' tab"
+        self.btn_ai_tab.setToolTip(
+            "Open the unified AI tab (Pitch Detection, Create from Lyrics, @Anchor Retime, Batch, Models & GPU)\n"
+            f"Current pitch options: Post-proc: {pp} • RMVPE timing: {tm} • Separate vocals: {sep}"
         )
 
     def _set_pipeline_busy(self, busy: bool) -> None:
-        self.btn_detect.setEnabled(not busy)
         self.act_detect_pitch.setEnabled(not busy)
         self.act_create_lyrics.setEnabled(not busy)
         self.inspector.set_pipeline_busy(busy)

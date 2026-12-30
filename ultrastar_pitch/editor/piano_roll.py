@@ -1072,24 +1072,31 @@ class PianoRollWidget(QWidget):
 
     def _draw_original_ghosts(self, p: QPainter, rect: QRectF) -> None:
         for note in self.project.notes:
-            if not note.pitch_changed or note.original_pitch is None:
+            if self.project.active_voice is not None and note.voice != self.project.active_voice:
                 continue
-            x = self.beat_to_x(note.start)
-            w = max(6.0, note.duration * self.px_per_beat)
-            if x + w < rect.left() or x > rect.right():
+            has_timing_diff = self.project.note_timing_changed(note)
+            if not note.pitch_changed and not has_timing_diff:
+                continue
+            if has_timing_diff and note.original_start_ms is not None and note.original_end_ms is not None:
+                x = self.ms_to_x(note.original_start_ms)
+                w = max(6.0, self.ms_to_x(note.original_end_ms) - x)
+            else:
+                x = self.beat_to_x(note.start)
+                w = max(6.0, note.duration * self.px_per_beat)
+            n_rect = self.note_rect(note)
+            if max(x + w, n_rect.right()) < rect.left() or min(x, n_rect.left()) > rect.right():
                 continue
 
-            gy = self.pitch_to_y(note.original_pitch) + 3.0
+            ghost_pitch = note.original_pitch if note.original_pitch is not None else note.pitch
+            gy = self.pitch_to_y(ghost_pitch) + 3.0
             gh = max(6.0, self.px_per_semi - 6.0)
             g_rect = QRectF(x, gy, w, gh)
-            n_rect = self.note_rect(note)
 
-            # Connector line from ghost -> new note
-            conn_x = x + w * 0.5
+            # Connector line from ghost -> new note (shows both timing & pitch shift)
             conn_color = QColor(COLORS["ghost"])
             conn_color.setAlpha(140)
             p.setPen(QPen(conn_color, 1.2, Qt.PenStyle.DotLine))
-            p.drawLine(QPointF(conn_x, g_rect.center().y()), QPointF(conn_x, n_rect.center().y()))
+            p.drawLine(g_rect.center(), n_rect.center())
 
             # Ghost rectangle
             fill = QColor(COLORS["ghost"])

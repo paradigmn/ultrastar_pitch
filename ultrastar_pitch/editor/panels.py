@@ -611,8 +611,8 @@ class InspectorPanel(QTabWidget):
         v.setContentsMargins(10, 10, 10, 10)
         v.setSpacing(10)
 
-        # 1. Pitch Detection + all its options right in one place
-        pitch_grp = QGroupBox("1. Pitch Detection")
+        # Pitch Detection + all its options right in one place
+        pitch_grp = QGroupBox("Pitch Detection")
         pv = QVBoxLayout(pitch_grp)
         pv.setSpacing(6)
 
@@ -642,8 +642,8 @@ class InspectorPanel(QTabWidget):
         pv.addWidget(self.btn_ai_detect)
         v.addWidget(pitch_grp)
 
-        # 2. Automatic Timing (From Lyrics & Cached @Anchor Retiming)
-        time_grp = QGroupBox("2. Automatic Timing && @Anchor Retime")
+        # Automatic Timing (From Lyrics & Cached @Anchor Retiming)
+        time_grp = QGroupBox("Automatic Timing && @Anchor Retime")
         tv = QVBoxLayout(time_grp)
         tv.setSpacing(7)
 
@@ -668,9 +668,9 @@ class InspectorPanel(QTabWidget):
         anchor_row.setSpacing(4)
         self.ed_anchor = QLineEdit()
         self.ed_anchor.setPlaceholderText("e.g. 0:16.8")
-        self.btn_set_anchor_here = QPushButton("Playhead")
+        self.btn_set_anchor_here = QPushButton("Use Playhead")
         self.btn_set_anchor_here.setProperty("role", "pill")
-        self.btn_set_anchor_here.setToolTip("Fill @Anchor with the current playhead timestamp")
+        self.btn_set_anchor_here.setToolTip("Copy the current playhead timestamp into the @Anchor field for this line")
         self.btn_set_anchor_here.clicked.connect(self.set_anchor_at_playhead_requested.emit)
         self.btn_clear_anchor = QPushButton("×")
         self.btn_clear_anchor.setFixedWidth(26)
@@ -689,8 +689,8 @@ class InspectorPanel(QTabWidget):
         tv.addWidget(self.btn_retime)
         v.addWidget(time_grp)
 
-        # 3. Folder Batch & Accept New
-        batch_grp = QGroupBox("3. Folder Batch")
+        # Folder Batch & Accept New
+        batch_grp = QGroupBox("Folder Batch")
         bh = QHBoxLayout(batch_grp)
         bh.setSpacing(6)
         btn_batch = QPushButton("Batch Folder…")
@@ -703,8 +703,8 @@ class InspectorPanel(QTabWidget):
         bh.addWidget(btn_accept)
         v.addWidget(batch_grp)
 
-        # 4. Models & Hardware (Offline)
-        mdl_grp = QGroupBox("4. Models && Device (Offline)")
+        # Models & Hardware (Offline)
+        mdl_grp = QGroupBox("Models && Device (Offline)")
         mv = QVBoxLayout(mdl_grp)
         mv.setSpacing(5)
         self.lbl_gpu_device = QLabel("Device: CPU")

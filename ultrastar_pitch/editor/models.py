@@ -107,6 +107,8 @@ class Note:
     line_index: int  # 0-based page/line index
     voice: int = 1  # duet voice number (1 = P1, 2 = P2, ...)
     original_pitch: Optional[int] = None  # pitch prior to pitch detection (for diff view)
+    original_start_ms: Optional[float] = None  # start time (ms) prior to retiming (for diff view)
+    original_end_ms: Optional[float] = None  # end time (ms) prior to retiming (for diff view)
     rmvpe_pitch: Optional[float] = None  # median continuous RMVPE pitch in UltraStar semitones
     confidence: float = 0.92  # 0..1 legacy note confidence
     # Top-K most likely pitches from pitch detection: [(usdx_pitch, probability 0..1), ...]
@@ -274,6 +276,14 @@ class SongProject:
             if n.id == note_id:
                 return n
         return None
+
+    def note_timing_changed(self, note: Note, tol_ms: float = 15.0) -> bool:
+        """True when a note carries pre-retime original timestamps differing by >= tol_ms."""
+        if note.original_start_ms is None or note.original_end_ms is None:
+            return False
+        cur_s = self.beat_to_ms(note.start)
+        cur_e = self.beat_to_ms(note.end)
+        return abs(cur_s - note.original_start_ms) >= tol_ms or abs(cur_e - note.original_end_ms) >= tol_ms
 
     def next_note_id(self) -> int:
         return max((n.id for n in self.notes), default=0) + 1
@@ -578,6 +588,8 @@ def _parse_body_lines(
                     line_index=current_line.index,
                     voice=current_voice,
                     original_pitch=prev.original_pitch,
+                    original_start_ms=prev.original_start_ms,
+                    original_end_ms=prev.original_end_ms,
                     rmvpe_pitch=prev.rmvpe_pitch,
                     confidence=prev.confidence,
                     pitch_candidates=list(prev.pitch_candidates),

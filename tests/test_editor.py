@@ -884,7 +884,7 @@ def test_real_detect_pitches_end_to_end_in_window_and_undo(qapp, tmp_path):
         assert all(all(p >= 0.01 for _, p in n.pitch_candidates[1:]) for n in win.project.notes)
         assert all(n.pitch_candidates[0][0] == n.pitch for n in win.project.notes)
         assert not win._is_pipeline_running()
-        assert win.btn_detect.isEnabled()
+        assert win.inspector.btn_ai_detect.isEnabled()
         # Candidates enabled (OFF by default), Original Diff auto-enabled; RMVPE/Onsets still OFF (use_rmvpe=False)
         assert win._overlay_buttons["show_pitch_candidates"].isEnabled()
         assert not win._overlay_buttons["show_pitch_candidates"].isChecked()
@@ -1068,9 +1068,8 @@ def test_timing_retime_and_analysis_cache_hydration(qapp, tmp_path, monkeypatch)
             time.sleep(0.02)
         assert win.audio.mixer.has_track("vocals")
 
-        # 2. Cached retime with @Anchor preserves Original Diff, updates GAP/anchor, and reverts via Ctrl+Z
-        orig_diff_pitch = win.project.notes[0].pitch + 2
-        win.project.notes[0].original_pitch = orig_diff_pitch
+        # 2. Cached retime with @Anchor preserves BOTH timing & pitch Original Diff, updates GAP/anchor, and reverts via Ctrl+Z
+        orig_start_ms_0 = win.project.beat_to_ms(win.project.notes[0].start)
         old_gap = win.project.gap_ms
         win._run_cached_retime(1, 2500.0)
         deadline = time.monotonic() + 10.0
@@ -1081,9 +1080,9 @@ def test_timing_retime_and_analysis_cache_hydration(qapp, tmp_path, monkeypatch)
         assert win.project.gap_ms == pytest.approx(120.0)
         assert win.project.lines[1].anchor_ms == pytest.approx(2500.0)
         assert not win.project.lines[1].is_uncertain
-        # Original Diff survives Retime with Anchor (button stays enabled & checked!)
-        assert win.project.notes[0].original_pitch == orig_diff_pitch
-        assert win.project.notes[0].pitch_changed
+        # Original Diff shows the 120 ms timing shift even when pitch itself didn't change!
+        assert win.project.notes[0].original_start_ms == pytest.approx(orig_start_ms_0)
+        assert win.project.note_timing_changed(win.project.notes[0])
         assert win._overlay_buttons["show_original_ghosts"].isEnabled()
         assert win._overlay_buttons["show_original_ghosts"].isChecked()
 

@@ -715,31 +715,37 @@ def save_vocals_wav_next_to_audio(
 
 
 def _carry_original_pitches_from_snapshot(project: SongProject, snapshot: SongProject) -> None:
-    """Preserve pre-retime `original_pitch` per line/syllable so Original Diff survives retiming."""
-    old_by_line: Dict[int, List[int]] = {}
+    """Preserve pre-retime `original_pitch` and `(original_start_ms, original_end_ms)` so Original Diff shows both pitch and timing shifts."""
+    old_by_line: Dict[int, List[Tuple[int, float, float]]] = {}
     for ln in snapshot.lines:
-        vals = [
-            n.original_pitch if n.original_pitch is not None else n.pitch
-            for n in snapshot.notes_in_line(ln.index)
-            if n.text.strip() != "~"
-        ]
+        vals: List[Tuple[int, float, float]] = []
+        for n in snapshot.notes_in_line(ln.index):
+            if n.text.strip() == "~":
+                continue
+            orig_p = n.original_pitch if n.original_pitch is not None else n.pitch
+            orig_s = n.original_start_ms if n.original_start_ms is not None else snapshot.beat_to_ms(n.start)
+            orig_e = n.original_end_ms if n.original_end_ms is not None else snapshot.beat_to_ms(n.end)
+            vals.append((orig_p, orig_s, orig_e))
         old_by_line[ln.index] = vals
 
     for ln in project.lines:
         prev_vals = old_by_line.get(ln.index, [])
         cursor = 0
-        last_orig: Optional[int] = None
+        last_orig_p: Optional[int] = None
         for note in project.notes_in_line(ln.index):
             if note.text.strip() == "~":
-                if last_orig is not None:
-                    note.original_pitch = last_orig
+                if last_orig_p is not None:
+                    note.original_pitch = last_orig_p
                 continue
             if cursor < len(prev_vals):
-                note.original_pitch = prev_vals[cursor]
-                last_orig = prev_vals[cursor]
+                orig_p, orig_s, orig_e = prev_vals[cursor]
+                note.original_pitch = orig_p
+                note.original_start_ms = orig_s
+                note.original_end_ms = orig_e
+                last_orig_p = orig_p
                 cursor += 1
             else:
-                last_orig = note.original_pitch
+                last_orig_p = note.original_pitch
 
 
 def _build_timed_project_with_pitches(
