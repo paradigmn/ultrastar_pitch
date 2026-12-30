@@ -1,0 +1,1835 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+ultrastar_pitch – Qt (PySide6-Essentials) Song Editor main window.
+"""
+
+from __future__ import annotations
+
+import argparse
+import copy
+import math
+import os
+import sys
+from typing import List, Optional, Sequence, Tuple
+
+from PySide6.QtCore import QEvent, QLocale, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QAction, QActionGroup, QIcon, QKeyEvent, QKeySequence, QUndoStack
+from PySide6.QtWidgets import (
+    QApplication,
+    QButtonGroup,
+    QDoubleSpinBox,
+    QFileDialog,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QMainWindow,
+    QMessageBox,
+    QPlainTextEdit,
+    QPushButton,
+    QSpinBox,
+    QSplitter,
+    QTextEdit,
+    QToolBar,
+    QVBoxLayout,
+    QWidget,
+)
+
+from ..version import __version__
+from .audio_engine import AudioEngine, musical_beat_step
+from .dialogs import CreateFromLyricsDialog, ModelsDialog, ShortcutsDialog
+from .lyrics_panel import YassLyricsEdit
+from .models import (
+    Note,
+    SongProject,
+    apply_hygiene_fixes,
+    check_hygiene,
+    create_demo_song,
+    format_clock,
+    load_ultrastar_file,
+    parse_version_tuple,
+    pitch_to_name,
+    populate_mock_pitch_candidates,
+    save_ultrastar_file,
+)
+from .panels import InspectorPanel, LineListPanel, LyricsStripPanel, TransportBar
+from .piano_roll import ModifyNoteCommand, PianoRollContainer, SnapshotProjectCommand
+from .theme import apply_dark_theme
+
+
+def _app_icon_path() -> Optional[str]:
+    """Locate the bundled application icon (source tree or PyInstaller bundle)."""
+    name = "icon.ico" if sys.platform == "win32" else "icon.png"
+    if getattr(sys, "frozen", False):
+        candidate = os.path.join(getattr(sys, "_MEIPASS", ""), name)
+    else:
+        candidate = os.path.join(os.path.dirname(os.path.dirname(__file__)), "binaries", name)
+    return candidate if os.path.isfile(candidate) else None
+
+
+class SongEditorWindow(QMainWindow):
+    """Main Yass-inspired Song Editor window for ultrastar_pitch."""
+
+    _audio_decoded = Signal(int, object, object, object, object)
+
+    def __init__(self, project: Optional[SongProject] = None, detection_pipeline=None):
+        super().__init__()
+        self.detection_pipeline = detection_pipeline
+        self.project: SongProject = project or create_demo_song()
+        self.undo_stack = QUndoStack(self)
+        self._header_dirty = False
+        self._issues = check_hygiene(self.project)
+        self._syncing_from_lyrics = False
+
+        icon_path = _app_icon_path()
+        if icon_path:
+            self.setWindowIcon(QIcon(icon_path))
+
+        # Real-time audio engine (miniaudio + MIDI synth + metronome + headless fallback)
+        self.audio = AudioEngine()
+        self._audio_decoded.connect(self._on_audio_decoded)
+
+        # 60 FPS UI playhead sync timer
+        self._playing = False
+        self._play_stop_ms: Optional[float] = None
+        self._playback_speed = 1.0
+        self._midi_enabled = False
+        self._playback_midi_active = False
+        self._metronome_enabled = False
+        self._last_play_beat: Optional[int] = None
+        self._play_timer = QTimer(self)
+        self._play_timer.setInterval(16)
+        self._play_timer.timeout.connect(self._on_play_tick)
+
+        # Simulated async pipeline job state
+        self._job_timer = QTimer(self)
+        self._job_timer.setInterval(70)
+        self._job_timer.timeout.connect(self._on_job_tick)
+        self._job_steps: List[Tuple[int, str]] = []
+        self._job_progress = 0
+        self._job_on_finish = None
+
+        self.resize(1460, 880)
+        self._build_menus()
+        self._build_toolbar()
+        self._build_central()
+        self._connect_signals()
+        if self.detection_pipeline is not None:
+            self.inspector.chk_fix_all.setChecked(bool(getattr(self.detection_pipeline, "fixes", ())))
+
+        # Select an interesting initial note in line 2 (index 2: uncertain line + RMVPE mismatch!)
+        # and frame lines 1..2 cleanly in multi-line view
+        initial_note = self.project.notes[0].id if self.project.notes else None
+        if self.project.file_path is None:
+            for n in self.project.notes:
+                if n.text.strip() == "time":
+                    initial_note = n.id
+                    break
+        self._refresh_all(select_note_id=initial_note, ensure_visible=False)
+        if self.project.file_path is None:
+            self.roll.px_per_beat = 11.5
+            self.roll.center_on_line(2, fit_zoom=False)
+            self.roll.set_playhead_ms(self.project.beat_to_ms(124))
+            self._update_clock(self.roll.playhead_ms)
+        else:
+            self.roll.fit_initial_view()
+            warn_note = (
+                f" • {len(self.project.parser_warnings)} parser warning(s)"
+                if self.project.parser_warnings
+                else ""
+            )
+            self.transport.hide_job(
+                f"Loaded: {os.path.basename(self.project.file_path)} ({len(self.project.notes)} notes{warn_note})"
+            )
+        self._app_filter_installed = False
+        app = QApplication.instance()
+        if app is not None:
+            app.installEventFilter(self)
+            self._app_filter_installed = True
+        else:
+            self.installEventFilter(self)
+        self.roll.setFocus()
+        self._begin_audio_load()
+
+    # ----------------------------------------------------------------------- #
+    # UI construction
+    # ----------------------------------------------------------------------- #
+
+    def _build_menus(self) -> None:
+        mb = self.menuBar()
+
+        # File
+        m_file = mb.addMenu("File")
+        act_open = QAction("Open UltraStar File…", self)
+        act_open.setShortcut(QKeySequence.StandardKey.Open)
+        act_open.triggered.connect(self._open_file)
+        m_file.addAction(act_open)
+
+        act_demo = QAction("Restore Demo Song", self)
+        act_demo.triggered.connect(self._load_demo)
+        m_file.addAction(act_demo)
+
+        m_file.addSeparator()
+        act_save = QAction("Save", self)
+        act_save.setShortcut(QKeySequence.StandardKey.Save)
+        act_save.triggered.connect(self._save_file)
+        m_file.addAction(act_save)
+
+        act_save_as = QAction("Save As…", self)
+        act_save_as.setShortcut(QKeySequence.StandardKey.SaveAs)
+        act_save_as.triggered.connect(self._save_file_as)
+        m_file.addAction(act_save_as)
+
+        m_file.addSeparator()
+        act_quit = QAction("Quit", self)
+        act_quit.setShortcut(QKeySequence.StandardKey.Quit)
+        act_quit.triggered.connect(self.close)
+        m_file.addAction(act_quit)
+
+        # Edit
+        m_edit = mb.addMenu("Edit")
+        self.act_undo = self.undo_stack.createUndoAction(self, "Undo")
+        self.act_undo.setShortcut(QKeySequence.StandardKey.Undo)
+        self.act_redo = self.undo_stack.createRedoAction(self, "Redo")
+        self.act_redo.setShortcut(QKeySequence.StandardKey.Redo)
+        m_edit.addAction(self.act_undo)
+        m_edit.addAction(self.act_redo)
+        m_edit.addSeparator()
+
+        act_split = QAction("Split Note (S)", self)
+        act_split.triggered.connect(self._split_selected_note)
+        act_merge = QAction("Merge with Next Note (M)", self)
+        act_merge.triggered.connect(self._merge_selected_note)
+        m_edit.addAction(act_split)
+        m_edit.addAction(act_merge)
+
+        # View
+        m_view = mb.addMenu("View")
+
+        bg_group = QActionGroup(self)
+        bg_group.setExclusive(True)
+        self._bg_actions = {}
+        for mode, label in (
+            ("none", "Background: Off"),
+            ("waveform", "Background: Waveform"),
+            ("spectrum_mix", "Background: Spectrum (Mix)"),
+            ("spectrum_vocals", "Background: Vocal Spectrum"),
+        ):
+            a = QAction(label, self, checkable=True)
+            a.setChecked(mode == "none")
+            a.triggered.connect(lambda checked=False, m=mode: self._set_background_mode(m))
+            bg_group.addAction(a)
+            m_view.addAction(a)
+            self._bg_actions[mode] = a
+
+        m_view.addSeparator()
+        self.act_spec_short = QAction("Spectrum: Short Window 64 ms (1024 → 4096)", self, checkable=True)
+        self.act_spec_short.setChecked(False)
+        self.act_spec_short.triggered.connect(self._set_spectrum_short_window)
+        m_view.addAction(self.act_spec_short)
+
+        self.act_harmonics = QAction("Note Multiples on Overtones (2–5×)", self, checkable=True)
+        self.act_harmonics.setChecked(False)
+        self.act_harmonics.triggered.connect(self._set_show_harmonics)
+        m_view.addAction(self.act_harmonics)
+
+        m_view.addSeparator()
+        y_group = QActionGroup(self)
+        y_group.setExclusive(True)
+        self._y_actions = {}
+        for ymode, label in (
+            ("song", "Vertical Axis: Song Range (Static)"),
+            ("harmonics", "Vertical Axis: Song + Overtones"),
+        ):
+            a = QAction(label, self, checkable=True)
+            a.setChecked(ymode == "song")
+            a.triggered.connect(lambda checked=False, m=ymode: self._set_vertical_mode(m))
+            y_group.addAction(a)
+            m_view.addAction(a)
+            self._y_actions[ymode] = a
+
+        m_view.addSeparator()
+        self._overlay_actions = {}
+        for label, attr, default_on in (
+            ("Show RMVPE Pitch Curve", "show_rmvpe", True),
+            ("Show Top-3 Pitch Candidates", "show_pitch_candidates", False),
+            ("Show CueNet Onsets", "show_onsets", True),
+            ("Show Original Pitch Diff", "show_original_ghosts", True),
+        ):
+            a = QAction(label, self, checkable=True)
+            a.setChecked(default_on)
+            a.triggered.connect(lambda c, k=attr: self._toggle_overlay(k, c))
+            m_view.addAction(a)
+            self._overlay_actions[attr] = a
+
+        # Playback
+        m_play = mb.addMenu("Playback")
+        act_play_sel = QAction("Play Selection / Stop (Space)", self)
+        act_play_sel.triggered.connect(self._toggle_play_selection)
+        act_play_sel_midi = QAction("Play Selection – MIDI (Shift+Space)", self)
+        act_play_sel_midi.triggered.connect(lambda: self._play_selected_notes(midi_mode="midi"))
+        act_play_sel_both = QAction("Play Selection – Audio + MIDI (Ctrl+Space)", self)
+        act_play_sel_both.triggered.connect(lambda: self._play_selected_notes(midi_mode="both"))
+        act_play_cont = QAction("Play / Pause from Playhead", self)
+        act_play_cont.triggered.connect(self._toggle_play)
+        act_play_line = QAction("Play Active Line (P)", self)
+        act_play_line.triggered.connect(lambda: self._play_active_line())
+        act_play_line_midi = QAction("Play Active Line – MIDI (Shift+P)", self)
+        act_play_line_midi.triggered.connect(lambda: self._play_active_line(midi_mode="midi"))
+        act_play_before = QAction("Play Before Selection (B)", self)
+        act_play_before.triggered.connect(lambda: self._play_before())
+        act_play_after = QAction("Play After Selection (N)", self)
+        act_play_after.triggered.connect(lambda: self._play_after())
+        for a in (
+            act_play_sel,
+            act_play_sel_midi,
+            act_play_sel_both,
+            act_play_cont,
+        ):
+            m_play.addAction(a)
+        m_play.addSeparator()
+        for a in (act_play_line, act_play_line_midi, act_play_before, act_play_after):
+            m_play.addAction(a)
+        m_play.addSeparator()
+        self.act_midi = QAction("MIDI Playback (I)", self, checkable=True)
+        self.act_midi.setChecked(False)
+        self.act_midi.triggered.connect(self._set_midi_enabled)
+        self.act_metronome = QAction("Metronome (K)", self, checkable=True)
+        self.act_metronome.setChecked(False)
+        self.act_metronome.triggered.connect(self._set_metronome_enabled)
+        m_play.addAction(self.act_midi)
+        m_play.addAction(self.act_metronome)
+
+        # Analysis
+        m_ai = mb.addMenu("Analysis")
+        act_pitch = QAction("Detect Pitches (Mock)", self)
+        act_pitch.triggered.connect(self._run_pitch_detection_mock)
+        act_lyrics = QAction("Create from Lyrics…", self)
+        act_lyrics.triggered.connect(self._open_lyrics_dialog)
+        act_fix = QAction("Run DRC Auto-Fix", self)
+        act_fix.triggered.connect(self._run_autofix)
+        act_models = QAction("Manage Models…", self)
+        act_models.triggered.connect(self._open_models_dialog)
+        for a in (act_pitch, act_lyrics, act_fix, act_models):
+            m_ai.addAction(a)
+
+        # Help
+        m_help = mb.addMenu("Help")
+        act_keys = QAction("Keyboard Shortcuts…", self)
+        act_keys.triggered.connect(lambda: ShortcutsDialog(self).exec())
+        m_help.addAction(act_keys)
+
+    def _build_toolbar(self) -> None:
+        tb = QToolBar("Main Toolbar")
+        tb.setMovable(False)
+        tb.setIconSize(QSize(16, 16))
+        self.addToolBar(tb)
+
+        # File & Undo
+        btn_open = QPushButton("Open…")
+        btn_open.clicked.connect(self._open_file)
+        tb.addWidget(btn_open)
+
+        btn_save = QPushButton("Save")
+        btn_save.setToolTip("Save note file (Ctrl+S)")
+        btn_save.clicked.connect(self._save_file)
+        tb.addWidget(btn_save)
+
+        tb.addSeparator()
+
+        self.btn_undo = QPushButton("↶")
+        self.btn_undo.setToolTip("Undo (Ctrl+Z)")
+        self.btn_undo.setFixedWidth(32)
+        self.btn_undo.clicked.connect(self.undo_stack.undo)
+        self.btn_redo = QPushButton("↷")
+        self.btn_redo.setToolTip("Redo (Ctrl+Y)")
+        self.btn_redo.setFixedWidth(32)
+        self.btn_redo.clicked.connect(self.undo_stack.redo)
+        tb.addWidget(self.btn_undo)
+        tb.addWidget(self.btn_redo)
+
+        tb.addSeparator()
+
+        # Background mode pills (Off by default; Waveform / Spectrum / Vocal Spectrum)
+        self._bg_buttons = {}
+        for mode, label, tip in (
+            ("waveform", "Waveform", "Waveform background (W to cycle)"),
+            ("spectrum_mix", "Spectrum", "Log-frequency spectrogram of mix (MIDI C2–C7, Magma, key W)"),
+            ("spectrum_vocals", "Vocal Spectrum", "Log-frequency spectrogram of vocals (MIDI C2–C7, Magma, key W)"),
+        ):
+            btn = QPushButton(label)
+            btn.setCheckable(True)
+            btn.setChecked(False)
+            btn.setProperty("role", "pill")
+            btn.setToolTip(tip)
+            btn.clicked.connect(lambda checked, m=mode: self._on_bg_button_clicked(m, checked))
+            tb.addWidget(btn)
+            self._bg_buttons[mode] = btn
+
+        tb.addSeparator()
+
+        # Overlay pills (Candidates OFF by default)
+        self.btn_ov_rmvpe = QPushButton("RMVPE")
+        self.btn_ov_cands = QPushButton("Candidates")
+        self.btn_ov_cands.setToolTip(
+            "Show clickable Top-3 pitch candidates on the Piano-Roll (key C, select with 1/2/3)"
+        )
+        self.btn_ov_onsets = QPushButton("Onsets")
+        self.btn_ov_ghost = QPushButton("Original Diff")
+        self._overlay_buttons = {}
+        for btn, attr, default_on in (
+            (self.btn_ov_rmvpe, "show_rmvpe", True),
+            (self.btn_ov_cands, "show_pitch_candidates", False),
+            (self.btn_ov_onsets, "show_onsets", True),
+            (self.btn_ov_ghost, "show_original_ghosts", True),
+        ):
+            btn.setCheckable(True)
+            btn.setChecked(default_on)
+            btn.setProperty("role", "pill")
+            btn.toggled.connect(lambda c, k=attr: self._toggle_overlay(k, c))
+            tb.addWidget(btn)
+            self._overlay_buttons[attr] = btn
+
+        # Spacer pushing pipeline actions to the right
+        spacer = QWidget()
+        spacer.setSizePolicy(spacer.sizePolicy().horizontalPolicy().Expanding, spacer.sizePolicy().verticalPolicy())
+        tb.addWidget(spacer)
+
+        # Pipeline actions
+        self.btn_detect = QPushButton("Detect Pitches")
+        self.btn_detect.setProperty("role", "primary")
+        self.btn_detect.setToolTip("Simulates the ultrastar_pitch DetectionPipeline (PitchNet + RMVPE + Context GRU)")
+        self.btn_detect.clicked.connect(self._run_pitch_detection_mock)
+        tb.addWidget(self.btn_detect)
+
+        btn_lyrics = QPushButton("From Lyrics…")
+        btn_lyrics.setToolTip("Automatic timing from audio + lyrics (TimingPipeline)")
+        btn_lyrics.clicked.connect(self._open_lyrics_dialog)
+        tb.addWidget(btn_lyrics)
+
+        # Prevent toolbar buttons from stealing keyboard focus (so Space always plays instead of re-clicking Open...)
+        for btn in tb.findChildren(QPushButton):
+            btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+
+    def _build_central(self) -> None:
+        root = QWidget()
+        v = QVBoxLayout(root)
+        v.setContentsMargins(0, 0, 0, 0)
+        v.setSpacing(0)
+
+        # Top song metadata ribbon (compact)
+        ribbon = QWidget()
+        ribbon.setStyleSheet("background-color: #161a22; border-bottom: 1px solid #2f3646;")
+        rl = QHBoxLayout(ribbon)
+        rl.setContentsMargins(12, 5, 12, 5)
+        rl.setSpacing(12)
+        self.song_title_lbl = QLabel("")
+        self.song_title_lbl.setStyleSheet("font-weight: 600; font-size: 13px;")
+        self.song_meta_lbl = QLabel("")
+        self.song_meta_lbl.setProperty("role", "muted")
+
+        # Duet voice switcher (All | P1 | P2), shown automatically for duet files
+        self._voice_host = QWidget()
+        self._voice_layout = QHBoxLayout(self._voice_host)
+        self._voice_layout.setContentsMargins(0, 0, 0, 0)
+        self._voice_layout.setSpacing(3)
+        self._voice_group = QButtonGroup(self)
+        self._voice_group.setExclusive(True)
+        self._voice_buttons: dict[Optional[int], QPushButton] = {}
+        self._voice_host.setVisible(False)
+
+        self.song_badge_lbl = QLabel(f"v{__version__}")
+        self.song_badge_lbl.setProperty("role", "badge-info")
+        rl.addWidget(self.song_title_lbl)
+        rl.addWidget(self.song_meta_lbl)
+        rl.addStretch(1)
+        rl.addWidget(self._voice_host)
+        rl.addWidget(self.song_badge_lbl)
+        v.addWidget(ribbon)
+
+        # Main horizontal splitter: Left Line List | Center (Piano-Roll + Lyrics Strip) | Right Inspector
+        hsplit = QSplitter(Qt.Orientation.Horizontal)
+
+        self.line_panel = LineListPanel()
+        hsplit.addWidget(self.line_panel)
+
+        center_split = QSplitter(Qt.Orientation.Vertical)
+        self.roll_container = PianoRollContainer(self.project)
+        self.roll = self.roll_container.roll
+        self.lyrics_strip = LyricsStripPanel()
+        center_split.addWidget(self.roll_container)
+        center_split.addWidget(self.lyrics_strip)
+        center_split.setStretchFactor(0, 5)
+        center_split.setStretchFactor(1, 1)
+        hsplit.addWidget(center_split)
+
+        self.inspector = InspectorPanel()
+        hsplit.addWidget(self.inspector)
+
+        hsplit.setStretchFactor(0, 0)
+        hsplit.setStretchFactor(1, 1)
+        hsplit.setStretchFactor(2, 0)
+        hsplit.setSizes([258, 862, 340])
+
+        v.addWidget(hsplit, 1)
+
+        # Bottom Transport & Status Bar
+        self.transport = TransportBar()
+        for btn in self.transport.findChildren(QPushButton):
+            btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        for btn in self.lyrics_strip.findChildren(QPushButton):
+            btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        v.addWidget(self.transport)
+
+        self.setCentralWidget(root)
+
+    def _connect_signals(self) -> None:
+        self.undo_stack.canUndoChanged.connect(self.btn_undo.setEnabled)
+        self.undo_stack.canRedoChanged.connect(self.btn_redo.setEnabled)
+        self.undo_stack.cleanChanged.connect(self._on_undo_clean_changed)
+        self.btn_undo.setEnabled(False)
+        self.btn_redo.setEnabled(False)
+
+        # Piano-Roll signals
+        self.roll.selection_changed.connect(self._on_selection_changed)
+        self.roll.line_activated.connect(self._on_line_activated)
+        self.roll.playhead_changed.connect(self._update_clock)
+        self.roll.playhead_scrubbed.connect(self.audio.seek)
+        self.roll.pitch_clicked.connect(self.audio.preview_pitch)
+        self.roll.viewport_changed.connect(
+            lambda: self.transport.set_zoom_values(self.roll.px_per_beat, self.roll.px_per_semi)
+        )
+        self.roll.note_edit_committed.connect(self._commit_note_edit)
+        self.roll.notes_batch_edit_committed.connect(self._commit_notes_batch_edit)
+        self.roll.candidate_pitch_selected.connect(self._apply_candidate_pitch)
+        self.roll.spectrum_options_changed.connect(self._sync_spectrum_menu_state)
+        self.roll.status_hint.connect(lambda msg: self.transport.hide_job(msg))
+
+        # Left Line Navigator
+        self.line_panel.line_selected.connect(self._jump_to_line)
+
+        # Bottom Lyrics Strip
+        self.lyrics_strip.note_clicked.connect(lambda nid: self.roll.select_note(nid, ensure_visible=True))
+        self.lyrics_strip.split_requested.connect(self._split_selected_note)
+        self.lyrics_strip.merge_requested.connect(self._merge_selected_note)
+        self.lyrics_strip.snap_rmvpe_requested.connect(
+            lambda: self.roll.selected_note_id and self._snap_note_to_rmvpe(self.roll.selected_note_id)
+        )
+        self.lyrics_strip.set_anchor_requested.connect(self._set_anchor_at_playhead)
+
+        # Right Inspector
+        self.inspector.note_property_changed.connect(self._commit_note_edit)
+        self.inspector.snap_note_to_rmvpe.connect(self._snap_note_to_rmvpe)
+        self.inspector.apply_candidate_pitch.connect(self._apply_candidate_pitch)
+        self.inspector.revert_note_pitch.connect(self._revert_note_pitch)
+        self.inspector.retime_with_anchor.connect(self._run_cached_retime_mock)
+        self.inspector.clear_line_anchor.connect(self._clear_line_anchor)
+        self.inspector.linebreak_changed.connect(self._change_linebreak)
+        self.inspector.issue_clicked.connect(self._jump_to_issue)
+        self.inspector.autofix_requested.connect(self._run_autofix)
+        self.inspector.header_changed.connect(self._on_header_changed)
+        self.inspector.bpm_gap_changed.connect(self._on_bpm_gap_changed)
+        self.inspector.manage_models_requested.connect(self._open_models_dialog)
+        self.inspector.lyrics_selection_changed.connect(self._on_lyrics_selection)
+        self.inspector.play_selection_requested.connect(self._play_selected_notes)
+
+        # Bottom Transport
+        self.transport.play_toggle_requested.connect(self._toggle_play)
+        self.transport.stop_requested.connect(self._stop_playback)
+        self.transport.rewind_line_requested.connect(self._rewind_active_line)
+        self.transport.play_before_requested.connect(self._play_before)
+        self.transport.play_page_requested.connect(self._play_active_line)
+        self.transport.play_after_requested.connect(self._play_after)
+        self.transport.audio_source_changed.connect(self._on_audio_source_changed)
+        self.transport.midi_toggled.connect(self._set_midi_enabled)
+        self.transport.metronome_toggled.connect(self._set_metronome_enabled)
+        self.transport.speed_changed.connect(self._on_speed_changed)
+        self.transport.hzoom_changed.connect(lambda v: self.roll.set_zoom(px_per_beat=float(v)))
+        self.transport.vzoom_changed.connect(lambda v: self.roll.set_zoom(px_per_semi=float(v)))
+        self.transport.fit_line_requested.connect(lambda: self.roll.fit_line(self.roll.active_line_index))
+        self.transport.cancel_job_requested.connect(self._cancel_job)
+
+    # ----------------------------------------------------------------------- #
+    # Refresh & synchronization
+    # ----------------------------------------------------------------------- #
+
+    def _refresh_all(
+        self,
+        select_note_id: Optional[int] = None,
+        ensure_visible: bool = False,
+        select_note_ids: Optional[List[int]] = None,
+    ) -> None:
+        self._issues = check_hygiene(self.project)
+        self.roll.set_issues(self._issues)
+        if select_note_ids is not None:
+            self.roll.select_notes(select_note_ids, ensure_visible=ensure_visible)
+        elif select_note_id is not None:
+            self.roll.select_note(select_note_id, ensure_visible=ensure_visible)
+
+        mod = " •" if self.project.modified else ""
+        self.setWindowTitle(f"{self.project.title_display}{mod} – ultrastar_pitch {__version__}")
+        self.song_title_lbl.setText(f"{self.project.title_display}{mod}")
+        fmt_tag = (
+            f"v{'.'.join(str(x) for x in self.project.version)}"
+            if self.project.version is not None
+            else "legacy"
+        )
+        duet_tag = f"  •  Duet ({'/'.join(f'P{v}' for v in self.project.voices)})" if self.project.is_duet else ""
+        self.song_meta_lbl.setText(
+            f"BPM {self.project.bpm:g}  •  GAP {self.project.gap_ms:g} ms  •  "
+            f"{len(self.project.lines)} lines  •  {len(self.project.notes)} notes  •  {fmt_tag}{duet_tag}"
+        )
+        self._refresh_voice_switcher()
+
+        sel_ids = self.roll.ordered_selected_note_ids()
+        self.line_panel.refresh(self.project, self._issues, self.roll.active_line_index)
+        self.lyrics_strip.refresh(
+            self.project, self.roll.active_line_index, self.roll.selected_note_id, sel_ids
+        )
+        self.inspector.refresh(
+            self.project,
+            self.roll.selected_note_id,
+            self.roll.active_line_index,
+            self._issues,
+            selected_note_ids=sel_ids,
+            scroll_lyrics=not self._syncing_from_lyrics,
+        )
+        self._update_clock(self.roll.playhead_ms)
+        self.audio.sync_project(self.project)
+        self.roll.update()
+        self.roll_container.minimap.update()
+
+    def _on_selection_changed(self, note_id: Optional[int], selected_ids: List[int]) -> None:
+        self.lyrics_strip.refresh(self.project, self.roll.active_line_index, note_id, selected_ids)
+        self.inspector.refresh(
+            self.project,
+            note_id,
+            self.roll.active_line_index,
+            self._issues,
+            selected_note_ids=selected_ids,
+            scroll_lyrics=not self._syncing_from_lyrics,
+        )
+
+    def _on_lyrics_selection(self, note_ids: List[int], granularity: str, auto_zoom: bool) -> None:
+        if not note_ids:
+            return
+        self._syncing_from_lyrics = True
+        try:
+            self.roll.select_notes(
+                note_ids,
+                ensure_visible=not auto_zoom,
+                fit_selection=auto_zoom,
+                granularity=granularity,
+                sync_playhead=True,
+            )
+            self.line_panel.set_active_line(self.roll.active_line_index)
+        finally:
+            self._syncing_from_lyrics = False
+
+        desc = self.inspector.lyrics_panel.editor.describe_selection(note_ids)
+        self.transport.hide_job(f"Lyrics selection: {desc}")
+
+    def _on_line_activated(self, line_index: int) -> None:
+        self.line_panel.set_active_line(line_index)
+        sel_ids = self.roll.ordered_selected_note_ids()
+        self.lyrics_strip.refresh(self.project, line_index, self.roll.selected_note_id, sel_ids)
+        self.inspector.refresh(
+            self.project,
+            self.roll.selected_note_id,
+            line_index,
+            self._issues,
+            selected_note_ids=sel_ids,
+            scroll_lyrics=not self._syncing_from_lyrics,
+        )
+
+    def _update_clock(self, ms: float) -> None:
+        beat = self.project.ms_to_beat(ms)
+        self.transport.set_clock(ms, self.project.total_ms, beat)
+        if not self._playing:
+            self.inspector.set_playhead_note(None)
+            self.roll.set_playing_midi_pitch(None)
+            return
+        active_note: Optional[Note] = None
+        for n in self.project.notes:
+            if n.start <= beat < n.end:
+                active_note = n
+                break
+        self.inspector.set_playhead_note(active_note.id if active_note is not None else None)
+        self.roll.set_playing_midi_pitch(
+            active_note.pitch if (self._playback_midi_active and active_note is not None) else None
+        )
+        if self._metronome_enabled:
+            step = musical_beat_step(self.project.ms_per_beat, self.project.version_major)
+            cur_click = int(math.floor(beat / step))
+            if self._last_play_beat is None or cur_click != self._last_play_beat:
+                self._last_play_beat = cur_click
+                self.transport.pulse_metronome_beat(downbeat=(cur_click % 4 == 0))
+
+    # ----------------------------------------------------------------------- #
+    # Editing commands (all undoable via QUndoStack)
+    # ----------------------------------------------------------------------- #
+
+    def _commit_note_edit(
+        self, note_id: int, old_state: tuple, new_state: tuple, description: str
+    ) -> None:
+        cmd = ModifyNoteCommand(
+            self.project,
+            note_id,
+            old_state,
+            new_state,
+            on_applied=lambda nid: self._refresh_all(select_note_id=nid),
+            description=description,
+        )
+        self.undo_stack.push(cmd)
+
+    def _commit_notes_batch_edit(
+        self, old_notes: List[Note], new_notes: List[Note], description: str
+    ) -> None:
+        sel_ids = self.roll.ordered_selected_note_ids()
+        old_lines = copy.deepcopy(self.project.lines)
+        self.undo_stack.push(
+            SnapshotProjectCommand(
+                self.project,
+                old_notes,
+                old_lines,
+                new_notes,
+                old_lines,
+                on_applied=lambda ids=sel_ids: self._refresh_all(select_note_ids=ids),
+                description=description,
+            )
+        )
+
+    def _snap_note_to_rmvpe(self, note_id: int) -> None:
+        note = self.project.note_by_id(note_id)
+        if note is None or note.rmvpe_pitch is None:
+            return
+        new_pitch = int(round(note.rmvpe_pitch))
+        if new_pitch == note.pitch:
+            return
+        old = (note.start, note.duration, note.pitch, note.kind, note.text)
+        new = (note.start, note.duration, new_pitch, note.kind, note.text)
+        self._commit_note_edit(note.id, old, new, "Snap pitch to RMVPE")
+        self.transport.hide_job(f"Snapped '{note.text.strip()}' to {pitch_to_name(new_pitch)} (RMVPE)")
+
+    def _apply_candidate_pitch(self, note_id: int, target_pitch: int) -> None:
+        note = self.project.note_by_id(note_id)
+        if note is None or note.pitch == target_pitch:
+            return
+        old = (note.start, note.duration, note.pitch, note.kind, note.text)
+        new = (note.start, note.duration, target_pitch, note.kind, note.text)
+        self._commit_note_edit(note.id, old, new, "Apply candidate pitch")
+        self.transport.hide_job(f"Set '{note.text.strip()}' to candidate {pitch_to_name(target_pitch)}")
+
+    def _revert_note_pitch(self, note_id: int) -> None:
+        note = self.project.note_by_id(note_id)
+        if note is None or note.original_pitch is None or note.original_pitch == note.pitch:
+            return
+        old = (note.start, note.duration, note.pitch, note.kind, note.text)
+        new = (note.start, note.duration, note.original_pitch, note.kind, note.text)
+        self._commit_note_edit(note.id, old, new, "Revert to original pitch")
+
+    def _split_selected_note(self) -> None:
+        if self.roll.selected_note_id is None:
+            return
+        note = self.project.note_by_id(self.roll.selected_note_id)
+        if note is None or note.duration < 2:
+            self.transport.hide_job("Note is too short to split (min. 2 beats)")
+            return
+        old_notes = copy.deepcopy(self.project.notes)
+        old_lines = copy.deepcopy(self.project.lines)
+
+        new_notes = copy.deepcopy(self.project.notes)
+        target = next(n for n in new_notes if n.id == note.id)
+        left_dur = target.duration // 2
+        right_dur = target.duration - left_dur
+        right_note = Note(
+            id=self.project.next_note_id(),
+            kind=target.kind,
+            start=target.start + left_dur,
+            duration=right_dur,
+            pitch=target.pitch,
+            text=" ~",
+            line_index=target.line_index,
+            voice=target.voice,
+            original_pitch=target.original_pitch,
+            rmvpe_pitch=target.rmvpe_pitch,
+        )
+        target.duration = left_dur
+        idx = new_notes.index(target)
+        new_notes.insert(idx + 1, right_note)
+
+        self.undo_stack.push(
+            SnapshotProjectCommand(
+                self.project, old_notes, old_lines, new_notes, old_lines,
+                on_applied=lambda: self._refresh_all(select_note_id=note.id),
+                description="Split note",
+            )
+        )
+        self.transport.hide_job(f"Split note '{note.text.strip()}' (+ melisma '~')")
+
+    def _merge_selected_note(self) -> None:
+        if self.roll.selected_note_id is None:
+            return
+        line_notes = self.project.notes_in_line(self.roll.active_line_index)
+        idx = next((i for i, n in enumerate(line_notes) if n.id == self.roll.selected_note_id), -1)
+        if idx < 0 or idx + 1 >= len(line_notes):
+            self.transport.hide_job("No following note in this line to merge")
+            return
+        first, second = line_notes[idx], line_notes[idx + 1]
+        old_notes = copy.deepcopy(self.project.notes)
+        old_lines = copy.deepcopy(self.project.lines)
+
+        new_notes = copy.deepcopy(self.project.notes)
+        t_first = next(n for n in new_notes if n.id == first.id)
+        t_second = next(n for n in new_notes if n.id == second.id)
+        t_first.duration = max(1, t_second.end - t_first.start)
+        if t_second.text.strip() != "~":
+            t_first.text = (t_first.text.rstrip("-") + t_second.text)
+        new_notes.remove(t_second)
+
+        self.undo_stack.push(
+            SnapshotProjectCommand(
+                self.project, old_notes, old_lines, new_notes, old_lines,
+                on_applied=lambda: self._refresh_all(select_note_id=first.id),
+                description="Merge notes",
+            )
+        )
+        self.transport.hide_job("Notes merged")
+
+    def _run_autofix(self) -> None:
+        old_notes = copy.deepcopy(self.project.notes)
+        old_lines = copy.deepcopy(self.project.lines)
+        old_extra = (
+            self.project.has_end_marker,
+            list(self.project.trailing_lines_after_end),
+            list(self.project.voices),
+        )
+        candidate = copy.deepcopy(self.project)
+        count = apply_hygiene_fixes(candidate)
+        if count == 0:
+            self.transport.hide_job("No fixable DRC issues found")
+            return
+        new_extra = (
+            candidate.has_end_marker,
+            list(candidate.trailing_lines_after_end),
+            list(candidate.voices),
+        )
+        self.undo_stack.push(
+            SnapshotProjectCommand(
+                self.project, old_notes, old_lines, candidate.notes, candidate.lines,
+                on_applied=lambda: self._refresh_all(select_note_id=self.roll.selected_note_id),
+                description="DRC Auto-Fix",
+                old_extra=old_extra,
+                new_extra=new_extra,
+            )
+        )
+        self.transport.hide_job(f"DRC Auto-Fix: {count} fix(es) applied (Ctrl+Z to undo)")
+
+    def _change_linebreak(self, line_index: int, new_beat: int) -> None:
+        if not (1 <= line_index < len(self.project.lines)):
+            return
+        if self.project.lines[line_index].break_beat == new_beat:
+            return
+        old_notes = copy.deepcopy(self.project.notes)
+        old_lines = copy.deepcopy(self.project.lines)
+        new_lines = copy.deepcopy(self.project.lines)
+        new_lines[line_index].break_beat = new_beat
+        self.undo_stack.push(
+            SnapshotProjectCommand(
+                self.project, old_notes, old_lines, old_notes, new_lines,
+                on_applied=lambda: self._refresh_all(select_note_id=self.roll.selected_note_id),
+                description="Move line break",
+            )
+        )
+
+    def _set_anchor_at_playhead(self) -> None:
+        li = self.roll.active_line_index
+        if not (0 <= li < len(self.project.lines)):
+            return
+        self.project.lines[li].anchor_ms = self.roll.playhead_ms
+        self.project.modified = True
+        self._refresh_all(select_note_id=self.roll.selected_note_id)
+        self.transport.hide_job(
+            f"Anchor @{format_clock(self.roll.playhead_ms)} set for line {li + 1} – ready to retime"
+        )
+
+    def _clear_line_anchor(self, line_index: int) -> None:
+        if 0 <= line_index < len(self.project.lines):
+            self.project.lines[line_index].anchor_ms = None
+            self._refresh_all(select_note_id=self.roll.selected_note_id)
+
+    def _on_undo_clean_changed(self, clean: bool) -> None:
+        if clean and not self._header_dirty and self.project.modified:
+            self.project.modified = False
+            mod = ""
+            self.setWindowTitle(f"{self.project.title_display}{mod} – ultrastar_pitch {__version__}")
+            self.song_title_lbl.setText(f"{self.project.title_display}{mod}")
+
+    def _on_header_changed(self, key: str, value: str) -> None:
+        clean = value.strip()
+        if clean:
+            if key not in self.project.headers and key not in self.project.header_order:
+                self.project.header_order.append(key)
+            self.project.headers[key] = clean
+        else:
+            self.project.headers.pop(key, None)
+        if key == "#VERSION":
+            self.project.version = parse_version_tuple(clean)
+        self._header_dirty = True
+        self.project.modified = True
+        self._refresh_all(select_note_id=self.roll.selected_note_id)
+
+    def _refresh_voice_switcher(self) -> None:
+        if not self.project.is_duet:
+            self._voice_host.setVisible(False)
+            return
+        expected_keys: List[Optional[int]] = [None] + list(self.project.voices)
+        if list(self._voice_buttons.keys()) != expected_keys:
+            for btn in self._voice_group.buttons():
+                self._voice_group.removeButton(btn)
+            while self._voice_layout.count():
+                item = self._voice_layout.takeAt(0)
+                if item.widget() is not None:
+                    item.widget().deleteLater()
+            self._voice_buttons.clear()
+            lbl = QLabel("Voice:")
+            lbl.setProperty("role", "muted")
+            self._voice_layout.addWidget(lbl)
+            for vkey in expected_keys:
+                text = "All" if vkey is None else f"P{vkey}"
+                btn = QPushButton(text)
+                btn.setCheckable(True)
+                btn.setProperty("role", "pill")
+                btn.setToolTip(
+                    "Show and edit all duet voices"
+                    if vkey is None
+                    else f"Focus {self.project.voice_label(vkey)} (dim other voice)"
+                )
+                btn.clicked.connect(lambda checked=False, v=vkey: self._set_active_voice(v))
+                self._voice_group.addButton(btn)
+                self._voice_layout.addWidget(btn)
+                self._voice_buttons[vkey] = btn
+        for vkey, btn in self._voice_buttons.items():
+            btn.blockSignals(True)
+            btn.setChecked(self.project.active_voice == vkey)
+            btn.blockSignals(False)
+        self._voice_host.setVisible(True)
+
+    def _set_active_voice(self, voice: Optional[int]) -> None:
+        if self.project.active_voice == voice:
+            return
+        self.project.active_voice = voice
+        target_id = self.roll.selected_note_id
+        if voice is not None:
+            cur = self.project.note_by_id(target_id) if target_id is not None else None
+            if cur is None or cur.voice != voice:
+                first = next((n for n in self.project.notes if n.voice == voice), None)
+                target_id = first.id if first is not None else None
+        self._refresh_all(select_note_id=target_id, ensure_visible=True)
+        label = "All voices" if voice is None else self.project.voice_label(voice)
+        self.transport.hide_job(f"Duet focus: {label}")
+
+    def _on_bpm_gap_changed(self, bpm: float, gap: float) -> None:
+        self.project.bpm = bpm
+        self.project.gap_ms = gap
+        self.project.headers["#BPM"] = f"{bpm:g}"
+        self.project.headers["#GAP"] = f"{gap:g}"
+        self._header_dirty = True
+        self.project.modified = True
+        self._refresh_all(select_note_id=self.roll.selected_note_id)
+
+    # ----------------------------------------------------------------------- #
+    # Navigation, View Modes & Overlays
+    # ----------------------------------------------------------------------- #
+
+    def _on_bg_button_clicked(self, mode: str, checked: bool) -> None:
+        self._set_background_mode(mode if checked else "none")
+
+    def _set_background_mode(self, mode: str) -> None:
+        if mode in ("spectrum_mix", "spectrum_vocals"):
+            self.transport.hide_job("Computing log-frequency spectrogram (16 kHz, MIDI C2–C7)…")
+            QApplication.processEvents()
+        is_real = self.roll.set_background_mode(mode)
+        for m, btn in self._bg_buttons.items():
+            btn.blockSignals(True)
+            btn.setChecked(m == mode)
+            btn.blockSignals(False)
+        for m, act in self._bg_actions.items():
+            act.blockSignals(True)
+            act.setChecked(m == mode)
+            act.blockSignals(False)
+
+        win_str = "64 ms / 4096 FFT" if self.roll.spectrum_short_window else "128 ms / 2048 FFT"
+        origin = "Real Audio" if is_real else "Synthetic Preview"
+        if mode == "waveform":
+            self.transport.hide_job(f"Background: Waveform ({self.roll.waveform_source.capitalize()})")
+        elif mode == "spectrum_mix":
+            self.transport.hide_job(f"Background: Spectrum (Mix • {win_str} • {origin})")
+        elif mode == "spectrum_vocals":
+            self.transport.hide_job(f"Background: Vocal Spectrum ({win_str} • {origin})")
+        else:
+            self.transport.hide_job("Background: Off")
+
+    def _cycle_background_mode(self) -> None:
+        order = ("none", "waveform", "spectrum_mix", "spectrum_vocals")
+        curr = self.roll.background_mode
+        nxt = order[(order.index(curr) + 1) % len(order)] if curr in order else "waveform"
+        self._set_background_mode(nxt)
+
+    def _set_spectrum_short_window(self, enabled: bool) -> None:
+        self.roll.set_spectrum_short_window(enabled)
+        self._sync_spectrum_menu_state()
+        self.transport.hide_job(
+            "Spectrum window: 64 ms short (n_fft=1024 → 4096)"
+            if enabled
+            else "Spectrum window: 128 ms standard (n_fft=2048)"
+        )
+
+    def _set_show_harmonics(self, enabled: bool) -> None:
+        self.roll.set_show_harmonics(enabled)
+        self._sync_spectrum_menu_state()
+        self.transport.hide_job(
+            "Overtone view (note multiples 2–5×): On" if enabled else "Overtone view: Off"
+        )
+
+    def _set_vertical_mode(self, mode: str) -> None:
+        self.roll.set_vertical_mode(mode)
+        self._sync_spectrum_menu_state()
+        self.transport.hide_job(
+            "Vertical axis: Song + Overtones (static)"
+            if mode == "harmonics"
+            else "Vertical axis: Song range (static)"
+        )
+
+    def _sync_spectrum_menu_state(self) -> None:
+        self.act_spec_short.blockSignals(True)
+        self.act_spec_short.setChecked(self.roll.spectrum_short_window)
+        self.act_spec_short.blockSignals(False)
+        self.act_harmonics.blockSignals(True)
+        self.act_harmonics.setChecked(self.roll.show_harmonics)
+        self.act_harmonics.blockSignals(False)
+        for ymode, act in self._y_actions.items():
+            act.blockSignals(True)
+            act.setChecked(self.roll.vertical_mode == ymode)
+            act.blockSignals(False)
+
+    def _toggle_overlay(self, attr: str, enabled: bool) -> None:
+        setattr(self.roll, attr, enabled)
+        if attr in self._overlay_buttons:
+            btn = self._overlay_buttons[attr]
+            btn.blockSignals(True)
+            btn.setChecked(enabled)
+            btn.blockSignals(False)
+        if attr in self._overlay_actions:
+            act = self._overlay_actions[attr]
+            act.blockSignals(True)
+            act.setChecked(enabled)
+            act.blockSignals(False)
+        self.roll.update()
+        if attr == "show_pitch_candidates":
+            has_any = any(n.has_pitch_candidates for n in self.project.notes)
+            if enabled and not has_any:
+                self.transport.hide_job(
+                    "Top-3 candidates: On – run 'Detect Pitches' (Mock) or open the Demo Song to populate"
+                )
+            else:
+                self.transport.hide_job(
+                    "Top-3 pitch candidates: On" if enabled else "Top-3 pitch candidates: Off"
+                )
+
+    def _begin_audio_load(self) -> None:
+        """Start decoding the project's local Mix & Vocals audio files in the background."""
+        self.audio.sync_project(self.project)
+        has_paths = bool(self.project.analysis.audio_mix_path or self.project.analysis.audio_vocals_path)
+        if not has_paths:
+            self.audio.mixer.set_tracks(None, None)
+            return
+        self.audio.load_project_audio_async(
+            self.project,
+            lambda gen, m44, v44, m16, v16: self._audio_decoded.emit(gen, m44, v44, m16, v16),
+        )
+
+    def _on_audio_decoded(self, gen: int, mix_44k, vocals_44k, mix_16k, vocals_16k) -> None:
+        if gen != self.audio.current_load_gen:
+            return
+        self.roll.set_decoded_audio_16k(mix_16k, vocals_16k)
+        has_mix = mix_44k is not None
+        has_voc = vocals_44k is not None
+        # If Vocals is selected but only Mix exists, switch cleanly to Mix so playback is immediately audible
+        if has_mix and not has_voc and self.transport._audio_source == "vocals":
+            self.transport.set_audio_source("mix")
+            self.audio.set_audio_source("mix")
+            self.roll.waveform_source = "mix"
+        elif has_voc and not has_mix and self.transport._audio_source == "mix":
+            self.transport.set_audio_source("vocals")
+            self.audio.set_audio_source("vocals")
+            self.roll.waveform_source = "vocals"
+        self._update_clock(self.roll.playhead_ms)
+        if has_mix and has_voc:
+            self.transport.hide_job("Audio ready: Mix + Vocals")
+        elif has_mix:
+            self.transport.hide_job("Audio ready: Mix (no vocals track)")
+        elif has_voc:
+            self.transport.hide_job("Audio ready: Vocals")
+
+    def _on_audio_source_changed(self, src: str) -> None:
+        self.audio.set_audio_source(src)
+        if src == "mute":
+            self.transport.hide_job("Audio: Muted (MIDI / Metronome only)")
+            return
+        self.roll.waveform_source = src
+        self.roll.update()
+        if src == "vocals" and not self.audio.mixer.has_track("vocals") and self.audio.mixer.has_track("mix"):
+            self.transport.hide_job("Audio: Vocals (no vocals file loaded – switch to Mix or run separation)")
+        elif src == "mix" and not self.audio.mixer.has_track("mix") and self.audio.mixer.has_track("vocals"):
+            self.transport.hide_job("Audio: Mix (no mix file loaded)")
+        else:
+            self.transport.hide_job(f"Audio & Waveform: {src.capitalize()}")
+
+    def _set_midi_enabled(self, enabled: bool) -> None:
+        self._midi_enabled = enabled
+        self.audio.set_midi_enabled(enabled)
+        self.transport.set_midi_enabled(enabled)
+        self.act_midi.blockSignals(True)
+        self.act_midi.setChecked(enabled)
+        self.act_midi.blockSignals(False)
+        if not enabled:
+            self.roll.set_playing_midi_pitch(None)
+        self.transport.hide_job("MIDI playback: On" if enabled else "MIDI playback: Off")
+
+    def _set_metronome_enabled(self, enabled: bool) -> None:
+        self._metronome_enabled = enabled
+        self._last_play_beat = None
+        self.audio.set_metronome_enabled(enabled)
+        self.transport.set_metronome_enabled(enabled)
+        self.act_metronome.blockSignals(True)
+        self.act_metronome.setChecked(enabled)
+        self.act_metronome.blockSignals(False)
+        self.transport.hide_job("Metronome: On" if enabled else "Metronome: Off")
+
+    def _on_speed_changed(self, rate: float) -> None:
+        self._playback_speed = rate
+        self.audio.set_speed(rate)
+        self.transport.hide_job(f"Playback speed: {rate:g}×")
+
+    def _jump_to_line(self, line_index: int) -> None:
+        self.roll.fit_line(line_index)
+        notes = self.project.notes_in_line(line_index)
+        if notes:
+            self.roll.select_note(notes[0].id)
+            self.roll.set_playhead_ms(self.project.beat_to_ms(notes[0].start))
+            self._update_clock(self.roll.playhead_ms)
+
+    def _jump_to_issue(self, line_index: Optional[int], note_id: Optional[int]) -> None:
+        if note_id is not None:
+            self.roll.select_note(note_id, ensure_visible=True)
+            note = self.project.note_by_id(note_id)
+            if note is not None:
+                self.roll.set_playhead_ms(self.project.beat_to_ms(note.start))
+                self._update_clock(self.roll.playhead_ms)
+        elif line_index is not None:
+            self._jump_to_line(line_index)
+        else:
+            # Header issue -> switch to Song & Pipeline tab
+            self.inspector.show_song_tab()
+
+    # ----------------------------------------------------------------------- #
+    # Real-Time Audio Playback (Yass Space / Shift / Ctrl / B / P / N)
+    # ----------------------------------------------------------------------- #
+
+    def _resolve_playback_overrides(self, midi_mode: Optional[str]) -> Tuple[Optional[bool], Optional[str], str]:
+        """
+        Map Yass modifier playback mode to (midi_override, audio_override, label_suffix):
+        - None   -> use persistent Audio & MIDI toggles as set in TransportBar
+        - 'midi' -> Shift modifier: MIDI instrument only (temporarily mutes audio track)
+        - 'both' -> Ctrl / Ctrl+Shift modifier: Audio + MIDI instrument together
+        """
+        if midi_mode == "midi":
+            return True, "mute", " [MIDI]"
+        if midi_mode == "both":
+            audio_src = self.transport._audio_source
+            if audio_src == "mute":
+                audio_src = "vocals" if self.audio.mixer.has_track("vocals") else "mix"
+            return True, audio_src, " [Audio + MIDI]"
+        return None, None, ""
+
+    def _start_playback(
+        self,
+        start_ms: float,
+        stop_ms: Optional[float] = None,
+        *,
+        midi_override: Optional[bool] = None,
+        audio_override: Optional[str] = None,
+    ) -> None:
+        effective_midi = self._midi_enabled if midi_override is None else midi_override
+        effective_audio = self.transport._audio_source if audio_override is None else audio_override
+        self._playback_midi_active = effective_midi
+
+        self.audio.sync_project(self.project)
+        self.audio.set_audio_source(effective_audio)
+        self.audio.set_midi_enabled(effective_midi)
+        self.audio.set_metronome_enabled(self._metronome_enabled)
+        self.audio.set_speed(self._playback_speed)
+        limit_ms = stop_ms if stop_ms is not None else self.project.total_ms
+        self.audio.start(start_ms, limit_ms)
+
+        self.roll.set_playhead_ms(start_ms, auto_follow=True)
+        self._play_stop_ms = limit_ms
+        self._playing = True
+        self._last_play_beat = None
+        self.transport.set_playing(True)
+        self._update_clock(start_ms)
+        self._play_timer.start()
+
+    def _stop_playback(self) -> None:
+        self._playing = False
+        self._playback_midi_active = False
+        self._play_stop_ms = None
+        self._last_play_beat = None
+        self._play_timer.stop()
+        self.audio.stop()
+        # Restore persistent TransportBar audio/MIDI toggle settings after temporary Shift/Ctrl playback
+        self.audio.set_audio_source(self.transport._audio_source)
+        self.audio.set_midi_enabled(self._midi_enabled)
+        self.transport.set_playing(False)
+        self.inspector.set_playhead_note(None)
+        self.roll.set_playing_midi_pitch(None)
+
+    def _toggle_play(self) -> None:
+        if self._playing:
+            self._stop_playback()
+        else:
+            self._start_playback(self.roll.playhead_ms)
+
+    def _toggle_play_selection(self, midi_mode: Optional[str] = None) -> None:
+        """Yass Space behavior: stop if playing, otherwise play ONLY the current selection."""
+        if self._playing:
+            self._stop_playback()
+        else:
+            self._play_selected_notes(midi_mode=midi_mode)
+
+    def _rewind_active_line(self) -> None:
+        b0, _ = self.project.line_beat_range(self.roll.active_line_index)
+        ms = self.project.beat_to_ms(b0)
+        self.audio.seek(ms)
+        self.roll.set_playhead_ms(ms, auto_follow=True)
+        self._update_clock(ms)
+
+    def _play_active_line(self, midi_mode: Optional[str] = None) -> None:
+        b0, b1 = self.project.line_beat_range(self.roll.active_line_index)
+        midi_ov, audio_ov, tag = self._resolve_playback_overrides(midi_mode)
+        self._start_playback(
+            self.project.beat_to_ms(b0),
+            self.project.beat_to_ms(b1),
+            midi_override=midi_ov,
+            audio_override=audio_ov,
+        )
+        self.transport.hide_job(f"Playing line {self.roll.active_line_index + 1} (P){tag}")
+
+    def _play_before(self, midi_mode: Optional[str] = None) -> None:
+        sel_ids = self.roll.ordered_selected_note_ids()
+        sel_notes = [n for n in self.project.notes if n.id in set(sel_ids)]
+        ref_ms = self.project.beat_to_ms(min(n.start for n in sel_notes)) if sel_notes else self.roll.playhead_ms
+        midi_ov, audio_ov, tag = self._resolve_playback_overrides(midi_mode)
+        self._start_playback(
+            max(0.0, ref_ms - 1500.0),
+            ref_ms,
+            midi_override=midi_ov,
+            audio_override=audio_ov,
+        )
+        self.transport.hide_job(f"Playing 1.5 s before selection (B){tag}")
+
+    def _play_after(self, midi_mode: Optional[str] = None) -> None:
+        sel_ids = self.roll.ordered_selected_note_ids()
+        sel_notes = [n for n in self.project.notes if n.id in set(sel_ids)]
+        ref_ms = self.project.beat_to_ms(max(n.end for n in sel_notes)) if sel_notes else self.roll.playhead_ms
+        midi_ov, audio_ov, tag = self._resolve_playback_overrides(midi_mode)
+        self._start_playback(
+            ref_ms,
+            ref_ms + 1800.0,
+            midi_override=midi_ov,
+            audio_override=audio_ov,
+        )
+        self.transport.hide_job(f"Playing after selection (N){tag}")
+
+    def _play_selected_notes(self, midi_mode: Optional[str] = None) -> None:
+        sel_ids = self.roll.ordered_selected_note_ids()
+        sel_notes = [n for n in self.project.notes if n.id in set(sel_ids)]
+        if not sel_notes:
+            self._play_active_line(midi_mode=midi_mode)
+            return
+        b0 = min(n.start for n in sel_notes)
+        b1 = max(n.end for n in sel_notes)
+        midi_ov, audio_ov, tag = self._resolve_playback_overrides(midi_mode)
+        self._start_playback(
+            self.project.beat_to_ms(b0),
+            self.project.beat_to_ms(b1),
+            midi_override=midi_ov,
+            audio_override=audio_ov,
+        )
+        desc = self.inspector.lyrics_panel.editor.describe_selection(sel_ids)
+        self.transport.hide_job(f"Playing selection: {desc}{tag}")
+
+    def _on_play_tick(self) -> None:
+        pos_ms = self.audio.position_ms
+        limit = self._play_stop_ms if self._play_stop_ms is not None else self.project.total_ms
+        if self.audio.is_finished or pos_ms >= limit:
+            self.roll.set_playhead_ms(min(pos_ms, limit), auto_follow=True)
+            self._stop_playback()
+            self._update_clock(self.roll.playhead_ms)
+            return
+        self.roll.set_playhead_ms(pos_ms, auto_follow=True)
+        self._update_clock(pos_ms)
+        self.roll_container.minimap.update()
+
+    # ----------------------------------------------------------------------- #
+    # Simulated Async Backend Jobs (Progress Bar + Cancel)
+    # ----------------------------------------------------------------------- #
+
+    def _start_simulated_job(self, steps: List[Tuple[int, str]], on_finish) -> None:
+        if self._job_timer.isActive():
+            return
+        self._job_steps = steps
+        self._job_progress = 0
+        self._job_on_finish = on_finish
+        self.btn_detect.setEnabled(False)
+        self.transport.show_job(steps[0][1], 0)
+        self._job_timer.start()
+
+    def _on_job_tick(self) -> None:
+        self._job_progress += 5
+        label = self._job_steps[-1][1]
+        for threshold, text in self._job_steps:
+            if self._job_progress <= threshold:
+                label = text
+                break
+        if self._job_progress >= 100:
+            self._job_timer.stop()
+            self.btn_detect.setEnabled(True)
+            cb = self._job_on_finish
+            self._job_on_finish = None
+            if cb:
+                cb()
+        else:
+            self.transport.show_job(label, self._job_progress)
+
+    def _cancel_job(self) -> None:
+        self._job_timer.stop()
+        self._job_on_finish = None
+        self.btn_detect.setEnabled(True)
+        self.transport.hide_job("Analysis canceled")
+
+    def _run_pitch_detection_mock(self) -> None:
+        steps = [
+            (25, "RMVPE F0 salience (Mix + Vocals)…"),
+            (55, "PitchNet classification…"),
+            (80, "Repetition pooling & key prior…"),
+            (100, "Context GRU post-processing…"),
+        ]
+
+        def finish() -> None:
+            old_notes = copy.deepcopy(self.project.notes)
+            old_lines = copy.deepcopy(self.project.lines)
+            candidate = copy.deepcopy(self.project)
+            changed = 0
+            for n in candidate.notes:
+                if n.rmvpe_pitch is not None:
+                    target = int(round(n.rmvpe_pitch))
+                    if target != n.pitch:
+                        n.original_pitch = n.pitch
+                        n.pitch = target
+                        changed += 1
+            had_cands = any(n.has_pitch_candidates for n in self.project.notes)
+            populate_mock_pitch_candidates(candidate, demo_mode=False)
+            if changed or not had_cands:
+                self.undo_stack.push(
+                    SnapshotProjectCommand(
+                        self.project, old_notes, old_lines, candidate.notes, old_lines,
+                        on_applied=lambda: self._refresh_all(select_note_id=self.roll.selected_note_id),
+                        description="Detect pitches (Mock)",
+                    )
+                )
+            if changed:
+                self.transport.hide_job(
+                    f"Pitch detection (Mock) done: {changed} note(s) updated & Top-3 candidates refreshed"
+                )
+            elif not had_cands:
+                self.transport.hide_job(
+                    f"Pitch detection (Mock) done: Top-3 candidates generated for {len(candidate.notes)} notes"
+                )
+            else:
+                self.transport.hide_job(
+                    "Pitch detection (Mock) done: all notes already match RMVPE"
+                )
+
+        self._start_simulated_job(steps, finish)
+
+    def _run_cached_retime_mock(self, line_index: int, anchor_ms: float) -> None:
+        steps = [
+            (35, "Loading analysis cache (vocals + CTC)…"),
+            (75, f"CTC alignment with anchor @{format_clock(anchor_ms)}…"),
+            (100, "CueNet onset reranker & RMVPE…"),
+        ]
+
+        def finish() -> None:
+            old_notes = copy.deepcopy(self.project.notes)
+            old_lines = copy.deepcopy(self.project.lines)
+            new_lines = copy.deepcopy(self.project.lines)
+            if 0 <= line_index < len(new_lines):
+                new_lines[line_index].anchor_ms = anchor_ms
+                new_lines[line_index].risk = 0.09
+                new_lines[line_index].status_note = f"Retimed with anchor @{format_clock(anchor_ms)}"
+            self.undo_stack.push(
+                SnapshotProjectCommand(
+                    self.project, old_notes, old_lines, old_notes, new_lines,
+                    on_applied=lambda: self._refresh_all(select_note_id=self.roll.selected_note_id),
+                    description="Retime line with @Anchor",
+                )
+            )
+            self.transport.hide_job(
+                f"Line {line_index + 1} retimed from cache in 1.4 s (Risk → 9%)"
+            )
+
+        self._start_simulated_job(steps, finish)
+
+    # ----------------------------------------------------------------------- #
+    # File I/O & Dialogs
+    # ----------------------------------------------------------------------- #
+
+    def _confirm_unsaved_changes(self) -> bool:
+        """Ask before discarding unsaved edits. Returns True if caller may proceed."""
+        if not self.project.modified:
+            return True
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setWindowTitle("Unsaved Changes")
+        box.setText(f"'{self.project.title_display}' has unsaved changes.")
+        box.setInformativeText("Do you want to save your changes before continuing?")
+        box.setStandardButtons(
+            QMessageBox.StandardButton.Save
+            | QMessageBox.StandardButton.Discard
+            | QMessageBox.StandardButton.Cancel
+        )
+        box.setDefaultButton(QMessageBox.StandardButton.Save)
+        reply = box.exec()
+        if reply == QMessageBox.StandardButton.Save:
+            return self._save_file()
+        return reply == QMessageBox.StandardButton.Discard
+
+    def closeEvent(self, event) -> None:  # noqa: N802
+        if not self._confirm_unsaved_changes():
+            event.ignore()
+            return
+        self._stop_playback()
+        self.audio.close()
+        if self._app_filter_installed:
+            app = QApplication.instance()
+            if app is not None:
+                app.removeEventFilter(self)
+            self._app_filter_installed = False
+        event.accept()
+
+    def _open_file(self) -> None:
+        if not self._confirm_unsaved_changes():
+            return
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Open UltraStar Note File", "", "UltraStar Files (*.txt);;All Files (*)"
+        )
+        if not path:
+            return
+        try:
+            proj = load_ultrastar_file(path)
+        except Exception as err:
+            QMessageBox.critical(self, "Error Loading File", f"Could not read file:\n{err}")
+            return
+        self._stop_playback()
+        self.undo_stack.clear()
+        self._header_dirty = False
+        self.project = proj
+        self.roll.set_project(proj)
+        self._refresh_all(select_note_id=proj.notes[0].id if proj.notes else None, ensure_visible=True)
+        self._begin_audio_load()
+        warn_note = f" • {len(proj.parser_warnings)} parser warning(s)" if proj.parser_warnings else ""
+        self.transport.hide_job(f"Loaded: {os.path.basename(path)} ({len(proj.notes)} notes{warn_note})")
+
+    def _load_demo(self) -> None:
+        if not self._confirm_unsaved_changes():
+            return
+        self._stop_playback()
+        self.undo_stack.clear()
+        self._header_dirty = False
+        self.project = create_demo_song()
+        self.roll.set_project(self.project)
+        target_id = next((n.id for n in self.project.notes if n.text.strip() == "time"), None)
+        self._refresh_all(select_note_id=target_id, ensure_visible=True)
+        self._begin_audio_load()
+        self.transport.hide_job("Demo song restored")
+
+    def _save_to_path(self, path: str) -> bool:
+        apply_fixes = self.inspector.chk_fix_all.isChecked()
+        try:
+            fixed_count = save_ultrastar_file(self.project, path, apply_drc_fixes=apply_fixes)
+        except OSError as err:
+            QMessageBox.critical(self, "Error Saving File", f"Could not write '{path}':\n{err}")
+            return False
+        if fixed_count:
+            self.undo_stack.clear()
+        else:
+            self.undo_stack.setClean()
+        self._header_dirty = False
+        self._refresh_all(select_note_id=self.roll.selected_note_id)
+        fix_note = f" ({fixed_count} DRC fix(es) applied)" if fixed_count else ""
+        self.transport.hide_job(f"Saved: {os.path.basename(path)}{fix_note}")
+        return True
+
+    def _save_file(self) -> bool:
+        if self.project.file_path:
+            return self._save_to_path(self.project.file_path)
+        return self._save_file_as()
+
+    def _save_file_as(self) -> bool:
+        suggested = self.project.file_path or (
+            f"{self.project.headers.get('#ARTIST', 'song')} - {self.project.headers.get('#TITLE', 'notes')}.txt"
+        )
+        path, _ = QFileDialog.getSaveFileName(self, "Save UltraStar Note File", suggested, "Text Files (*.txt)")
+        if not path:
+            return False
+        return self._save_to_path(path)
+
+    def _export_file(self) -> None:
+        self._save_file_as()
+
+    def _open_lyrics_dialog(self) -> None:
+        dlg = CreateFromLyricsDialog(self)
+        if dlg.exec():
+            self._start_simulated_job(
+                [
+                    (30, "Vocal separation (SC-Former / Demucs)…"),
+                    (60, "CueNet + RMVPE + CTC alignment…"),
+                    (100, "Note boundaries, BPM/GAP & pitches…"),
+                ],
+                lambda: (
+                    self._load_demo(),
+                    self.transport.hide_job("Demo timing from lyrics completed – 2 uncertain lines flagged"),
+                ),
+            )
+
+    def _open_models_dialog(self) -> None:
+        ModelsDialog(self).exec()
+
+    # ----------------------------------------------------------------------- #
+    # Global Yass-inspired Keyboard Shortcuts (skip when editing text fields)
+    # ----------------------------------------------------------------------- #
+
+    def eventFilter(self, obj, event) -> bool:  # noqa: N802
+        if event.type() == QEvent.Type.KeyPress:
+            if not isinstance(obj, QWidget) or obj.window() is not self:
+                return False
+            if QApplication.activeModalWidget() is not None:
+                return False
+            fw = QApplication.focusWidget()
+            if fw is not None and obj is not fw:
+                return False
+            if isinstance(fw, YassLyricsEdit):
+                # In the read-only Lyrics view, let arrows/Shift+arrows/Ctrl+A/C/Enter navigate
+                # & select text while keeping Space/B/P/N (with Shift/Ctrl MIDI modifiers) & G/F/R/1/2/3 active!
+                key = event.key()
+                mods = event.modifiers()
+                play_mods = mods & ~(Qt.KeyboardModifier.ShiftModifier | Qt.KeyboardModifier.ControlModifier)
+                if play_mods == Qt.KeyboardModifier.NoModifier and key in (
+                    Qt.Key.Key_Space,
+                    Qt.Key.Key_B,
+                    Qt.Key.Key_P,
+                    Qt.Key.Key_N,
+                ):
+                    return self._handle_editor_key(event)
+                if mods == Qt.KeyboardModifier.NoModifier and key in (
+                    Qt.Key.Key_G,
+                    Qt.Key.Key_F,
+                    Qt.Key.Key_R,
+                    Qt.Key.Key_W,
+                    Qt.Key.Key_H,
+                    Qt.Key.Key_C,
+                    Qt.Key.Key_I,
+                    Qt.Key.Key_K,
+                    Qt.Key.Key_1,
+                    Qt.Key.Key_2,
+                    Qt.Key.Key_3,
+                ):
+                    return self._handle_editor_key(event)
+                return False
+            if isinstance(fw, (QLineEdit, QPlainTextEdit, QTextEdit, QSpinBox, QDoubleSpinBox)):
+                return False
+            if self._handle_editor_key(event):
+                return True
+        return super().eventFilter(obj, event)
+
+    @staticmethod
+    def _playback_midi_mode(mods: Qt.KeyboardModifier) -> Optional[str]:
+        """Yass playback modifiers: Shift -> MIDI only; Ctrl (or Ctrl+Shift) -> Audio + MIDI."""
+        has_ctrl = bool(mods & Qt.KeyboardModifier.ControlModifier)
+        has_shift = bool(mods & Qt.KeyboardModifier.ShiftModifier)
+        if has_ctrl:
+            return "both"
+        if has_shift:
+            return "midi"
+        return None
+
+    def _handle_editor_key(self, event: QKeyEvent) -> bool:
+        key = event.key()
+        mods = event.modifiers()
+        play_only_mods = mods & ~(Qt.KeyboardModifier.ShiftModifier | Qt.KeyboardModifier.ControlModifier)
+
+        if key == Qt.Key.Key_Space and play_only_mods == Qt.KeyboardModifier.NoModifier:
+            midi_mode = self._playback_midi_mode(mods)
+            if midi_mode is not None:
+                # Shift+Space / Ctrl+Space always plays selection immediately in that MIDI mode
+                self._play_selected_notes(midi_mode=midi_mode)
+            else:
+                self._toggle_play_selection()
+            return True
+        if key == Qt.Key.Key_B and play_only_mods == Qt.KeyboardModifier.NoModifier:
+            self._play_before(midi_mode=self._playback_midi_mode(mods))
+            return True
+        if key == Qt.Key.Key_P and play_only_mods == Qt.KeyboardModifier.NoModifier:
+            self._play_active_line(midi_mode=self._playback_midi_mode(mods))
+            return True
+        if key == Qt.Key.Key_N and play_only_mods == Qt.KeyboardModifier.NoModifier:
+            self._play_after(midi_mode=self._playback_midi_mode(mods))
+            return True
+        if key == Qt.Key.Key_W and mods == Qt.KeyboardModifier.NoModifier:
+            self._cycle_background_mode()
+            return True
+        if key == Qt.Key.Key_H and mods == Qt.KeyboardModifier.NoModifier:
+            self._set_show_harmonics(not self.roll.show_harmonics)
+            return True
+        if key == Qt.Key.Key_C and mods == Qt.KeyboardModifier.NoModifier:
+            self._toggle_overlay("show_pitch_candidates", not self.roll.show_pitch_candidates)
+            return True
+        if key == Qt.Key.Key_I and mods == Qt.KeyboardModifier.NoModifier:
+            self._set_midi_enabled(not self._midi_enabled)
+            return True
+        if key == Qt.Key.Key_K and mods == Qt.KeyboardModifier.NoModifier:
+            self._set_metronome_enabled(not self._metronome_enabled)
+            return True
+
+        sel_ids = self.roll.ordered_selected_note_ids()
+        note = self.project.note_by_id(self.roll.selected_note_id) if self.roll.selected_note_id else None
+        if note is None or not sel_ids:
+            return False
+
+        # Keys 1 / 2 / 3 pick Top-1 / Top-2 / Top-3 pitch candidate for the selected note
+        if mods == Qt.KeyboardModifier.NoModifier and key in (Qt.Key.Key_1, Qt.Key.Key_2, Qt.Key.Key_3):
+            slot = {Qt.Key.Key_1: 0, Qt.Key.Key_2: 1, Qt.Key.Key_3: 2}[key]
+            if slot < len(note.pitch_candidates):
+                cand_pitch, cand_prob = note.pitch_candidates[slot]
+                self._apply_candidate_pitch(note.id, cand_pitch)
+                self.transport.hide_job(
+                    f"Candidate #{slot + 1} ({pitch_to_name(cand_pitch)}, {int(round(cand_prob * 100))}%) "
+                    f"selected for '{note.text.strip()}'"
+                )
+                return True
+            return False
+
+        sel_set = set(sel_ids)
+        old = (note.start, note.duration, note.pitch, note.kind, note.text)
+
+        if key in (Qt.Key.Key_Up, Qt.Key.Key_Down):
+            step = 12 if (mods & Qt.KeyboardModifier.ShiftModifier) else 1
+            dp = step if key == Qt.Key.Key_Up else -step
+            if len(sel_ids) > 1:
+                old_notes = copy.deepcopy(self.project.notes)
+                new_notes = copy.deepcopy(self.project.notes)
+                for n in new_notes:
+                    if n.id in sel_set:
+                        n.pitch = max(-24, min(36, n.pitch + dp))
+                self._commit_notes_batch_edit(old_notes, new_notes, "Change pitch (selection)")
+            else:
+                new_pitch = max(-24, min(36, note.pitch + dp))
+                new = (note.start, note.duration, new_pitch, note.kind, note.text)
+                self._commit_note_edit(note.id, old, new, "Change pitch")
+                if self._midi_enabled:
+                    self.audio.preview_pitch(new_pitch, duration_ms=170.0)
+            return True
+
+        if key in (Qt.Key.Key_Left, Qt.Key.Key_Right):
+            delta = -1 if key == Qt.Key.Key_Left else 1
+            if mods & Qt.KeyboardModifier.AltModifier:
+                if len(sel_ids) > 1:
+                    old_notes = copy.deepcopy(self.project.notes)
+                    new_notes = copy.deepcopy(self.project.notes)
+                    for n in new_notes:
+                        if n.id in sel_set:
+                            n.start = max(0, n.start + delta)
+                    self._commit_notes_batch_edit(old_notes, new_notes, "Move notes (selection)")
+                else:
+                    new = (max(0, note.start + delta), note.duration, note.pitch, note.kind, note.text)
+                    self._commit_note_edit(note.id, old, new, "Move note")
+                return True
+            if mods & Qt.KeyboardModifier.ShiftModifier:
+                if len(sel_ids) > 1:
+                    old_notes = copy.deepcopy(self.project.notes)
+                    new_notes = copy.deepcopy(self.project.notes)
+                    for n in new_notes:
+                        if n.id in sel_set:
+                            n.duration = max(1, n.duration + delta)
+                    self._commit_notes_batch_edit(old_notes, new_notes, "Change duration (selection)")
+                else:
+                    new = (note.start, max(1, note.duration + delta), note.pitch, note.kind, note.text)
+                    self._commit_note_edit(note.id, old, new, "Change duration")
+                return True
+            # Plain Left/Right: select adjacent note
+            ordered = sorted(self.project.notes, key=lambda n: (n.line_index, n.start, n.id))
+            idx = next((i for i, n in enumerate(ordered) if n.id == note.id), -1)
+            nxt = idx + delta
+            if 0 <= nxt < len(ordered):
+                self.roll.select_note(ordered[nxt].id, ensure_visible=True)
+            return True
+
+        for trigger_key, target_kind, desc in (
+            (Qt.Key.Key_G, "*", "Toggle Golden"),
+            (Qt.Key.Key_F, "F", "Toggle Freestyle"),
+            (Qt.Key.Key_R, "R", "Toggle Rap"),
+        ):
+            if key == trigger_key and mods == Qt.KeyboardModifier.NoModifier:
+                if len(sel_ids) > 1:
+                    sel_notes = [n for n in self.project.notes if n.id in sel_set]
+                    all_same = all(n.kind == target_kind for n in sel_notes)
+                    new_kind = ":" if all_same else target_kind
+                    old_notes = copy.deepcopy(self.project.notes)
+                    new_notes = copy.deepcopy(self.project.notes)
+                    for n in new_notes:
+                        if n.id in sel_set:
+                            n.kind = new_kind
+                    self._commit_notes_batch_edit(old_notes, new_notes, f"{desc} (selection)")
+                else:
+                    new_kind = ":" if note.kind == target_kind else target_kind
+                    self._commit_note_edit(
+                        note.id, old, (note.start, note.duration, note.pitch, new_kind, note.text), desc
+                    )
+                return True
+
+        if key == Qt.Key.Key_S and mods == Qt.KeyboardModifier.NoModifier:
+            self._split_selected_note()
+            return True
+        if key == Qt.Key.Key_M and mods == Qt.KeyboardModifier.NoModifier:
+            self._merge_selected_note()
+            return True
+
+        return False
+
+
+def _save_screenshots(win: SongEditorWindow, out_dir: str) -> None:
+    """Capture visual QA screenshots across key views (works with QT_QPA_PLATFORM=offscreen)."""
+    os.makedirs(out_dir, exist_ok=True)
+    QApplication.processEvents()
+    win.grab().save(os.path.join(out_dir, "01_multiline_editor.png"))
+
+    # Switch to Hygiene tab + frame active line
+    win.roll.fit_line(win.roll.active_line_index)
+    win.inspector.show_hygiene_tab()
+    QApplication.processEvents()
+    win.grab().save(os.path.join(out_dir, "02_hygiene_tab.png"))
+
+    # Switch to Song & Pipeline tab + show simulated progress bar
+    win.inspector.show_song_tab()
+    win.transport.show_job("RMVPE Analysis…", 62)
+    QApplication.processEvents()
+    win.grab().save(os.path.join(out_dir, "03_song_pipeline_job.png"))
+
+    # Switch to Yass Lyrics tab: word selection zoom + multi-line selection framing
+    win.transport.hide_job("Ready")
+    win.inspector.show_lyrics_tab()
+    lyrics_ed = win.inspector.lyrics_panel.editor
+    # Highlight a multi-syllable word ("tonight" in demo song, or first multi-syllable word)
+    multi_word = next((w for w in lyrics_ed._word_spans if len(w.note_ids) >= 2), None)
+    if multi_word is not None:
+        win._on_lyrics_selection(list(multi_word.note_ids), "word", True)
+    QApplication.processEvents()
+    win.grab().save(os.path.join(out_dir, "05_lyrics_tab_word.png"))
+
+    # Highlight lines 2..4 via gutter selection (shows Golden *, Freestyle F, Rap R badges too)
+    if len(win.project.lines) >= 3:
+        lyrics_ed.select_line_range(1, min(3, len(win.project.lines) - 1))
+    QApplication.processEvents()
+    win.grab().save(os.path.join(out_dir, "06_lyrics_tab_multiline.png"))
+
+    # Spectrum (Mix) + Top-3 Candidates enabled & Vocal Spectrum with 2x..5x note multiples view
+    win.inspector.show_note_tab()
+    target = next((n for n in win.project.notes if n.text.strip() == "time"), None) or (
+        win.project.notes[0] if win.project.notes else None
+    )
+    if target is not None:
+        win.roll.select_note(target.id, ensure_visible=False)
+        win.roll.fit_line(target.line_index)
+    win._set_show_harmonics(False)
+    win._toggle_overlay("show_pitch_candidates", True)
+    win._set_background_mode("spectrum_mix")
+    QApplication.processEvents()
+    win.grab().save(os.path.join(out_dir, "07_spectrum_mix.png"))
+
+    win._toggle_overlay("show_pitch_candidates", False)
+    win._set_background_mode("spectrum_vocals")
+    win._set_show_harmonics(True)
+    QApplication.processEvents()
+    win.grab().save(os.path.join(out_dir, "08_spectrum_vocals.png"))
+
+    # Create-from-Lyrics dialog
+    dlg = CreateFromLyricsDialog(win)
+    dlg.show()
+    QApplication.processEvents()
+    dlg.grab().save(os.path.join(out_dir, "04_lyrics_dialog.png"))
+    dlg.close()
+
+
+def launch_editor(
+    detection_pipeline=None,
+    initial_file: Optional[str] = None,
+    screenshot_dir: Optional[str] = None,
+) -> int:
+    """Create the Qt application and launch the Song Editor window."""
+    QLocale.setDefault(QLocale(QLocale.Language.English, QLocale.Country.UnitedStates))
+    app = QApplication.instance() or QApplication(sys.argv)
+    apply_dark_theme(app)
+
+    icon_path = _app_icon_path()
+    if icon_path:
+        app.setWindowIcon(QIcon(icon_path))
+
+    project: Optional[SongProject] = None
+    load_error: Optional[str] = None
+    if initial_file:
+        try:
+            project = load_ultrastar_file(initial_file)
+        except Exception as err:
+            load_error = str(err)
+            project = create_demo_song()
+    else:
+        project = create_demo_song()
+
+    win = SongEditorWindow(project=project, detection_pipeline=detection_pipeline)
+    win.show()
+
+    if load_error:
+        QMessageBox.warning(
+            win,
+            "Could Not Open Note File",
+            f"Could not read '{initial_file}':\n{load_error}\n\nOpened the demo workspace instead.",
+        )
+
+    if screenshot_dir:
+        QTimer.singleShot(120, lambda: (_save_screenshots(win, screenshot_dir), app.quit()))
+
+    return int(app.exec())
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = argparse.ArgumentParser(description=f"ultrastar_pitch {__version__} Song Editor")
+    parser.add_argument("song", nargs="?", help="Optional UltraStar .txt note file to open")
+    parser.add_argument("--screenshot-dir", help="Render UI screenshots into this directory and exit")
+    args = parser.parse_args(list(argv) if argv is not None else None)
+    return launch_editor(initial_file=args.song, screenshot_dir=args.screenshot_dir)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
