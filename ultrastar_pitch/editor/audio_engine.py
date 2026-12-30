@@ -156,6 +156,20 @@ def stereo_44k_to_mono_16k(stereo_44k: np.ndarray) -> np.ndarray:
     return np.ascontiguousarray(resample_poly(mono, SPEC_SR // g, PLAYBACK_SR // g), dtype=np.float32)
 
 
+def mono_16k_to_stereo_44k(mono_16k: np.ndarray) -> np.ndarray:
+    """Convert 16 kHz mono float32/int16 audio to 44.1 kHz stereo float32 for playback."""
+    arr = np.asarray(mono_16k)
+    if arr.size == 0:
+        return np.zeros((0, CHANNELS), dtype=np.float32)
+    if np.issubdtype(arr.dtype, np.integer):
+        mono = arr.astype(np.float32) / 32768.0
+    else:
+        mono = arr.astype(np.float32, copy=False)
+    g = math.gcd(PLAYBACK_SR, SPEC_SR)
+    up = resample_poly(mono, PLAYBACK_SR // g, SPEC_SR // g).astype(np.float32)
+    return np.ascontiguousarray(np.stack([up, up], axis=1), dtype=np.float32)
+
+
 # --------------------------------------------------------------------------- #
 # Lightweight Pitch-Preserving WSOLA Time-Stretcher (for 0.5x / 0.75x / 1.25x)
 # --------------------------------------------------------------------------- #
@@ -732,9 +746,13 @@ class AudioEngine:
         self,
         project: SongProject,
         on_done: Callable[[int, Optional[np.ndarray], Optional[np.ndarray], Optional[np.ndarray], Optional[np.ndarray]], None],
+        *,
+        fallback_vocals_16k: Optional[np.ndarray] = None,
     ) -> int:
         """
         Decode Mix and Vocals tracks on a background daemon thread.
+        If no vocals file exists on disk and `fallback_vocals_16k` is provided (e.g. from
+        TimingPipeline / analysis_cache), resamples it to 44.1 kHz stereo for immediate playback.
         Calls `on_done(gen_id, mix_44k, vocals_44k, mix_16k, vocals_16k)` when done.
         """
         with self._load_lock:
@@ -744,13 +762,25 @@ class AudioEngine:
         self.mixer.set_tracks(None, None)
         mix_path = project.analysis.audio_mix_path
         voc_path = project.analysis.audio_vocals_path
+        fb_voc = fallback_vocals_16k
 
         def _worker() -> None:
             ffmpeg = ProjectParser().ffmpeg
             mix_44k = decode_audio_stereo_44k(mix_path, ffmpeg) if mix_path else None
             voc_44k = decode_audio_stereo_44k(voc_path, ffmpeg) if voc_path else None
             mix_16k = stereo_44k_to_mono_16k(mix_44k) if mix_44k is not None else None
-            voc_16k = stereo_44k_to_mono_16k(voc_44k) if voc_44k is not None else None
+            if voc_44k is not None:
+                voc_16k = stereo_44k_to_mono_16k(voc_44k)
+            elif fb_voc is not None and np.asarray(fb_voc).size > 0:
+                voc_44k = mono_16k_to_stereo_44k(fb_voc)
+                arr = np.asarray(fb_voc)
+                voc_16k = (
+                    (arr.astype(np.float32) / 32768.0)
+                    if np.issubdtype(arr.dtype, np.integer)
+                    else arr.astype(np.float32, copy=False)
+                )
+            else:
+                voc_16k = None
             with self._load_lock:
                 if gen != self._load_gen:
                     return
@@ -760,6 +790,10 @@ class AudioEngine:
         t = threading.Thread(target=_worker, name="ultrastar_audio_loader", daemon=True)
         t.start()
         return gen
+
+    def set_track_from_16k(self, source: str, mono_16k: np.ndarray) -> None:
+        """Install a 16 kHz mono audio buffer (e.g. cached/separated vocals) for playback."""
+        self.mixer.set_track(source, mono_16k_to_stereo_44k(mono_16k))
 
     @property
     def current_load_gen(self) -> int:

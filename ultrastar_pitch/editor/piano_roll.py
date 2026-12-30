@@ -82,7 +82,7 @@ class ModifyNoteCommand(QUndoCommand):
 
 
 class SnapshotProjectCommand(QUndoCommand):
-    """Undoable bulk edit (e.g., DRC Auto-Fix, Split/Join, Pitch Detection, RMVPE snap)."""
+    """Undoable bulk edit (e.g., DRC Auto-Fix, Split/Join, Pitch Detection, Cached Retime)."""
 
     def __init__(
         self,
@@ -95,6 +95,10 @@ class SnapshotProjectCommand(QUndoCommand):
         description: str,
         old_extra: Optional[Tuple[bool, List[str], List[int]]] = None,
         new_extra: Optional[Tuple[bool, List[str], List[int]]] = None,
+        old_timing: Optional[Tuple[float, float]] = None,
+        new_timing: Optional[Tuple[float, float]] = None,
+        old_analysis: Optional[Tuple[List[Optional[float]], List[Tuple[float, float]]]] = None,
+        new_analysis: Optional[Tuple[List[Optional[float]], List[Tuple[float, float]]]] = None,
     ):
         super().__init__(description)
         self._project = project
@@ -104,6 +108,10 @@ class SnapshotProjectCommand(QUndoCommand):
         self._new_lines = copy.deepcopy(new_lines)
         self._old_extra = copy.deepcopy(old_extra)
         self._new_extra = copy.deepcopy(new_extra)
+        self._old_timing = old_timing
+        self._new_timing = new_timing
+        self._old_analysis = (list(old_analysis[0]), list(old_analysis[1])) if old_analysis is not None else None
+        self._new_analysis = (list(new_analysis[0]), list(new_analysis[1])) if new_analysis is not None else None
         self._on_applied = on_applied
 
     def _apply_extra(self, extra: Optional[Tuple[bool, List[str], List[int]]]) -> None:
@@ -114,10 +122,28 @@ class SnapshotProjectCommand(QUndoCommand):
         self._project.trailing_lines_after_end = list(trailing)
         self._project.voices = list(voices)
 
+    def _apply_timing(self, timing: Optional[Tuple[float, float]]) -> None:
+        if timing is None:
+            return
+        bpm, gap_ms = timing
+        self._project.bpm = bpm
+        self._project.gap_ms = gap_ms
+        self._project.headers["#BPM"] = f"{bpm:.4f}".rstrip("0").rstrip(".")
+        self._project.headers["#GAP"] = f"{gap_ms:.3f}".rstrip("0").rstrip(".")
+
+    def _apply_analysis(self, analysis_state: Optional[Tuple[List[Optional[float]], List[Tuple[float, float]]]]) -> None:
+        if analysis_state is None:
+            return
+        rmvpe_curve, onsets = analysis_state
+        self._project.analysis.rmvpe_pitch = list(rmvpe_curve)
+        self._project.analysis.onsets = list(onsets)
+
     def redo(self) -> None:
         self._project.notes = copy.deepcopy(self._new_notes)
         self._project.lines = copy.deepcopy(self._new_lines)
         self._apply_extra(self._new_extra)
+        self._apply_timing(self._new_timing)
+        self._apply_analysis(self._new_analysis)
         self._project.modified = True
         self._on_applied()
 
@@ -125,6 +151,8 @@ class SnapshotProjectCommand(QUndoCommand):
         self._project.notes = copy.deepcopy(self._old_notes)
         self._project.lines = copy.deepcopy(self._old_lines)
         self._apply_extra(self._old_extra)
+        self._apply_timing(self._old_timing)
+        self._apply_analysis(self._old_analysis)
         self._project.modified = True
         self._on_applied()
 

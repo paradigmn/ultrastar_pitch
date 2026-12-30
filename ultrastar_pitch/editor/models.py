@@ -17,6 +17,7 @@ from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
 from .. import note_hygiene
 from ..detection_pipeline import collect_warnings
+from ..line_confidence import RISK_LIMIT
 from ..project_parser import ProjectParser, ProjectParserError, set_output_mode
 
 
@@ -138,7 +139,7 @@ class SongLine:
 
     @property
     def is_uncertain(self) -> bool:
-        return self.risk is not None and self.risk >= 0.35
+        return self.risk is not None and self.risk >= RISK_LIMIT
 
 
 @dataclass

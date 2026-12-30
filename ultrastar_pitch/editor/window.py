@@ -11,8 +11,10 @@ import copy
 import math
 import os
 import sys
+import threading
 from typing import List, Optional, Sequence, Tuple
 
+import numpy as np
 from PySide6.QtCore import QEvent, QLocale, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QAction, QActionGroup, QIcon, QKeyEvent, QKeySequence, QUndoStack
 from PySide6.QtWidgets import (
@@ -35,6 +37,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from ..timing_pipeline import TimingPipeline
 from ..version import __version__
 from .audio_engine import AudioEngine, musical_beat_step
 from .dialogs import CreateFromLyricsDialog, ModelsDialog, ShortcutsDialog
@@ -49,12 +52,22 @@ from .models import (
     load_ultrastar_file,
     parse_version_tuple,
     pitch_to_name,
-    populate_mock_pitch_candidates,
     save_ultrastar_file,
 )
 from .panels import InspectorPanel, LineListPanel, LyricsStripPanel, TransportBar
 from .piano_roll import ModifyNoteCommand, PianoRollContainer, SnapshotProjectCommand
 from .theme import apply_dark_theme
+from .workers import (
+    PipelineWorker,
+    PitchDetectionOutcome,
+    TimingJobOutcome,
+    apply_analysis_to_project,
+    create_default_detection_pipeline,
+    run_cached_retime_job,
+    run_pitch_detection_job,
+    run_timing_from_lyrics_job,
+    try_load_cached_analysis,
+)
 
 
 def _app_icon_path() -> Optional[str]:
@@ -71,6 +84,7 @@ class SongEditorWindow(QMainWindow):
     """Main Yass-inspired Song Editor window for ultrastar_pitch."""
 
     _audio_decoded = Signal(int, object, object, object, object)
+    _cache_hydrated = Signal(int, object)
 
     def __init__(self, project: Optional[SongProject] = None, detection_pipeline=None):
         super().__init__()
@@ -88,6 +102,9 @@ class SongEditorWindow(QMainWindow):
         # Real-time audio engine (miniaudio + MIDI synth + metronome + headless fallback)
         self.audio = AudioEngine()
         self._audio_decoded.connect(self._on_audio_decoded)
+        self._cache_hydrated.connect(self._on_cache_hydrated)
+        self._mix_16k: Optional[np.ndarray] = None
+        self._vocals_16k: Optional[np.ndarray] = None
 
         # 60 FPS UI playhead sync timer
         self._playing = False
@@ -101,13 +118,9 @@ class SongEditorWindow(QMainWindow):
         self._play_timer.setInterval(16)
         self._play_timer.timeout.connect(self._on_play_tick)
 
-        # Simulated async pipeline job state
-        self._job_timer = QTimer(self)
-        self._job_timer.setInterval(70)
-        self._job_timer.timeout.connect(self._on_job_tick)
-        self._job_steps: List[Tuple[int, str]] = []
-        self._job_progress = 0
-        self._job_on_finish = None
+        # Real async AI pipeline worker (QThread)
+        self._worker: Optional[PipelineWorker] = None
+        self._timing_pipeline_factory = None  # optional test injection hook
 
         self.resize(1460, 880)
         self._build_menus()
@@ -116,6 +129,9 @@ class SongEditorWindow(QMainWindow):
         self._connect_signals()
         if self.detection_pipeline is not None:
             self.inspector.chk_fix_all.setChecked(bool(getattr(self.detection_pipeline, "fixes", ())))
+            self.inspector.chk_rmvpe_timing.setChecked(
+                bool(getattr(self.detection_pipeline, "correct_timing", True))
+            )
 
         # Select an interesting initial note in line 2 (index 2: uncertain line + RMVPE mismatch!)
         # and frame lines 1..2 cleanly in multi-line view
@@ -302,15 +318,15 @@ class SongEditorWindow(QMainWindow):
 
         # Analysis
         m_ai = mb.addMenu("Analysis")
-        act_pitch = QAction("Detect Pitches (Mock)", self)
-        act_pitch.triggered.connect(self._run_pitch_detection_mock)
-        act_lyrics = QAction("Create from Lyrics…", self)
-        act_lyrics.triggered.connect(self._open_lyrics_dialog)
+        self.act_detect_pitch = QAction("Detect Pitches", self)
+        self.act_detect_pitch.triggered.connect(self._run_pitch_detection)
+        self.act_create_lyrics = QAction("Create from Lyrics…", self)
+        self.act_create_lyrics.triggered.connect(self._open_lyrics_dialog)
         act_fix = QAction("Run DRC Auto-Fix", self)
         act_fix.triggered.connect(self._run_autofix)
         act_models = QAction("Manage Models…", self)
         act_models.triggered.connect(self._open_models_dialog)
-        for a in (act_pitch, act_lyrics, act_fix, act_models):
+        for a in (self.act_detect_pitch, self.act_create_lyrics, act_fix, act_models):
             m_ai.addAction(a)
 
         # Help
@@ -398,14 +414,14 @@ class SongEditorWindow(QMainWindow):
         # Pipeline actions
         self.btn_detect = QPushButton("Detect Pitches")
         self.btn_detect.setProperty("role", "primary")
-        self.btn_detect.setToolTip("Simulates the ultrastar_pitch DetectionPipeline (PitchNet + RMVPE + Context GRU)")
-        self.btn_detect.clicked.connect(self._run_pitch_detection_mock)
+        self.btn_detect.setToolTip("Run pitch detection on the current song (PitchNet + RMVPE + Context GRU)")
+        self.btn_detect.clicked.connect(self._run_pitch_detection)
         tb.addWidget(self.btn_detect)
 
-        btn_lyrics = QPushButton("From Lyrics…")
-        btn_lyrics.setToolTip("Automatic timing from audio + lyrics (TimingPipeline)")
-        btn_lyrics.clicked.connect(self._open_lyrics_dialog)
-        tb.addWidget(btn_lyrics)
+        self.btn_lyrics = QPushButton("From Lyrics…")
+        self.btn_lyrics.setToolTip("Automatic timing from audio + lyrics (TimingPipeline)")
+        self.btn_lyrics.clicked.connect(self._open_lyrics_dialog)
+        tb.addWidget(self.btn_lyrics)
 
         # Prevent toolbar buttons from stealing keyboard focus (so Space always plays instead of re-clicking Open...)
         for btn in tb.findChildren(QPushButton):
@@ -522,7 +538,7 @@ class SongEditorWindow(QMainWindow):
         self.inspector.snap_note_to_rmvpe.connect(self._snap_note_to_rmvpe)
         self.inspector.apply_candidate_pitch.connect(self._apply_candidate_pitch)
         self.inspector.revert_note_pitch.connect(self._revert_note_pitch)
-        self.inspector.retime_with_anchor.connect(self._run_cached_retime_mock)
+        self.inspector.retime_with_anchor.connect(self._run_cached_retime)
         self.inspector.clear_line_anchor.connect(self._clear_line_anchor)
         self.inspector.linebreak_changed.connect(self._change_linebreak)
         self.inspector.issue_clicked.connect(self._jump_to_issue)
@@ -1030,28 +1046,59 @@ class SongEditorWindow(QMainWindow):
             has_any = any(n.has_pitch_candidates for n in self.project.notes)
             if enabled and not has_any:
                 self.transport.hide_job(
-                    "Top-3 candidates: On – run 'Detect Pitches' (Mock) or open the Demo Song to populate"
+                    "Top-3 candidates: On – click 'Detect Pitches' to compute pitch probabilities"
                 )
             else:
                 self.transport.hide_job(
                     "Top-3 pitch candidates: On" if enabled else "Top-3 pitch candidates: Off"
                 )
 
-    def _begin_audio_load(self) -> None:
-        """Start decoding the project's local Mix & Vocals audio files in the background."""
+    def _begin_audio_load(
+        self,
+        *,
+        fallback_vocals_16k: Optional[np.ndarray] = None,
+        hydrate_cache: bool = True,
+    ) -> None:
+        """Start decoding the project's local Mix & Vocals audio files (and check analysis_cache) in background."""
         self.audio.sync_project(self.project)
-        has_paths = bool(self.project.analysis.audio_mix_path or self.project.analysis.audio_vocals_path)
+        self._mix_16k = None
+        self._vocals_16k = None
+        mix_path = self.project.analysis.audio_mix_path
+        voc_path = self.project.analysis.audio_vocals_path
+        has_paths = bool(mix_path or voc_path or (fallback_vocals_16k is not None))
         if not has_paths:
             self.audio.mixer.set_tracks(None, None)
             return
-        self.audio.load_project_audio_async(
+        def _safe_audio_cb(g, m44, v44, m16, v16) -> None:
+            try:
+                self._audio_decoded.emit(g, m44, v44, m16, v16)
+            except RuntimeError:
+                pass
+
+        gen = self.audio.load_project_audio_async(
             self.project,
-            lambda gen, m44, v44, m16, v16: self._audio_decoded.emit(gen, m44, v44, m16, v16),
+            _safe_audio_cb,
+            fallback_vocals_16k=fallback_vocals_16k,
         )
+        # Hydrate cached RMVPE & CueNet overlays asynchronously if this song was previously timed
+        if hydrate_cache and mix_path and os.path.isfile(mix_path) and not self.project.analysis.rmvpe_pitch:
+            def _cache_worker() -> None:
+                cached = try_load_cached_analysis(mix_path)
+                if cached is not None and gen == self.audio.current_load_gen:
+                    try:
+                        self._cache_hydrated.emit(gen, cached)
+                    except RuntimeError:
+                        pass
+
+            threading.Thread(
+                target=_cache_worker, name="ultrastar_cache_loader", daemon=True
+            ).start()
 
     def _on_audio_decoded(self, gen: int, mix_44k, vocals_44k, mix_16k, vocals_16k) -> None:
         if gen != self.audio.current_load_gen:
             return
+        self._mix_16k = mix_16k
+        self._vocals_16k = vocals_16k
         self.roll.set_decoded_audio_16k(mix_16k, vocals_16k)
         has_mix = mix_44k is not None
         has_voc = vocals_44k is not None
@@ -1065,12 +1112,33 @@ class SongEditorWindow(QMainWindow):
             self.audio.set_audio_source("vocals")
             self.roll.waveform_source = "vocals"
         self._update_clock(self.roll.playhead_ms)
-        if has_mix and has_voc:
-            self.transport.hide_job("Audio ready: Mix + Vocals")
-        elif has_mix:
-            self.transport.hide_job("Audio ready: Mix (no vocals track)")
-        elif has_voc:
-            self.transport.hide_job("Audio ready: Vocals")
+        if not self._is_pipeline_running():
+            if has_mix and has_voc:
+                self.transport.hide_job("Audio ready: Mix + Vocals")
+            elif has_mix:
+                self.transport.hide_job("Audio ready: Mix (no vocals track)")
+            elif has_voc:
+                self.transport.hide_job("Audio ready: Vocals")
+
+    def _on_cache_hydrated(self, gen: int, analysis) -> None:
+        if gen != self.audio.current_load_gen or analysis is None:
+            return
+        apply_analysis_to_project(self.project, analysis)
+        if (
+            analysis.vocals is not None
+            and analysis.vocals.size > 0
+            and self._vocals_16k is None
+            and not self.audio.mixer.has_track("vocals")
+        ):
+            voc_f32 = (analysis.vocals.astype(np.float32) / 32768.0).copy()
+            self._vocals_16k = voc_f32
+            self.roll.set_decoded_audio_16k(self._mix_16k, voc_f32)
+            self.audio.set_track_from_16k("vocals", voc_f32)
+        self._refresh_all(select_note_id=self.roll.selected_note_id)
+        if not self._is_pipeline_running():
+            self.transport.hide_job(
+                f"Hydrated cached overlays ({len(self.project.analysis.onsets)} CueNet onsets + RMVPE)"
+            )
 
     def _on_audio_source_changed(self, src: str) -> None:
         self.audio.set_audio_source(src)
@@ -1283,114 +1351,323 @@ class SongEditorWindow(QMainWindow):
         self.roll_container.minimap.update()
 
     # ----------------------------------------------------------------------- #
-    # Simulated Async Backend Jobs (Progress Bar + Cancel)
+    # Real Async AI Pipeline Jobs (QThread + Progress + Cancel)
     # ----------------------------------------------------------------------- #
 
-    def _start_simulated_job(self, steps: List[Tuple[int, str]], on_finish) -> None:
-        if self._job_timer.isActive():
-            return
-        self._job_steps = steps
-        self._job_progress = 0
-        self._job_on_finish = on_finish
-        self.btn_detect.setEnabled(False)
-        self.transport.show_job(steps[0][1], 0)
-        self._job_timer.start()
+    def _is_pipeline_running(self) -> bool:
+        return self._worker is not None and self._worker.isRunning()
 
-    def _on_job_tick(self) -> None:
-        self._job_progress += 5
-        label = self._job_steps[-1][1]
-        for threshold, text in self._job_steps:
-            if self._job_progress <= threshold:
-                label = text
-                break
-        if self._job_progress >= 100:
-            self._job_timer.stop()
-            self.btn_detect.setEnabled(True)
-            cb = self._job_on_finish
-            self._job_on_finish = None
-            if cb:
-                cb()
-        else:
-            self.transport.show_job(label, self._job_progress)
+    def _set_pipeline_busy(self, busy: bool) -> None:
+        self.btn_detect.setEnabled(not busy)
+        self.btn_lyrics.setEnabled(not busy)
+        self.act_detect_pitch.setEnabled(not busy)
+        self.act_create_lyrics.setEnabled(not busy)
+        self.inspector.set_pipeline_busy(busy)
+
+    def _start_worker(self, work, initial_text: str, on_finished, job_title: str) -> None:
+        if self._is_pipeline_running():
+            self.transport.hide_job("Another analysis job is already running")
+            return
+        worker = PipelineWorker(work, initial_text=initial_text, parent=self)
+
+        def _cleanup() -> None:
+            if self._worker is worker:
+                self._worker = None
+            self._set_pipeline_busy(False)
+
+        def _on_ok(result) -> None:
+            _cleanup()
+            on_finished(result)
+
+        def _on_fail(msg: str) -> None:
+            _cleanup()
+            self.transport.hide_job(f"{job_title} failed")
+            QMessageBox.warning(self, f"{job_title} Failed", msg)
+
+        def _on_cancel() -> None:
+            _cleanup()
+            self.transport.hide_job(f"{job_title} canceled")
+
+        worker.progress_changed.connect(self.transport.show_job)
+        worker.finished_ok.connect(_on_ok)
+        worker.failed.connect(_on_fail)
+        worker.cancelled.connect(_on_cancel)
+        worker.finished.connect(worker.deleteLater)
+
+        self._worker = worker
+        self._set_pipeline_busy(True)
+        self.transport.show_job(initial_text, 0)
+        worker.start()
 
     def _cancel_job(self) -> None:
-        self._job_timer.stop()
-        self._job_on_finish = None
-        self.btn_detect.setEnabled(True)
-        self.transport.hide_job("Analysis canceled")
+        if self._is_pipeline_running() and self._worker is not None:
+            self._worker.cancel()
+            self.transport.show_job("Stopping…", self.transport.job_bar.value())
 
-    def _run_pitch_detection_mock(self) -> None:
-        steps = [
-            (25, "RMVPE F0 salience (Mix + Vocals)…"),
-            (55, "PitchNet classification…"),
-            (80, "Repetition pooling & key prior…"),
-            (100, "Context GRU post-processing…"),
-        ]
-
-        def finish() -> None:
-            old_notes = copy.deepcopy(self.project.notes)
-            old_lines = copy.deepcopy(self.project.lines)
-            candidate = copy.deepcopy(self.project)
-            changed = 0
-            for n in candidate.notes:
-                if n.rmvpe_pitch is not None:
-                    target = int(round(n.rmvpe_pitch))
-                    if target != n.pitch:
-                        n.original_pitch = n.pitch
-                        n.pitch = target
-                        changed += 1
-            had_cands = any(n.has_pitch_candidates for n in self.project.notes)
-            populate_mock_pitch_candidates(candidate, demo_mode=False)
-            if changed or not had_cands:
-                self.undo_stack.push(
-                    SnapshotProjectCommand(
-                        self.project, old_notes, old_lines, candidate.notes, old_lines,
-                        on_applied=lambda: self._refresh_all(select_note_id=self.roll.selected_note_id),
-                        description="Detect pitches (Mock)",
-                    )
-                )
-            if changed:
-                self.transport.hide_job(
-                    f"Pitch detection (Mock) done: {changed} note(s) updated & Top-3 candidates refreshed"
-                )
-            elif not had_cands:
-                self.transport.hide_job(
-                    f"Pitch detection (Mock) done: Top-3 candidates generated for {len(candidate.notes)} notes"
-                )
-            else:
-                self.transport.hide_job(
-                    "Pitch detection (Mock) done: all notes already match RMVPE"
-                )
-
-        self._start_simulated_job(steps, finish)
-
-    def _run_cached_retime_mock(self, line_index: int, anchor_ms: float) -> None:
-        steps = [
-            (35, "Loading analysis cache (vocals + CTC)…"),
-            (75, f"CTC alignment with anchor @{format_clock(anchor_ms)}…"),
-            (100, "CueNet onset reranker & RMVPE…"),
-        ]
-
-        def finish() -> None:
-            old_notes = copy.deepcopy(self.project.notes)
-            old_lines = copy.deepcopy(self.project.lines)
-            new_lines = copy.deepcopy(self.project.lines)
-            if 0 <= line_index < len(new_lines):
-                new_lines[line_index].anchor_ms = anchor_ms
-                new_lines[line_index].risk = 0.09
-                new_lines[line_index].status_note = f"Retimed with anchor @{format_clock(anchor_ms)}"
-            self.undo_stack.push(
-                SnapshotProjectCommand(
-                    self.project, old_notes, old_lines, old_notes, new_lines,
-                    on_applied=lambda: self._refresh_all(select_note_id=self.roll.selected_note_id),
-                    description="Retime line with @Anchor",
-                )
+    def _run_pitch_detection(self) -> None:
+        if self._is_pipeline_running():
+            return
+        if not self.project.notes:
+            self.transport.hide_job("No notes in project to analyze")
+            return
+        has_audio = self._mix_16k is not None or bool(
+            self.project.analysis.audio_mix_path and os.path.isfile(self.project.analysis.audio_mix_path)
+        )
+        if not has_audio:
+            QMessageBox.information(
+                self,
+                "Audio File Required",
+                "Pitch detection requires a local audio file (#MP3 / #AUDIO) next to the note file.\n\n"
+                "Open a local UltraStar .txt song (File → Open…) or create one from lyrics (From Lyrics…).",
             )
-            self.transport.hide_job(
-                f"Line {line_index + 1} retimed from cache in 1.4 s (Risk → 9%)"
-            )
+            return
 
-        self._start_simulated_job(steps, finish)
+        snapshot = copy.deepcopy(self.project)
+        postproc = self.inspector.chk_postproc.isChecked()
+        correct_timing = self.inspector.chk_rmvpe_timing.isChecked()
+        separate_vocals = self.inspector.chk_sep_vocals.isChecked()
+        mix_16k = self._mix_16k
+        vocals_16k = self._vocals_16k
+        existing_pipe = self.detection_pipeline
+
+        def work(progress):
+            pipe = existing_pipe or create_default_detection_pipeline()
+            outcome = run_pitch_detection_job(
+                snapshot,
+                detection_pipeline=pipe,
+                postproc=postproc,
+                correct_timing=correct_timing,
+                separate_vocals=separate_vocals,
+                mix_16k=mix_16k,
+                vocals_16k=vocals_16k,
+                progress=progress,
+            )
+            return pipe, outcome
+
+        self._start_worker(
+            work,
+            "Detecting pitches…",
+            self._apply_pitch_detection_outcome,
+            "Pitch Detection",
+        )
+
+    def _apply_pitch_detection_outcome(self, payload: Tuple[object, PitchDetectionOutcome]) -> None:
+        pipe, outcome = payload
+        self.detection_pipeline = pipe
+
+        old_notes = copy.deepcopy(self.project.notes)
+        old_lines = copy.deepcopy(self.project.lines)
+        old_analysis = (list(self.project.analysis.rmvpe_pitch), list(self.project.analysis.onsets))
+
+        new_notes = copy.deepcopy(self.project.notes)
+        changed = 0
+        for n in new_notes:
+            if n.id in outcome.note_updates:
+                new_pitch, cands = outcome.note_updates[n.id]
+                if n.original_pitch is None:
+                    n.original_pitch = n.pitch
+                if new_pitch != n.pitch:
+                    changed += 1
+                n.pitch = new_pitch
+                n.pitch_candidates = cands
+            if n.id in outcome.rmvpe_medians and outcome.rmvpe_medians[n.id] is not None:
+                n.rmvpe_pitch = outcome.rmvpe_medians[n.id]
+
+        new_rmvpe = (
+            outcome.rmvpe_curve
+            if outcome.rmvpe_curve is not None
+            else list(self.project.analysis.rmvpe_pitch)
+        )
+        if new_rmvpe:
+            self.project.analysis.duration_ms = max(
+                self.project.analysis.duration_ms,
+                len(new_rmvpe) * self.project.analysis.hop_ms,
+            )
+        new_analysis = (new_rmvpe, list(self.project.analysis.onsets))
+
+        self.undo_stack.push(
+            SnapshotProjectCommand(
+                self.project,
+                old_notes,
+                old_lines,
+                new_notes,
+                old_lines,
+                on_applied=lambda: self._refresh_all(select_note_id=self.roll.selected_note_id),
+                description="Detect pitches",
+                old_analysis=old_analysis,
+                new_analysis=new_analysis,
+            )
+        )
+
+        # If separation produced a new vocals.wav on disk, reload audio so Vocals & Vocal Spectrum work immediately
+        if (
+            outcome.vocals_wav_path
+            and outcome.vocals_wav_path != self.project.analysis.audio_vocals_path
+            and os.path.isfile(outcome.vocals_wav_path)
+        ):
+            self.project.analysis.audio_vocals_path = outcome.vocals_wav_path
+            self._begin_audio_load(hydrate_cache=False)
+
+        meta = f"{outcome.models_used}, {outcome.sources_used}".strip(", ")
+        warn_suffix = (
+            f" • ⚠ {outcome.timing_warnings[0]}" if outcome.timing_warnings else ""
+        )
+        self.transport.hide_job(
+            f"Pitch detection done ({meta}): {changed} note(s) changed • Top-3 candidates ready{warn_suffix}"
+        )
+
+    def _run_cached_retime(self, line_index: int, anchor_ms: float) -> None:
+        if self._is_pipeline_running():
+            return
+        if self.project.is_duet:
+            QMessageBox.information(
+                self,
+                "Duet Not Supported",
+                "Cached retiming is currently available for single-voice songs only (not duets).",
+            )
+            return
+        audio_path = self.project.analysis.audio_mix_path
+        if not audio_path or not os.path.isfile(audio_path):
+            QMessageBox.information(
+                self,
+                "Audio File Required",
+                "Cached retiming requires a local audio file (#MP3 / #AUDIO) on disk.",
+            )
+            return
+        if self._timing_pipeline_factory is None:
+            missing = TimingPipeline().missing_models()
+            if missing:
+                QMessageBox.warning(
+                    self,
+                    "Models Missing",
+                    "Automatic retiming requires these optional models:\n"
+                    f"  {', '.join(missing)}\n\n"
+                    "Download them via: ultrastar-pitch --download-models",
+                )
+                return
+
+        snapshot = copy.deepcopy(self.project)
+        postproc = self.inspector.chk_postproc.isChecked()
+        existing_pipe = self.detection_pipeline
+        tp_factory = self._timing_pipeline_factory
+
+        def work(progress):
+            pipe = existing_pipe or create_default_detection_pipeline()
+            tp = tp_factory(exact_lyrics=True, cache=True) if tp_factory is not None else None
+            outcome = run_cached_retime_job(
+                snapshot,
+                line_index,
+                anchor_ms,
+                postproc=postproc,
+                detection_pipeline=pipe,
+                timing_pipeline=tp,
+                progress=progress,
+            )
+            return pipe, outcome
+
+        self._start_worker(
+            work,
+            f"Retiming with anchor @{format_clock(anchor_ms)}…",
+            lambda payload: self._apply_retime_outcome(payload, line_index, anchor_ms),
+            "Cached Retime",
+        )
+
+    def _apply_retime_outcome(
+        self,
+        payload: Tuple[object, TimingJobOutcome],
+        line_index: int,
+        anchor_ms: float,
+    ) -> None:
+        pipe, outcome = payload
+        self.detection_pipeline = pipe
+        new_proj = outcome.project
+
+        old_notes = copy.deepcopy(self.project.notes)
+        old_lines = copy.deepcopy(self.project.lines)
+        old_timing = (self.project.bpm, self.project.gap_ms)
+        old_analysis = (list(self.project.analysis.rmvpe_pitch), list(self.project.analysis.onsets))
+
+        new_timing = (new_proj.bpm, new_proj.gap_ms)
+        new_analysis = (list(new_proj.analysis.rmvpe_pitch), list(new_proj.analysis.onsets))
+
+        def _after_apply() -> None:
+            target_notes = self.project.notes_in_line(line_index)
+            target_id = target_notes[0].id if target_notes else (self.project.notes[0].id if self.project.notes else None)
+            self._refresh_all(select_note_id=target_id, ensure_visible=True)
+            if 0 <= line_index < len(self.project.lines):
+                self.roll.fit_line(line_index)
+
+        self.undo_stack.push(
+            SnapshotProjectCommand(
+                self.project,
+                old_notes,
+                old_lines,
+                new_proj.notes,
+                new_proj.lines,
+                on_applied=_after_apply,
+                description=f"Retime with anchor @{format_clock(anchor_ms)}",
+                old_timing=old_timing,
+                new_timing=new_timing,
+                old_analysis=old_analysis,
+                new_analysis=new_analysis,
+            )
+        )
+
+        # Hydrate separated vocals into playback/spectrum if not loaded yet
+        if outcome.vocals_16k is not None and not self.audio.mixer.has_track("vocals"):
+            self._vocals_16k = outcome.vocals_16k
+            self.roll.set_decoded_audio_16k(self._mix_16k, outcome.vocals_16k)
+            self.audio.set_track_from_16k("vocals", outcome.vocals_16k)
+
+        risk_str = ""
+        if 0 <= line_index < len(self.project.lines) and self.project.lines[line_index].risk is not None:
+            risk_str = f" (Risk: {int(round(self.project.lines[line_index].risk * 100))}%)"
+        self.transport.hide_job(
+            f"Line {line_index + 1} retimed with @{format_clock(anchor_ms)}{risk_str} • Ctrl+Z to undo"
+        )
+
+    def _apply_timing_outcome(self, payload: Tuple[object, TimingJobOutcome]) -> None:
+        pipe, outcome = payload
+        self.detection_pipeline = pipe
+        proj = outcome.project
+
+        self._stop_playback()
+        self.undo_stack.clear()
+        self._header_dirty = True
+        self.project = proj
+        self.roll.set_project(proj)
+
+        self._mix_16k = outcome.mix_16k
+        self._vocals_16k = outcome.vocals_16k
+        self.roll.set_decoded_audio_16k(outcome.mix_16k, outcome.vocals_16k)
+
+        first_uncertain = next((ln.index for ln in proj.lines if ln.is_uncertain), None)
+        if first_uncertain is not None:
+            line_notes = proj.notes_in_line(first_uncertain)
+            sel_id = line_notes[0].id if line_notes else (proj.notes[0].id if proj.notes else None)
+        else:
+            sel_id = proj.notes[0].id if proj.notes else None
+
+        self._refresh_all(select_note_id=sel_id, ensure_visible=False)
+        self.roll.fit_initial_view()
+        self._begin_audio_load(fallback_vocals_16k=outcome.vocals_16k, hydrate_cache=False)
+
+        n_unc = sum(1 for ln in proj.lines if ln.is_uncertain)
+        unc_tag = f" • {n_unc} uncertain line(s)" if n_unc else ""
+        self.transport.hide_job(
+            f"Created from lyrics: {len(proj.lines)} lines, {len(proj.notes)} notes{unc_tag} • Ctrl+S to save"
+        )
+
+        if outcome.report_lines and (
+            outcome.timing_result.left_out
+            or outcome.timing_result.added
+            or outcome.timing_result.uncertain
+        ):
+            QMessageBox.information(
+                self,
+                "Automatic Timing Report",
+                "\n".join(outcome.report_lines),
+            )
 
     # ----------------------------------------------------------------------- #
     # File I/O & Dialogs
@@ -1417,6 +1694,9 @@ class SongEditorWindow(QMainWindow):
         return reply == QMessageBox.StandardButton.Discard
 
     def closeEvent(self, event) -> None:  # noqa: N802
+        if self._is_pipeline_running() and self._worker is not None:
+            self._worker.cancel()
+            self._worker.wait(5000)
         if not self._confirm_unsaved_changes():
             event.ignore()
             return
@@ -1430,6 +1710,9 @@ class SongEditorWindow(QMainWindow):
         event.accept()
 
     def _open_file(self) -> None:
+        if self._is_pipeline_running():
+            QMessageBox.information(self, "Analysis Running", "Please stop or wait for the active analysis first.")
+            return
         if not self._confirm_unsaved_changes():
             return
         path, _ = QFileDialog.getOpenFileName(
@@ -1453,6 +1736,9 @@ class SongEditorWindow(QMainWindow):
         self.transport.hide_job(f"Loaded: {os.path.basename(path)} ({len(proj.notes)} notes{warn_note})")
 
     def _load_demo(self) -> None:
+        if self._is_pipeline_running():
+            QMessageBox.information(self, "Analysis Running", "Please stop or wait for the active analysis first.")
+            return
         if not self._confirm_unsaved_changes():
             return
         self._stop_playback()
@@ -1488,9 +1774,14 @@ class SongEditorWindow(QMainWindow):
         return self._save_file_as()
 
     def _save_file_as(self) -> bool:
-        suggested = self.project.file_path or (
-            f"{self.project.headers.get('#ARTIST', 'song')} - {self.project.headers.get('#TITLE', 'notes')}.txt"
-        )
+        if self.project.file_path:
+            suggested = self.project.file_path
+        elif self.project.analysis.audio_mix_path:
+            suggested = os.path.splitext(self.project.analysis.audio_mix_path)[0] + ".txt"
+        else:
+            suggested = (
+                f"{self.project.headers.get('#ARTIST', 'song')} - {self.project.headers.get('#TITLE', 'notes')}.txt"
+            )
         path, _ = QFileDialog.getSaveFileName(self, "Save UltraStar Note File", suggested, "Text Files (*.txt)")
         if not path:
             return False
@@ -1500,22 +1791,58 @@ class SongEditorWindow(QMainWindow):
         self._save_file_as()
 
     def _open_lyrics_dialog(self) -> None:
-        dlg = CreateFromLyricsDialog(self)
-        if dlg.exec():
-            self._start_simulated_job(
-                [
-                    (30, "Vocal separation (SC-Former / Demucs)…"),
-                    (60, "CueNet + RMVPE + CTC alignment…"),
-                    (100, "Note boundaries, BPM/GAP & pitches…"),
-                ],
-                lambda: (
-                    self._load_demo(),
-                    self.transport.hide_job("Demo timing from lyrics completed – 2 uncertain lines flagged"),
-                ),
+        if self._is_pipeline_running():
+            return
+        initial_audio = self.project.analysis.audio_mix_path or ""
+        dlg = CreateFromLyricsDialog(
+            self,
+            initial_audio=initial_audio,
+            check_models=(self._timing_pipeline_factory is None),
+        )
+        if not dlg.exec():
+            return
+        if not self._confirm_unsaved_changes():
+            return
+        params = dlg.get_params()
+        postproc = self.inspector.chk_postproc.isChecked()
+        existing_pipe = self.detection_pipeline
+        tp_factory = self._timing_pipeline_factory
+
+        def work(progress):
+            pipe = existing_pipe or create_default_detection_pipeline()
+            tp = (
+                tp_factory(
+                    exact_lyrics=bool(params["exact_lyrics"]),
+                    cache=bool(params["use_cache"]),
+                )
+                if tp_factory is not None
+                else None
             )
+            outcome = run_timing_from_lyrics_job(
+                str(params["audio_path"]),
+                str(params["artist"]),
+                str(params["title"]),
+                str(params["language"]),
+                str(params["lyrics_text"]),
+                exact_lyrics=bool(params["exact_lyrics"]),
+                use_cache=bool(params["use_cache"]),
+                postproc=postproc,
+                detection_pipeline=pipe,
+                timing_pipeline=tp,
+                progress=progress,
+            )
+            return pipe, outcome
+
+        self._start_worker(
+            work,
+            "Creating note file from lyrics…",
+            self._apply_timing_outcome,
+            "Create from Lyrics",
+        )
 
     def _open_models_dialog(self) -> None:
         ModelsDialog(self).exec()
+        self.inspector.refresh_model_status()
 
     # ----------------------------------------------------------------------- #
     # Global Yass-inspired Keyboard Shortcuts (skip when editing text fields)

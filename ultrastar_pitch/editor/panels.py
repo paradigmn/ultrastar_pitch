@@ -10,7 +10,7 @@ Modular dockable panels for the ultrastar_pitch Qt Song Editor mockup:
 
 from __future__ import annotations
 
-from typing import Dict, List, Optional, Sequence, Set
+from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 from PySide6.QtCore import QPointF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QIcon, QPainter, QPen, QPixmap, QPolygonF
@@ -37,6 +37,10 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from .. import rmvpe as rmvpe_mod
+from ..line_confidence import RISK_LIMIT
+from ..timing_pipeline import default_ctc_path
+from ..vocal_separator import default_model_path as default_vocal_path
 from .lyrics_panel import YassLyricsPanel
 from .models import (
     NOTE_KIND_LABELS,
@@ -417,6 +421,9 @@ class InspectorPanel(QTabWidget):
     def set_playhead_note(self, note_id: Optional[int]) -> None:
         self.lyrics_panel.set_playhead_note(note_id)
 
+    def set_pipeline_busy(self, busy: bool) -> None:
+        self.btn_retime.setEnabled(not busy)
+
     # ---- Tab 1: Note & Line ---------------------------------------------- #
 
     def _build_note_tab(self) -> None:
@@ -664,35 +671,42 @@ class InspectorPanel(QTabWidget):
         self.chk_rmvpe_timing = QCheckBox("Timing correction for analysis (RMVPE)")
         self.chk_rmvpe_timing.setChecked(True)
         self.chk_sep_vocals = QCheckBox("Separate vocals && save as vocals.wav")
-        self.chk_sep_vocals.setChecked(True)
+        self.chk_sep_vocals.setChecked(False)
+        self.chk_sep_vocals.setToolTip(
+            "Isolate vocals with the separation model if no #VOCALS / vocals.wav exists "
+            "(slower; existing vocals are always used automatically)"
+        )
         self.chk_fix_all = QCheckBox("Apply DRC fixes on export")
         self.chk_fix_all.setChecked(False)
         for c in (self.chk_postproc, self.chk_rmvpe_timing, self.chk_sep_vocals, self.chk_fix_all):
             pv.addWidget(c)
         v.addWidget(pipe_grp)
 
-        # Model Status
+        # Model Status (reflects real installed optional models)
         mdl_grp = QGroupBox("Models (Offline)")
         mv = QVBoxLayout(mdl_grp)
         mv.setSpacing(5)
-        for name, detail, ok in (
-            ("pitchnet + context_gru", "Bundled • 2.1 MB", True),
-            ("cuenet + reranker", "Bundled • 9.6 MB", True),
-            ("rmvpe.onnx", "Installed • 186 MB", True),
-            ("Vocal Separation", "Installed • 91 MB", True),
-            ("ctc_lyrics.onnx", "Installed • 189 MB", True),
+        self._model_status_rows: List[Tuple[str, QLabel, QLabel]] = []
+        for key, name, detail in (
+            ("pitchnet", "pitchnet + context_gru", "Bundled • 2.1 MB"),
+            ("cuenet", "cuenet + reranker", "Bundled • 9.6 MB"),
+            ("rmvpe", "rmvpe.onnx", "Optional • 186 MB"),
+            ("vocals", "Vocal Separation", "Optional • 91 MB"),
+            ("lyrics", "ctc_lyrics.onnx", "Optional • 189 MB"),
         ):
             row = QHBoxLayout()
-            lbl = QLabel(f"{name}")
+            lbl = QLabel(name)
             det = QLabel(detail)
             det.setProperty("role", "muted")
-            dot = QLabel("✓" if ok else "!")
-            dot.setProperty("role", "badge-ok" if ok else "badge-warn")
+            dot = QLabel("✓")
+            dot.setProperty("role", "badge-ok")
             row.addWidget(lbl)
             row.addStretch(1)
             row.addWidget(det)
             row.addWidget(dot)
             mv.addLayout(row)
+            self._model_status_rows.append((key, det, dot))
+        self.refresh_model_status()
 
         btn_models = QPushButton("Manage models…")
         btn_models.clicked.connect(self.manage_models_requested.emit)
@@ -703,6 +717,29 @@ class InspectorPanel(QTabWidget):
         scroll.setWidget(inner)
         self._song_tab = scroll
         self.addTab(scroll, "Song")
+
+    def refresh_model_status(self) -> None:
+        """Update the Song tab's model indicators from actual local model paths."""
+        import os
+
+        rmvpe_ok = bool(rmvpe_mod.default_model_path())
+        vocals_ok = bool(default_vocal_path())
+        ctc_path = default_ctc_path()
+        lyrics_ok = bool(ctc_path and os.path.isfile(ctc_path + ".json"))
+        status_map = {
+            "pitchnet": (True, "Bundled • 2.1 MB"),
+            "cuenet": (True, "Bundled • 9.6 MB"),
+            "rmvpe": (rmvpe_ok, "Installed • 186 MB" if rmvpe_ok else "Not installed • 186 MB"),
+            "vocals": (vocals_ok, "Installed • 91 MB" if vocals_ok else "Not installed • 91 MB"),
+            "lyrics": (lyrics_ok, "Installed • 189 MB" if lyrics_ok else "Not installed • 189 MB"),
+        }
+        for key, det, dot in self._model_status_rows:
+            ok, text = status_map[key]
+            det.setText(text)
+            dot.setText("✓" if ok else "!")
+            dot.setProperty("role", "badge-ok" if ok else "badge-warn")
+            dot.style().unpolish(dot)
+            dot.style().polish(dot)
 
     # ---- Refresh methods ------------------------------------------------- #
 
@@ -825,7 +862,7 @@ class InspectorPanel(QTabWidget):
         if line.risk is None:
             self.lbl_line_conf.setText("Not analyzed")
             self.lbl_line_conf.setProperty("role", "muted")
-        elif line.risk >= 0.35:
+        elif line.risk >= RISK_LIMIT:
             self.lbl_line_conf.setText(f"Uncertain ({int(line.risk * 100)}% risk)")
             self.lbl_line_conf.setProperty("role", "badge-warn")
         else:
