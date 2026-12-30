@@ -40,7 +40,12 @@ from PySide6.QtWidgets import (
 from ..timing_pipeline import TimingPipeline
 from ..version import __version__
 from .audio_engine import AudioEngine, musical_beat_step
-from .dialogs import CreateFromLyricsDialog, ModelsDialog, ShortcutsDialog
+from .dialogs import (
+    CreateFromLyricsDialog,
+    GraphicsCardDialog,
+    ModelsDialog,
+    ShortcutsDialog,
+)
 from .lyrics_panel import YassLyricsEdit
 from .models import (
     Note,
@@ -326,7 +331,12 @@ class SongEditorWindow(QMainWindow):
         act_fix.triggered.connect(self._run_autofix)
         act_models = QAction("Manage Models…", self)
         act_models.triggered.connect(self._open_models_dialog)
-        for a in (self.act_detect_pitch, self.act_create_lyrics, act_fix, act_models):
+        act_gpu = QAction("Graphics Card (GPU)…", self)
+        act_gpu.triggered.connect(self._open_gpu_dialog)
+        for a in (self.act_detect_pitch, self.act_create_lyrics, act_fix):
+            m_ai.addAction(a)
+        m_ai.addSeparator()
+        for a in (act_models, act_gpu):
             m_ai.addAction(a)
 
         # Help
@@ -546,6 +556,7 @@ class SongEditorWindow(QMainWindow):
         self.inspector.header_changed.connect(self._on_header_changed)
         self.inspector.bpm_gap_changed.connect(self._on_bpm_gap_changed)
         self.inspector.manage_models_requested.connect(self._open_models_dialog)
+        self.inspector.graphics_card_requested.connect(self._open_gpu_dialog)
         self.inspector.lyrics_selection_changed.connect(self._on_lyrics_selection)
         self.inspector.play_selection_requested.connect(self._play_selected_notes)
 
@@ -1842,7 +1853,21 @@ class SongEditorWindow(QMainWindow):
         )
 
     def _open_models_dialog(self) -> None:
-        ModelsDialog(self).exec()
+        dlg = ModelsDialog(self)
+        dlg.models_changed.connect(self._on_models_or_gpu_changed)
+        dlg.exec()
+        self.inspector.refresh_model_status()
+
+    def _open_gpu_dialog(self) -> None:
+        vocal_m = getattr(self.detection_pipeline, "vocal_model", None) if self.detection_pipeline else None
+        rmvpe_m = getattr(self.detection_pipeline, "rmvpe_model", None) if self.detection_pipeline else None
+        dlg = GraphicsCardDialog(self, vocal_model=vocal_m, rmvpe_model=rmvpe_m)
+        dlg.gpu_changed.connect(self._on_models_or_gpu_changed)
+        dlg.exec()
+
+    def _on_models_or_gpu_changed(self) -> None:
+        if self.detection_pipeline is not None:
+            self.detection_pipeline.release_models()
         self.inspector.refresh_model_status()
 
     # ----------------------------------------------------------------------- #

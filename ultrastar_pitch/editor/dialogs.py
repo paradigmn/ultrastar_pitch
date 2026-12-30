@@ -12,7 +12,7 @@ from __future__ import annotations
 import os
 from typing import Dict, List, Optional, Tuple
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -26,6 +26,7 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QMessageBox,
     QPlainTextEdit,
+    QProgressBar,
     QPushButton,
     QTableWidget,
     QTableWidgetItem,
@@ -35,9 +36,15 @@ from PySide6.QtWidgets import (
 
 from .. import language_check
 from .. import lyrics as lyrics_mod
+from .. import model_download
+from .. import onnx_providers
 from .. import rmvpe as rmvpe_mod
+from .. import webgpu
+from .. import webgpu_check
+from ..model_files import user_model_dir
 from ..timing_pipeline import TimingPipeline, default_ctc_path
 from ..vocal_separator import default_model_path as default_vocal_path
+from .workers import PipelineWorker
 
 
 def _ordered_languages() -> List[Tuple[str, str]]:
@@ -308,70 +315,514 @@ class CreateFromLyricsDialog(QDialog):
 
 
 class ModelsDialog(QDialog):
-    """Offline model overview (real local installation status; full downloader in Milestone 4)."""
+    """Offline model manager: inspect bundled & optional models, download with SHA-256 verification, and clean obsolete files."""
+
+    models_changed = Signal()
+    _dl_progress = Signal(str, int)
+
+    _OPTIONAL_SPECS: Tuple[Tuple[str, str, str], ...] = (
+        ("rmvpe", "rmvpe.onnx", "High-resolution F0 pitch curve & timing check"),
+        ("vocals", "SC-Former Vocals (ONNX)", "Vocal stem extraction (vocals.wav) & automatic timing"),
+        ("lyrics", "ctc_lyrics.onnx", "Automatic lyrics alignment (12 languages)"),
+    )
 
     def __init__(self, parent: Optional[QWidget] = None):
         super().__init__(parent)
         self.setWindowTitle("Manage Models")
-        self.resize(650, 360)
+        self.resize(700, 420)
+        self._worker: Optional[PipelineWorker] = None
+        self._dl_progress.connect(self._on_download_progress)
 
         v = QVBoxLayout(self)
         v.setSpacing(10)
 
         info = QLabel(
-            "The compact base models are bundled in the package (~13 MB). "
-            "The three larger optional models are stored in your local user directory (100% offline)."
+            "The compact base models are bundled in the package (~12 MB). "
+            "Select optional models below to download and verify (SHA-256) into your local user directory (100% offline)."
         )
         info.setWordWrap(True)
         info.setProperty("role", "muted")
         v.addWidget(info)
 
-        rmvpe_ok = bool(rmvpe_mod.default_model_path())
-        vocals_ok = bool(default_vocal_path())
-        ctc_path = default_ctc_path()
-        lyrics_ok = bool(ctc_path and os.path.isfile(ctc_path + ".json"))
+        self.table = QTableWidget(5, 4)
+        self.table.setHorizontalHeaderLabels(["Model", "Purpose", "Size", "Status"])
+        self.table.verticalHeader().setVisible(False)
+        self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        v.addWidget(self.table, 1)
 
-        table = QTableWidget(5, 4)
-        table.setHorizontalHeaderLabels(["Model", "Purpose", "Size", "Status"])
-        table.verticalHeader().setVisible(False)
-        table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
-        table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self.lbl_folder = QLabel(f"Model directory: {user_model_dir()}")
+        self.lbl_folder.setProperty("role", "muted")
+        self.lbl_folder.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        v.addWidget(self.lbl_folder)
 
-        rows = [
+        # Inline download progress bar (hidden while idle)
+        self._prog_host = QWidget()
+        pl = QHBoxLayout(self._prog_host)
+        pl.setContentsMargins(0, 0, 0, 0)
+        pl.setSpacing(8)
+        self.lbl_prog = QLabel("")
+        self.lbl_prog.setProperty("role", "muted")
+        self.bar_prog = QProgressBar()
+        self.bar_prog.setRange(0, 100)
+        self.bar_prog.setFixedWidth(160)
+        self.btn_stop = QPushButton("Stop")
+        self.btn_stop.setProperty("role", "pill")
+        self.btn_stop.clicked.connect(self._cancel_download)
+        pl.addWidget(self.lbl_prog, 1)
+        pl.addWidget(self.bar_prog)
+        pl.addWidget(self.btn_stop)
+        self._prog_host.setVisible(False)
+        v.addWidget(self._prog_host)
+
+        self.lbl_status = QLabel("")
+        self.lbl_status.setProperty("role", "muted")
+        v.addWidget(self.lbl_status)
+
+        footer = QHBoxLayout()
+        self.btn_dl = QPushButton("Download Selected")
+        self.btn_dl.setProperty("role", "primary")
+        self.btn_dl.clicked.connect(self._start_download)
+        self.btn_clean = QPushButton("Clean Up Obsolete Models")
+        self.btn_clean.clicked.connect(self._clean_obsolete)
+        self.btn_close = QPushButton("Close")
+        self.btn_close.clicked.connect(self.accept)
+        footer.addWidget(self.btn_dl)
+        footer.addWidget(self.btn_clean)
+        footer.addStretch(1)
+        footer.addWidget(self.btn_close)
+        v.addLayout(footer)
+
+        self.refresh_status()
+
+    def _model_size_mb(self, key: str) -> float:
+        return sum(f.size for f in model_download.MODELS[key]) / 1e6
+
+    def refresh_status(self) -> None:
+        """Populate model installation status and obsolete cleanup availability from disk."""
+        self.table.setRowCount(5)
+        bundled = [
             ("pitchnet + context_gru", "Base pitch classification + Context GRU", "2.1 MB", "✓ Bundled"),
             ("cuenet + onset_reranker", "Note boundaries, Golden/Freestyle detection", "9.6 MB", "✓ Bundled"),
-            ("rmvpe.onnx", "High-resolution F0 pitch curve & timing check", "186 MB",
-             "✓ Installed" if rmvpe_ok else "Missing (--download-models rmvpe)"),
-            ("Vocal separation (ONNX)", "Vocal stem extraction (vocals.wav)", "91 MB",
-             "✓ Installed" if vocals_ok else "Missing (--download-models vocals)"),
-            ("ctc_lyrics.onnx", "Automatic lyrics alignment (12 languages)", "189 MB",
-             "✓ Installed" if lyrics_ok else "Missing (--download-models lyrics)"),
         ]
-        for r, vals in enumerate(rows):
+        for r, vals in enumerate(bundled):
             for c, text in enumerate(vals):
                 item = QTableWidgetItem(text)
                 if c == 2:
                     item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-                table.setItem(r, c, item)
+                self.table.setItem(r, c, item)
 
-        table.resizeColumnsToContents()
-        table.horizontalHeader().setStretchLastSection(True)
-        v.addWidget(table, 1)
+        rmvpe_path = rmvpe_mod.default_model_path()
+        vocals_path = default_vocal_path()
+        ctc_path = default_ctc_path()
+        custom_paths = {
+            "rmvpe": rmvpe_path,
+            "vocals": vocals_path,
+            "lyrics": ctc_path if (ctc_path and os.path.isfile(ctc_path + ".json")) else None,
+        }
+
+        for offset, (key, title, purpose) in enumerate(self._OPTIONAL_SPECS):
+            row = 2 + offset
+            size_mb = self._model_size_mb(key)
+            size_txt = f"{size_mb:.0f} MB"
+            installed_in_dir = model_download.is_installed(key)
+            upgrade = model_download.newer_model(vocals_path) if key == "vocals" else None
+
+            if installed_in_dir:
+                status_txt = "✓ Installed (SHA-256)"
+                default_checked = False
+            elif upgrade is not None:
+                status_txt = f"⚠ Older Demucs installed (SC-Former {size_txt} available)"
+                default_checked = True
+            elif custom_paths[key]:
+                status_txt = "✓ Installed (custom path)"
+                default_checked = False
+            else:
+                status_txt = "Missing"
+                default_checked = True
+
+            name_item = QTableWidgetItem(title)
+            name_item.setFlags(
+                Qt.ItemFlag.ItemIsEnabled
+                | Qt.ItemFlag.ItemIsSelectable
+                | Qt.ItemFlag.ItemIsUserCheckable
+            )
+            name_item.setCheckState(Qt.CheckState.Checked if default_checked else Qt.CheckState.Unchecked)
+            name_item.setData(Qt.ItemDataRole.UserRole, key)
+
+            purpose_item = QTableWidgetItem(purpose)
+            size_item = QTableWidgetItem(size_txt)
+            size_item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            status_item = QTableWidgetItem(status_txt)
+
+            self.table.setItem(row, 0, name_item)
+            self.table.setItem(row, 1, purpose_item)
+            self.table.setItem(row, 2, size_item)
+            self.table.setItem(row, 3, status_item)
+
+        self.table.resizeColumnsToContents()
+        self.table.horizontalHeader().setStretchLastSection(True)
+
+        obs = model_download.obsolete_files()
+        if obs:
+            mb = sum(sz for _, sz in obs) / 1e6
+            self.btn_clean.setText(f"Clean Up Obsolete ({mb:.0f} MB)")
+            self.btn_clean.setEnabled(not self._is_running())
+        else:
+            self.btn_clean.setText("Clean Up Obsolete Models")
+            self.btn_clean.setEnabled(False)
+
+    def selected_model_names(self) -> List[str]:
+        names: List[str] = []
+        for row in range(2, self.table.rowCount()):
+            item = self.table.item(row, 0)
+            if item is not None and item.checkState() == Qt.CheckState.Checked:
+                key = item.data(Qt.ItemDataRole.UserRole)
+                if key:
+                    names.append(str(key))
+        return names
+
+    def _is_running(self) -> bool:
+        return self._worker is not None and self._worker.isRunning()
+
+    def _set_busy(self, busy: bool) -> None:
+        self.btn_dl.setEnabled(not busy)
+        self.btn_clean.setEnabled((not busy) and bool(model_download.obsolete_files()))
+        self.table.setEnabled(not busy)
+        self._prog_host.setVisible(busy)
+
+    def _on_download_progress(self, text: str, pct: int) -> None:
+        self.lbl_prog.setText(text)
+        self.bar_prog.setValue(max(0, min(100, pct)))
+
+    def _start_download(self) -> None:
+        if self._is_running():
+            return
+        names = self.selected_model_names()
+        if not names:
+            QMessageBox.information(
+                self,
+                "No Models Selected",
+                "Check at least one optional model in the table to download or verify.",
+            )
+            return
+
+        total_bytes = max(1, sum(f.size for n in names for f in model_download.MODELS[n]))
+        file_progress: Dict[str, int] = {}
+
+        def work(progress):
+            def on_chunk(file_name: str, done: int, total: int) -> None:
+                progress.check()
+                file_progress[file_name] = done
+                agg = sum(file_progress.values())
+                pct = int(round(min(1.0, agg / total_bytes) * 100.0))
+                txt = f"{file_name} ({done / 1e6:.1f} / {max(total, 1) / 1e6:.1f} MB)"
+                try:
+                    self._dl_progress.emit(txt, pct)
+                except RuntimeError:
+                    pass
+
+            return model_download.download_models(names, progress=on_chunk)
+
+        worker = PipelineWorker(work, initial_text="Connecting to GitHub releases…", parent=self)
+
+        def _done() -> None:
+            if self._worker is worker:
+                self._worker = None
+            self._set_busy(False)
+            self.refresh_status()
+
+        def _on_ok(_paths) -> None:
+            _done()
+            self.lbl_status.setText("✓ Selected models downloaded and verified (SHA-256).")
+            self.models_changed.emit()
+
+        def _on_fail(msg: str) -> None:
+            _done()
+            self.lbl_status.setText(f"Download failed: {msg}")
+            QMessageBox.warning(self, "Model Download Failed", msg)
+
+        def _on_cancel() -> None:
+            _done()
+            self.lbl_status.setText("Download canceled (incomplete files removed).")
+
+        worker.finished_ok.connect(_on_ok)
+        worker.failed.connect(_on_fail)
+        worker.cancelled.connect(_on_cancel)
+        worker.finished.connect(worker.deleteLater)
+
+        self._worker = worker
+        self._set_busy(True)
+        self.lbl_status.setText("")
+        self._on_download_progress("Starting download…", 0)
+        worker.start()
+
+    def _cancel_download(self) -> None:
+        if self._is_running() and self._worker is not None:
+            self._worker.cancel()
+            self.lbl_prog.setText("Stopping download…")
+
+    def _clean_obsolete(self) -> None:
+        files = model_download.obsolete_files()
+        if not files:
+            self.refresh_status()
+            return
+        lines, note = model_download.describe_obsolete(files)
+        body = "Delete these obsolete model files?\n\n" + "\n".join(f"• {ln}" for ln in lines)
+        if note:
+            body += f"\n\nNote: {note}."
+        reply = QMessageBox.question(
+            self,
+            "Clean Up Obsolete Models",
+            body,
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+        failures = model_download.remove_files([p for p, _ in files])
+        failed_paths = {p for p, _ in failures}
+        freed_mb = sum(sz for p, sz in files if p not in failed_paths) / 1e6
+        deleted = len(files) - len(failures)
+        self.refresh_status()
+        self.models_changed.emit()
+        if failures:
+            err_lines = "\n".join(f"{os.path.basename(p)}: {e}" for p, e in failures)
+            QMessageBox.warning(
+                self,
+                "Some Files Could Not Be Deleted",
+                f"Deleted {deleted} file(s) ({freed_mb:.0f} MB freed), but some failed:\n{err_lines}",
+            )
+        else:
+            self.lbl_status.setText(f"✓ Deleted {deleted} obsolete file(s), {freed_mb:.0f} MB freed.")
+
+    def closeEvent(self, event) -> None:  # noqa: N802
+        if self._is_running() and self._worker is not None:
+            self._worker.cancel()
+            self._worker.wait(5000)
+        super().closeEvent(event)
+
+
+class GraphicsCardDialog(QDialog):
+    """Test and enable/disable WebGPU graphics card acceleration (webgpu_check.py)."""
+
+    gpu_changed = Signal()
+
+    def __init__(
+        self,
+        parent: Optional[QWidget] = None,
+        *,
+        vocal_model: Optional[str] = None,
+        rmvpe_model: Optional[str] = None,
+        ctc_model: Optional[str] = None,
+    ):
+        super().__init__(parent)
+        self.setWindowTitle("Graphics Card (GPU)")
+        self.resize(620, 440)
+        self._vocal_model = vocal_model
+        self._rmvpe_model = rmvpe_model
+        self._ctc_model = ctc_model
+        self._worker: Optional[PipelineWorker] = None
+
+        v = QVBoxLayout(self)
+        v.setSpacing(10)
+
+        # Status group
+        grp = QGroupBox("Current Acceleration Status")
+        gv = QVBoxLayout(grp)
+        gv.setSpacing(6)
+        self.lbl_status = QLabel("")
+        self.lbl_status.setWordWrap(True)
+        self.lbl_models = QLabel("")
+        self.lbl_models.setWordWrap(True)
+        self.lbl_models.setProperty("role", "muted")
+        gv.addWidget(self.lbl_status)
+        gv.addWidget(self.lbl_models)
+        v.addWidget(grp)
+
+        self.lbl_explain = QLabel("")
+        self.lbl_explain.setWordWrap(True)
+        self.lbl_explain.setProperty("role", "muted")
+        v.addWidget(self.lbl_explain)
+
+        # Test result readout (populated once a test completes)
+        self.txt_result = QPlainTextEdit()
+        self.txt_result.setReadOnly(True)
+        self.txt_result.setVisible(False)
+        v.addWidget(self.txt_result, 1)
+
+        # Progress bar row (visible during test)
+        self._prog_host = QWidget()
+        pl = QHBoxLayout(self._prog_host)
+        pl.setContentsMargins(0, 0, 0, 0)
+        pl.setSpacing(8)
+        self.lbl_prog = QLabel("")
+        self.lbl_prog.setProperty("role", "muted")
+        self.bar_prog = QProgressBar()
+        self.bar_prog.setRange(0, 100)
+        self.bar_prog.setFixedWidth(150)
+        self.btn_stop = QPushButton("Stop")
+        self.btn_stop.setProperty("role", "pill")
+        self.btn_stop.clicked.connect(self._cancel_test)
+        pl.addWidget(self.lbl_prog, 1)
+        pl.addWidget(self.bar_prog)
+        pl.addWidget(self.btn_stop)
+        self._prog_host.setVisible(False)
+        v.addWidget(self._prog_host)
 
         footer = QHBoxLayout()
-        btn_dl = QPushButton("Download / Verify Missing Models")
-        btn_dl.setEnabled(False)
-        btn_dl.setToolTip("In-app model downloader coming in the next milestone; use 'ultrastar-pitch --download-models'")
-        btn_clean = QPushButton("Clean Up Obsolete Models")
-        btn_clean.setEnabled(False)
-        btn_close = QPushButton("Close")
-        btn_close.setProperty("role", "primary")
-        btn_close.clicked.connect(self.accept)
-        footer.addWidget(btn_dl)
-        footer.addWidget(btn_clean)
+        self.btn_test = QPushButton("Test Graphics Card…")
+        self.btn_test.setProperty("role", "primary")
+        self.btn_test.clicked.connect(self._start_test)
+        self.btn_off = QPushButton("Switch Off (Use CPU)")
+        self.btn_off.clicked.connect(self._switch_off)
+        self.btn_close = QPushButton("Close")
+        self.btn_close.clicked.connect(self.accept)
+        footer.addWidget(self.btn_test)
+        footer.addWidget(self.btn_off)
         footer.addStretch(1)
-        footer.addWidget(btn_close)
+        footer.addWidget(self.btn_close)
         v.addLayout(footer)
+
+        self.refresh_status()
+
+    def _installed_models(self) -> Dict[str, str]:
+        return webgpu_check.installed_models(
+            self._vocal_model or default_vocal_path(),
+            self._rmvpe_model or rmvpe_mod.default_model_path(),
+            self._ctc_model or default_ctc_path(),
+        )
+
+    def refresh_status(self) -> None:
+        models = self._installed_models()
+        problem = webgpu.unsupported()
+
+        if onnx_providers.gpu_available():
+            self.lbl_status.setText("✓ NVIDIA CUDA GPU active (onnxruntime-gpu)")
+            self.lbl_status.setProperty("role", "badge-ok")
+            self.lbl_models.setText("CUDA acceleration is used automatically for all large ONNX models.")
+            self.lbl_explain.setText(problem or "")
+            self.btn_test.setEnabled(False)
+            self.btn_off.setEnabled(False)
+        else:
+            st = webgpu.status(list(models.values()))
+            if st == webgpu.ON:
+                self.lbl_status.setText(f"✓ Graphics card active: {webgpu.tested_card()} (WebGPU)")
+                self.lbl_status.setProperty("role", "badge-ok")
+            elif st == webgpu.CHANGED:
+                self.lbl_status.setText(f"⚠ Re-test required: {webgpu_check.reason_to_repeat()}")
+                self.lbl_status.setProperty("role", "badge-warn")
+            else:
+                self.lbl_status.setText("CPU mode (graphics card is switched off)")
+                self.lbl_status.setProperty("role", "muted")
+
+            if models:
+                names = ", ".join(webgpu_check.NETWORKS[k].text for k in models)
+                self.lbl_models.setText(f"Installed large models to test: {names}")
+            else:
+                self.lbl_models.setText(webgpu_check.NO_MODELS)
+
+            if problem:
+                self.lbl_explain.setText(problem)
+                self.btn_test.setEnabled(False)
+            else:
+                self.lbl_explain.setText(webgpu_check.explanation())
+                self.btn_test.setEnabled(bool(models) and not self._is_running())
+            self.btn_off.setEnabled(st != webgpu.OFF and not self._is_running())
+
+        self.lbl_status.style().unpolish(self.lbl_status)
+        self.lbl_status.style().polish(self.lbl_status)
+
+    def _is_running(self) -> bool:
+        return self._worker is not None and self._worker.isRunning()
+
+    def _set_busy(self, busy: bool) -> None:
+        self._prog_host.setVisible(busy)
+        self.btn_test.setEnabled(not busy)
+        self.btn_off.setEnabled(not busy)
+
+    def _start_test(self) -> None:
+        if self._is_running():
+            return
+        models = self._installed_models()
+        problem = webgpu.unsupported() or (None if models else webgpu_check.NO_MODELS)
+        if problem:
+            QMessageBox.information(self, "Graphics Card Test", problem)
+            return
+
+        worker = PipelineWorker(
+            lambda prog: webgpu_check.run_test(models, prog),
+            initial_text="Starting graphics card test…",
+            parent=self,
+        )
+
+        def _done() -> None:
+            if self._worker is worker:
+                self._worker = None
+            self._set_busy(False)
+            self.refresh_status()
+
+        def _on_ok(result: webgpu_check.Result) -> None:
+            _done()
+            msg = webgpu_check.describe(result)
+            self.txt_result.setPlainText(f"{msg.heading}\n\n{msg.text}")
+            self.txt_result.setVisible(True)
+            if msg.question:
+                default_btn = (
+                    QMessageBox.StandardButton.Yes if msg.recommended else QMessageBox.StandardButton.No
+                )
+                reply = QMessageBox.question(
+                    self,
+                    msg.heading,
+                    f"{msg.text}\n\n{msg.question}",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    default_btn,
+                )
+                if reply == QMessageBox.StandardButton.Yes:
+                    webgpu_check.switch_on(result, models)
+                else:
+                    webgpu.switch_off()
+                self.refresh_status()
+                self.gpu_changed.emit()
+
+        def _on_fail(err: str) -> None:
+            _done()
+            QMessageBox.warning(self, "Graphics Card Test Failed", err)
+
+        def _on_cancel() -> None:
+            _done()
+            self.txt_result.setPlainText("Graphics card test was canceled. Settings unchanged.")
+            self.txt_result.setVisible(True)
+
+        worker.progress_changed.connect(
+            lambda t, p: (self.lbl_prog.setText(t), self.bar_prog.setValue(max(0, min(100, p))))
+        )
+        worker.finished_ok.connect(_on_ok)
+        worker.failed.connect(_on_fail)
+        worker.cancelled.connect(_on_cancel)
+        worker.finished.connect(worker.deleteLater)
+
+        self._worker = worker
+        self._set_busy(True)
+        self.lbl_prog.setText("Starting graphics card test…")
+        self.bar_prog.setValue(0)
+        worker.start()
+
+    def _cancel_test(self) -> None:
+        if self._is_running() and self._worker is not None:
+            self._worker.cancel()
+            self.lbl_prog.setText("Stopping test…")
+
+    def _switch_off(self) -> None:
+        webgpu.switch_off()
+        self.refresh_status()
+        self.gpu_changed.emit()
+
+    def closeEvent(self, event) -> None:  # noqa: N802
+        if self._is_running() and self._worker is not None:
+            self._worker.cancel()
+            self._worker.wait(5000)
+        super().closeEvent(event)
 
 
 class ShortcutsDialog(QDialog):

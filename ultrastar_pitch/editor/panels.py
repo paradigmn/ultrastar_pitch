@@ -37,6 +37,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from .. import model_download
 from .. import rmvpe as rmvpe_mod
 from ..line_confidence import RISK_LIMIT
 from ..timing_pipeline import default_ctc_path
@@ -385,6 +386,7 @@ class InspectorPanel(QTabWidget):
     header_changed = Signal(str, str)                       # key, value
     bpm_gap_changed = Signal(float, float)
     manage_models_requested = Signal()
+    graphics_card_requested = Signal()
     lyrics_selection_changed = Signal(object, str, bool)    # note_ids, granularity, auto_zoom
     play_selection_requested = Signal()
 
@@ -691,7 +693,7 @@ class InspectorPanel(QTabWidget):
             ("pitchnet", "pitchnet + context_gru", "Bundled • 2.1 MB"),
             ("cuenet", "cuenet + reranker", "Bundled • 9.6 MB"),
             ("rmvpe", "rmvpe.onnx", "Optional • 186 MB"),
-            ("vocals", "Vocal Separation", "Optional • 91 MB"),
+            ("vocals", "Vocal Separation", "Optional • 32 MB"),
             ("lyrics", "ctc_lyrics.onnx", "Optional • 189 MB"),
         ):
             row = QHBoxLayout()
@@ -708,9 +710,14 @@ class InspectorPanel(QTabWidget):
             self._model_status_rows.append((key, det, dot))
         self.refresh_model_status()
 
+        mdl_btns = QHBoxLayout()
         btn_models = QPushButton("Manage models…")
         btn_models.clicked.connect(self.manage_models_requested.emit)
-        mv.addWidget(btn_models)
+        btn_gpu = QPushButton("Graphics card (GPU)…")
+        btn_gpu.clicked.connect(self.graphics_card_requested.emit)
+        mdl_btns.addWidget(btn_models)
+        mdl_btns.addWidget(btn_gpu)
+        mv.addLayout(mdl_btns)
         v.addWidget(mdl_grp)
         v.addStretch(1)
 
@@ -726,12 +733,13 @@ class InspectorPanel(QTabWidget):
         vocals_ok = bool(default_vocal_path())
         ctc_path = default_ctc_path()
         lyrics_ok = bool(ctc_path and os.path.isfile(ctc_path + ".json"))
+        mb = {k: sum(f.size for f in files) / 1e6 for k, files in model_download.MODELS.items()}
         status_map = {
             "pitchnet": (True, "Bundled • 2.1 MB"),
             "cuenet": (True, "Bundled • 9.6 MB"),
-            "rmvpe": (rmvpe_ok, "Installed • 186 MB" if rmvpe_ok else "Not installed • 186 MB"),
-            "vocals": (vocals_ok, "Installed • 91 MB" if vocals_ok else "Not installed • 91 MB"),
-            "lyrics": (lyrics_ok, "Installed • 189 MB" if lyrics_ok else "Not installed • 189 MB"),
+            "rmvpe": (rmvpe_ok, f"{'Installed' if rmvpe_ok else 'Not installed'} • {mb['rmvpe']:.0f} MB"),
+            "vocals": (vocals_ok, f"{'Installed' if vocals_ok else 'Not installed'} • {mb['vocals']:.0f} MB"),
+            "lyrics": (lyrics_ok, f"{'Installed' if lyrics_ok else 'Not installed'} • {mb['lyrics']:.0f} MB"),
         }
         for key, det, dot in self._model_status_rows:
             ok, text = status_map[key]
