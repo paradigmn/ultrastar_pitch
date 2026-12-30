@@ -44,11 +44,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends ffmpeg xvfb
       - name: Install the locked dependencies
-        run: uv sync --locked --no-default-groups --group test
+        run: uv sync --locked --no-default-groups --extra gui --group test
       - name: Run the tests
-        run: |
-          if [ "$RUNNER_OS" = "Linux" ]; then
-            xvfb-run -a uv run --no-sync pytest -ra
-          else
-            uv run --no-sync pytest -ra
-          fi
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: uv run --no-sync pytest -ra
