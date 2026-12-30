@@ -597,3 +597,470 @@ def test_audio_decode_and_window_auto_selects_available_track(qapp, tmp_path):
         win.project.modified = False
         win.close()
         qapp.processEvents()
+
+
+# --------------------------------------------------------------------------- #
+# Real AI Pipelines, QThread Workers, Top-3 Candidates & Cache (Milestone 3)
+# --------------------------------------------------------------------------- #
+
+def _make_synth_song(tmp_path, lines_spec=None, *, wrong_pitches: bool = True, kind: str = ":"):
+    import numpy as np
+    import synth
+    from conftest import write_wav
+    from ultrastar_pitch.note_timing import render_note_file
+
+    beat_ms = 31.25
+    notes = synth.sing(lines_spec or synth.ENGLISH[:2])
+    duration = notes[-1].end + 0.8
+    audio_f32 = synth.tones(notes, duration)
+    wav_path = tmp_path / "song.wav"
+    write_wav(wav_path, audio_f32, rate=16_000)
+    events = [
+        dict(
+            kind=kind,
+            beat=round(n.start * 1000.0 / beat_ms),
+            length=max(1, round((n.end - n.start) * 1000.0 / beat_ms)),
+            pitch=0 if wrong_pitches else n.pitch,
+            text=n.text,
+            line=n.line,
+        )
+        for n in notes
+    ]
+    txt_path = tmp_path / "notes.txt"
+    txt_path.write_text(
+        render_note_file(["#TITLE:Synth Song", "#ARTIST:Tester", "#LANGUAGE:English", "#MP3:song.wav"], beat_ms, 0.0, events),
+        encoding="utf-8",
+    )
+    mix_i16 = np.clip(np.rint(audio_f32 * 32768.0), -32768, 32767).astype(np.int16)
+    return notes, txt_path, wav_path, mix_i16
+
+
+def test_detection_pipeline_exposes_probs_rmvpe_and_in_memory_mode(tmp_path):
+    import numpy as np
+    from ultrastar_pitch import rmvpe
+    from ultrastar_pitch.audio_preprocessor import AudioPreprocessor
+    from ultrastar_pitch.detection_pipeline import DetectionPipeline
+    from ultrastar_pitch.pitch_classifier import PitchClassifier
+    from ultrastar_pitch.project_parser import ProjectParser
+    from ultrastar_pitch.stochastic_postprocessor import StochasticPostprocessor
+
+    notes, txt_path, _wav_path, mix_i16 = _make_synth_song(tmp_path)
+    seconds = len(mix_i16) / 16_000.0
+    midi = np.zeros(int(seconds * 100) + 1, dtype=np.float32)
+    for n in notes:
+        midi[int(round(n.start * 100)) : int(round(n.end * 100))] = 60.0 + n.pitch
+    sal = np.where(
+        (midi > 0)[:, None],
+        0.8 * np.exp(-0.5 * ((rmvpe.BIN_MIDI[None] - midi[:, None]) / 0.2) ** 2),
+        0.0,
+    ).astype(np.float32)
+
+    pipe = DetectionPipeline(
+        ProjectParser(),
+        AudioPreprocessor(stride=128),
+        PitchClassifier(),
+        StochasticPostprocessor(),
+        use_rmvpe=True,
+    )
+    before, after = pipe.transform(
+        str(txt_path),
+        None,  # in-memory mode: no file written
+        postproc=True,
+        audio=(mix_i16, None),
+        saliences=(sal, None),
+    )
+    truth = [n.pitch % 12 for n in notes]
+    assert before.tolist() == [0] * len(notes)
+    assert after.tolist() == truth
+    assert pipe.last_note_probs is not None
+    assert pipe.last_note_probs.shape == (len(notes), 12)
+    assert np.allclose(pipe.last_note_probs.sum(axis=1), 1.0, atol=1e-4)
+    assert pipe.last_note_probs.argmax(axis=1).tolist() == truth
+    assert pipe.last_rmvpe_midi is not None
+    assert len(pipe.last_rmvpe_midi) == len(sal)
+    # Check voiced median matches first note MIDI pitch
+    n0 = notes[0]
+    seg = pipe.last_rmvpe_midi[int(round(n0.start * 100)) : int(round(n0.end * 100))]
+    assert float(np.median(seg[seg > 0])) == pytest.approx(60.0 + n0.pitch, abs=0.25)
+
+    # Also verify unpitched (Rap) notes populate last_free_probs cleanly
+    rap_dir = tmp_path / "rap"
+    rap_dir.mkdir()
+    rap_notes, rap_txt, _rap_wav, rap_i16 = _make_synth_song(rap_dir, kind="R")
+    pipe_rap = DetectionPipeline(
+        ProjectParser(), AudioPreprocessor(stride=128), PitchClassifier(), StochasticPostprocessor(), use_rmvpe=False
+    )
+    pipe_rap.transform(str(rap_txt), None, postproc=True, audio=(rap_i16, None))
+    assert pipe_rap.last_free_probs is not None
+    assert pipe_rap.last_free_probs.shape == (len(rap_notes), 12)
+    assert np.allclose(pipe_rap.last_free_probs.sum(axis=1), 1.0, atol=1e-4)
+
+
+def test_worker_helpers_candidates_onsets_and_anchored_lyrics():
+    import numpy as np
+    from ultrastar_pitch.editor.models import Note, SongLine, SongProject
+    from ultrastar_pitch.editor.workers import (
+        extract_cuenet_onsets,
+        format_anchor_timestamp,
+        language_code_from_header,
+        probs_to_top3_candidates,
+        project_to_anchored_lyrics,
+    )
+    from ultrastar_pitch.lyrics import LyricsError
+
+    # Top-3 candidates preserve nearest octave to reference pitch
+    probs = np.full(12, 0.01, dtype=np.float32)
+    probs[2] = 0.60  # D
+    probs[0] = 0.25  # C
+    probs[11] = 0.06  # B
+    cands = probs_to_top3_candidates(probs, ref_pitch=14)  # D5
+    assert [p for p, _ in cands] == [14, 12, 11]  # D5, C5, B4
+    assert cands[0][1] > cands[1][1] > cands[2][1]
+
+    # CueNet onset peak picking + NMS
+    stream = np.zeros(40, dtype=np.float32)
+    stream[5] = 0.8
+    stream[7] = 0.6  # within min_gap_frames=5 of 5 -> suppressed
+    stream[20] = 0.5
+    stream[21] = 0.9  # stronger peak wins
+    onsets = extract_cuenet_onsets(stream, hop_ms=10.0, threshold=0.35, min_gap_frames=5)
+    assert len(onsets) == 2
+    assert onsets[0][0] == pytest.approx(50.0) and onsets[1][0] == pytest.approx(210.0)
+
+    # Anchor timestamp edge rounding (59.99s wraps cleanly to @1:00.0)
+    assert format_anchor_timestamp(59_990.0) == "@1:00.0"
+    assert format_anchor_timestamp(16_800.0) == "@0:16.8"
+
+    # Anchored lyrics serialization (skips '~', reconstructs hyphenated words, enforces monotonic anchors)
+    proj = SongProject(
+        headers={"#LANGUAGE": "Deutsch"},
+        lines=[SongLine(index=0, anchor_ms=2000.0), SongLine(index=1, break_beat=10)],
+        notes=[
+            Note(id=1, kind=":", start=0, duration=2, pitch=0, text="Hal", line_index=0),
+            Note(id=2, kind=":", start=2, duration=2, pitch=0, text="lo", line_index=0),
+            Note(id=3, kind=":", start=4, duration=2, pitch=0, text="~", line_index=0),
+            Note(id=4, kind=":", start=6, duration=2, pitch=0, text=" Welt", line_index=0),
+            Note(id=5, kind=":", start=12, duration=2, pitch=2, text="hier", line_index=1),
+        ],
+    )
+    assert language_code_from_header(proj) == "de"
+    text = project_to_anchored_lyrics(proj, override_anchor=(1, 5500.0))
+    assert text == "@0:02.0 Hal-lo Welt\n@0:05.5 hier\n"
+    with pytest.raises(LyricsError):
+        project_to_anchored_lyrics(proj, override_anchor=(1, 1500.0))
+
+
+def test_pipeline_worker_progress_error_and_cancel(qapp):
+    import threading
+    import time
+    from ultrastar_pitch.editor.workers import PipelineWorker
+    from ultrastar_pitch.progress import PITCHES
+
+    def _wait_worker(worker: PipelineWorker, timeout: float = 5.0) -> None:
+        deadline = time.monotonic() + timeout
+        while worker.isRunning() and time.monotonic() < deadline:
+            qapp.processEvents()
+            time.sleep(0.01)
+        worker.wait(2000)
+        qapp.processEvents()
+
+    # 1. Success + progress emission
+    seen_progress = []
+    seen_ok = []
+
+    def ok_work(prog):
+        prog.plan([PITCHES])
+        prog.step(PITCHES)
+        prog.part(1, 2)
+        prog.part(2, 2)
+        return "done-value"
+
+    w_ok = PipelineWorker(ok_work)
+    w_ok.progress_changed.connect(lambda t, p: seen_progress.append((t, p)))
+    w_ok.finished_ok.connect(seen_ok.append)
+    w_ok.start()
+    _wait_worker(w_ok)
+    assert seen_ok == ["done-value"]
+    assert any(p >= 50 for _, p in seen_progress)
+
+    # 2. Failure signal
+    seen_err = []
+    w_err = PipelineWorker(lambda _p: (_ for _ in ()).throw(RuntimeError("boom")))
+    w_err.failed.connect(seen_err.append)
+    w_err.start()
+    _wait_worker(w_err)
+    assert seen_err == ["boom"]
+
+    # 3. Cooperative cancellation emits cancelled (NOT failed)
+    started = threading.Event()
+    seen_cancel = []
+    seen_cancel_err = []
+
+    def slow_work(prog):
+        started.set()
+        for _ in range(200):
+            prog.check()
+            time.sleep(0.01)
+        return "should-not-finish"
+
+    w_cancel = PipelineWorker(slow_work)
+    w_cancel.cancelled.connect(lambda: seen_cancel.append(True))
+    w_cancel.failed.connect(seen_cancel_err.append)
+    w_cancel.start()
+    assert started.wait(2.0)
+    w_cancel.cancel()
+    _wait_worker(w_cancel)
+    assert seen_cancel == [True]
+    assert not seen_cancel_err
+
+
+def test_real_detect_pitches_end_to_end_in_window_and_undo(qapp, tmp_path):
+    import time
+    from ultrastar_pitch.audio_preprocessor import AudioPreprocessor
+    from ultrastar_pitch.detection_pipeline import DetectionPipeline
+    from ultrastar_pitch.editor.models import load_ultrastar_file
+    from ultrastar_pitch.editor.window import SongEditorWindow
+    from ultrastar_pitch.pitch_classifier import PitchClassifier
+    from ultrastar_pitch.project_parser import ProjectParser
+    from ultrastar_pitch.stochastic_postprocessor import StochasticPostprocessor
+
+    notes, txt_path, _wav_path, _mix_i16 = _make_synth_song(tmp_path)
+    pipe = DetectionPipeline(
+        ProjectParser(),
+        AudioPreprocessor(stride=128),
+        PitchClassifier(),
+        StochasticPostprocessor(),
+        use_rmvpe=False,
+    )
+    proj = load_ultrastar_file(str(txt_path))
+    win = SongEditorWindow(proj, detection_pipeline=pipe)
+    win.show()
+    try:
+        # Wait for audio decode so _mix_16k is ready
+        deadline = time.monotonic() + 5.0
+        while win._mix_16k is None and time.monotonic() < deadline:
+            qapp.processEvents()
+            time.sleep(0.02)
+
+        assert all(not n.has_pitch_candidates for n in win.project.notes)
+        win._run_pitch_detection()
+        deadline = time.monotonic() + 15.0
+        while win._is_pipeline_running() and time.monotonic() < deadline:
+            qapp.processEvents()
+            time.sleep(0.02)
+        qapp.processEvents()
+
+        truth = [n.pitch % 12 for n in notes]
+        assert [n.pitch % 12 for n in win.project.notes] == truth
+        assert all(n.original_pitch == 0 for n in win.project.notes)
+        assert all(len(n.pitch_candidates) == 3 for n in win.project.notes)
+        assert all(n.pitch_candidates[0][0] == n.pitch for n in win.project.notes)
+        assert not win._is_pipeline_running()
+        assert win.btn_detect.isEnabled()
+
+        # Undo cleanly restores pre-detection state (pitches & empty candidates)
+        win.undo_stack.undo()
+        assert [n.pitch for n in win.project.notes] == [0] * len(notes)
+        assert all(not n.has_pitch_candidates for n in win.project.notes)
+    finally:
+        win.project.modified = False
+        win.close()
+        qapp.processEvents()
+
+
+def test_create_from_lyrics_dialog_autofill_and_language_check(qapp, tmp_path):
+    from ultrastar_pitch.editor.dialogs import CreateFromLyricsDialog
+
+    audio_file = tmp_path / "Daft Punk - Harder Better.mp3"
+    audio_file.write_bytes(b"")
+    dlg = CreateFromLyricsDialog(initial_audio=str(audio_file), check_models=False)
+    try:
+        assert dlg.ed_artist.text() == "Daft Punk"
+        assert dlg.ed_title.text() == "Harder Better"
+        assert dlg.cb_lang.currentData() == "en"
+
+        # Paste unmistakably German lyrics -> live language_check warns & offers one-click switch
+        dlg.txt_lyrics.setPlainText(
+            "Ich bin hier und die Nacht ist nicht mehr weit\n"
+            "Wenn wir das noch für dich tun mit mir\n"
+        )
+        qapp.processEvents()
+        assert dlg._suggested_lang == "de"
+        assert not dlg._lang_warn_host.isHidden()
+
+        dlg.btn_switch_lang.click()
+        qapp.processEvents()
+        assert dlg.cb_lang.currentData() == "de"
+        assert dlg._lang_warn_host.isHidden()
+
+        params = dlg.get_params()
+        assert params["audio_path"] == str(audio_file)
+        assert params["artist"] == "Daft Punk"
+        assert params["title"] == "Harder Better"
+        assert params["language"] == "de"
+        assert params["use_cache"] is True
+    finally:
+        dlg.close()
+
+
+def test_timing_retime_and_analysis_cache_hydration(qapp, tmp_path, monkeypatch):
+    import time
+    import numpy as np
+    from PySide6.QtWidgets import QMessageBox
+    from ultrastar_pitch import analysis_cache, rmvpe
+    from ultrastar_pitch.audio_preprocessor import AudioPreprocessor
+    from ultrastar_pitch.cuenet import COMBO_MODEL_NAME, KINDS_MODEL_NAME
+    from ultrastar_pitch.detection_pipeline import DetectionPipeline
+    from ultrastar_pitch.editor.models import load_ultrastar_file
+    from ultrastar_pitch.editor.window import SongEditorWindow
+    from ultrastar_pitch.editor.workers import run_timing_from_lyrics_job
+    from ultrastar_pitch.pitch_classifier import PitchClassifier
+    from ultrastar_pitch.project_parser import ProjectParser
+    from ultrastar_pitch.stochastic_postprocessor import StochasticPostprocessor
+    from ultrastar_pitch.timing_pipeline import Analysis, TimingResult
+
+    notes, txt_path, wav_path, mix_i16 = _make_synth_song(tmp_path)
+    n_frames = len(mix_i16) // 160 + 1
+    midi = np.zeros(n_frames, dtype=np.float32)
+    probs = np.zeros((3, n_frames), dtype=np.float32)
+    for n in notes:
+        s_f = int(round(n.start * 100))
+        e_f = min(n_frames, int(round(n.end * 100)))
+        midi[s_f:e_f] = 60.0 + n.pitch
+        if 0 <= s_f < n_frames:
+            probs[1, s_f] = 0.85
+        probs[0, s_f:e_f] = 0.9
+    sal = np.where(
+        (midi > 0)[:, None],
+        0.8 * np.exp(-0.5 * ((rmvpe.BIN_MIDI[None] - midi[:, None]) / 0.2) ** 2),
+        0.0,
+    ).astype(np.float16)
+    fake_analysis = Analysis(
+        vocals=mix_i16.copy(),
+        probs=probs,
+        kind_probs=np.zeros((6, n_frames), dtype=np.float32),
+        midi=midi,
+        emission=np.zeros((n_frames // 2 + 1, 30), dtype=np.float16),
+        salience_mix=sal,
+        salience_vocals=sal,
+    )
+
+    beat_ms = 31.25
+    events = [
+        dict(
+            kind=":",
+            beat=round(n.start * 1000.0 / beat_ms),
+            length=max(1, round((n.end - n.start) * 1000.0 / beat_ms)),
+            pitch=n.pitch,
+            text=n.text,
+            line=n.line,
+        )
+        for n in notes
+    ]
+    line1_start_s = next(e["beat"] for e in events if e["line"] == 1) * beat_ms / 1000.0
+
+    class FakeTimingPipeline:
+        def __init__(self, exact_lyrics=False, cache=True):
+            self.exact_lyrics = exact_lyrics
+            self.cache = cache
+            self._models = {}
+
+        def analyse(self, _audio_path, lyrics_text, _language, mode="dict", progress=None):
+            # Shift gap slightly when an @anchor is provided so retiming produces an observable timing change
+            gap = 120.0 if "@" in lyrics_text else 0.0
+            res = TimingResult(
+                sylls=[{"text": n.text.strip(), "word_start": True, "line": n.line} for n in notes],
+                beat_ms=beat_ms,
+                gap_ms=gap,
+                notes=events,
+                uncertain=[(line1_start_s, "line 2", 0.72)] if "@" not in lyrics_text else [],
+            )
+            return res, mix_i16, fake_analysis
+
+    pipe = DetectionPipeline(
+        ProjectParser(), AudioPreprocessor(stride=128), PitchClassifier(), StochasticPostprocessor(), use_rmvpe=False
+    )
+
+    # 1. End-to-end Create from Lyrics outcome hydration in SongEditorWindow
+    monkeypatch.setattr(QMessageBox, "information", lambda *a, **k: QMessageBox.StandardButton.Ok)
+    outcome = run_timing_from_lyrics_job(
+        str(wav_path),
+        "Tester",
+        "Synth Song",
+        "en",
+        "Line one\nLine two",
+        detection_pipeline=pipe,
+        timing_pipeline=FakeTimingPipeline(),
+    )
+    win = SongEditorWindow(detection_pipeline=pipe)
+    win._timing_pipeline_factory = FakeTimingPipeline
+    win.show()
+    try:
+        win._apply_timing_outcome((pipe, outcome))
+        qapp.processEvents()
+        assert len(win.project.notes) == len(notes)
+        assert win.project.lines[1].is_uncertain and win.project.lines[1].risk == pytest.approx(0.72)
+        assert len(win.project.analysis.rmvpe_pitch) == n_frames
+        assert len(win.project.analysis.onsets) >= 2
+        assert all(len(n.pitch_candidates) == 3 for n in win.project.notes)
+
+        # Wait for fallback 16 kHz vocals -> 44.1 kHz playback track
+        deadline = time.monotonic() + 5.0
+        while not win.audio.mixer.has_track("vocals") and time.monotonic() < deadline:
+            qapp.processEvents()
+            time.sleep(0.02)
+        assert win.audio.mixer.has_track("vocals")
+
+        # 2. Cached retime with @Anchor updates GAP & anchor and reverts cleanly via Ctrl+Z
+        old_gap = win.project.gap_ms
+        win._run_cached_retime(1, 2500.0)
+        deadline = time.monotonic() + 10.0
+        while win._is_pipeline_running() and time.monotonic() < deadline:
+            qapp.processEvents()
+            time.sleep(0.02)
+        qapp.processEvents()
+        assert win.project.gap_ms == pytest.approx(120.0)
+        assert win.project.lines[1].anchor_ms == pytest.approx(2500.0)
+        assert not win.project.lines[1].is_uncertain
+
+        win.undo_stack.undo()
+        assert win.project.gap_ms == pytest.approx(old_gap)
+        assert win.project.lines[1].anchor_ms is None
+    finally:
+        win.project.modified = False
+        win.close()
+        qapp.processEvents()
+
+    # 3. Background analysis_cache hydration when reopening an existing .txt file
+    cache_root = tmp_path / "cache"
+    m_voc = tmp_path / "voc.onnx"
+    m_rmv = tmp_path / "rmv.onnx"
+    m_ctc = tmp_path / "ctc.onnx"
+    for m in (m_voc, m_rmv, m_ctc):
+        m.write_bytes(b"stub-model")
+    monkeypatch.setattr(analysis_cache, "cache_dir", lambda: str(cache_root))
+    import ultrastar_pitch.editor.workers as workers_mod
+
+    monkeypatch.setattr(workers_mod, "default_vocal_path", lambda: str(m_voc))
+    monkeypatch.setattr(workers_mod.rmvpe_mod, "default_model_path", lambda: str(m_rmv))
+    monkeypatch.setattr(workers_mod, "default_ctc_path", lambda: str(m_ctc))
+
+    key = analysis_cache.song_key(str(wav_path), (str(m_voc), str(m_rmv), str(m_ctc)), COMBO_MODEL_NAME, KINDS_MODEL_NAME, __version__)
+    analysis_cache.save(key, fake_analysis._asdict())
+
+    win2 = SongEditorWindow(load_ultrastar_file(str(txt_path)))
+    win2.show()
+    try:
+        deadline = time.monotonic() + 5.0
+        while not win2.project.analysis.rmvpe_pitch and time.monotonic() < deadline:
+            qapp.processEvents()
+            time.sleep(0.02)
+        qapp.processEvents()
+        assert len(win2.project.analysis.rmvpe_pitch) == n_frames
+        assert len(win2.project.analysis.onsets) >= 2
+        assert win2.project.notes[0].rmvpe_pitch is not None
+        assert win2.audio.mixer.has_track("vocals")
+    finally:
+        win2.project.modified = False
+        win2.close()
+        qapp.processEvents()
