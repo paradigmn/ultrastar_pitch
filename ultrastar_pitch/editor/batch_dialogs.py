@@ -388,7 +388,6 @@ class BatchFolderDialog(QDialog):
         worker.finished_ok.connect(_on_ok)
         worker.failed.connect(_on_fail)
         worker.cancelled.connect(_on_cancel)
-        worker.finished.connect(worker.deleteLater)
 
         self._worker = worker
         self._set_busy(True)

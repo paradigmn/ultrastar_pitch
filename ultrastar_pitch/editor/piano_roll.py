@@ -551,6 +551,10 @@ class PianoRollWidget(QWidget):
             return
         b0 = min(n.start for n in line_notes)
         b1 = max(n.end for n in line_notes)
+        if 0 <= line_index < len(self.project.lines):
+            bb = self.project.lines[line_index].break_beat
+            if bb is not None and b0 - 24 <= bb < b0:
+                b0 = bb
         pad = max(4.0, (b1 - b0) * 0.08)
         span = max(16.0, (b1 - b0) + 2.0 * pad)
         canvas_w = max(200.0, self.width() - self.KEY_WIDTH)

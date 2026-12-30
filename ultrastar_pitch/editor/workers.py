@@ -70,6 +70,10 @@ class PipelineWorker(QThread):
         self._work = work
         self._initial_text = initial_text
         self._progress = Progress(show=self._on_progress)
+        self._outcome_kind: str = ""
+        self._outcome_value: Any = None
+        # Dispatch outcome on the main thread AFTER the OS thread has fully exited
+        self.finished.connect(self._dispatch_outcome)
 
     def cancel(self) -> None:
         """Request cooperative cancellation at the next pipeline checkpoint (thread-safe)."""
@@ -91,12 +95,26 @@ class PipelineWorker(QThread):
             self._progress.check()
             result = self._work(self._progress)
         except Cancelled:
-            self.cancelled.emit()
+            self._outcome_kind = "cancelled"
+            self._outcome_value = None
         except Exception as err:
             logger.exception("Editor pipeline worker failed")
-            self.failed.emit(str(err) or err.__class__.__name__)
+            self._outcome_kind = "failed"
+            self._outcome_value = str(err) or err.__class__.__name__
         else:
-            self.finished_ok.emit(result)
+            self._outcome_kind = "ok"
+            self._outcome_value = result
+
+    def _dispatch_outcome(self) -> None:
+        kind = self._outcome_kind
+        val = self._outcome_value
+        self._outcome_value = None
+        if kind == "ok":
+            self.finished_ok.emit(val)
+        elif kind == "cancelled":
+            self.cancelled.emit()
+        elif kind == "failed":
+            self.failed.emit(str(val))
 
 
 # --------------------------------------------------------------------------- #
