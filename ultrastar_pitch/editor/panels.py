@@ -433,6 +433,8 @@ class InspectorPanel(QTabWidget):
         self._current_line_idx: int = 0
         self._issues: List[HygieneIssue] = []
         self._updating = False
+        self._rmvpe_model_available: Optional[bool] = None
+        self._vocals_model_available: Optional[bool] = None
 
         self._build_note_tab()
         self._build_lyrics_tab()
@@ -852,21 +854,42 @@ class InspectorPanel(QTabWidget):
         self._song_tab = scroll
         self.addTab(scroll, "Song")
 
-    def refresh_model_status(self) -> None:
-        """Update the AI tab's model & device indicators from actual local state."""
+    def refresh_model_status(
+        self,
+        *,
+        rmvpe_model: Optional[str] = None,
+        vocal_model: Optional[str] = None,
+        use_rmvpe: bool = True,
+    ) -> None:
+        """Update the AI tab's model, device, and model-dependent checkbox states from local files."""
         import os
 
-        rmvpe_path = rmvpe_mod.default_model_path()
-        vocals_path = default_vocal_path()
+        if not use_rmvpe:
+            rmvpe_path = None
+        elif rmvpe_model and os.path.isfile(rmvpe_model):
+            rmvpe_path = rmvpe_model
+        else:
+            rmvpe_path = rmvpe_mod.default_model_path()
+
+        if vocal_model and os.path.isfile(vocal_model):
+            vocals_path = vocal_model
+        else:
+            vocals_path = default_vocal_path()
+
         ctc_path = default_ctc_path()
         rmvpe_ok = bool(rmvpe_path)
         vocals_ok = bool(vocals_path)
         lyrics_ok = bool(ctc_path and os.path.isfile(ctc_path + ".json"))
         mb = {k: sum(f.size for f in files) / 1e6 for k, files in model_download.MODELS.items()}
+        rmvpe_label = (
+            "Disabled (--no-rmvpe)"
+            if not use_rmvpe
+            else f"{'Installed' if rmvpe_ok else 'Not installed'} • {mb['rmvpe']:.0f} MB"
+        )
         status_map = {
             "pitchnet": (True, "Bundled • 2.1 MB"),
             "cuenet": (True, "Bundled • 9.6 MB"),
-            "rmvpe": (rmvpe_ok, f"{'Installed' if rmvpe_ok else 'Not installed'} • {mb['rmvpe']:.0f} MB"),
+            "rmvpe": (rmvpe_ok, rmvpe_label),
             "vocals": (vocals_ok, f"{'Installed' if vocals_ok else 'Not installed'} • {mb['vocals']:.0f} MB"),
             "lyrics": (lyrics_ok, f"{'Installed' if lyrics_ok else 'Not installed'} • {mb['lyrics']:.0f} MB"),
         }
@@ -877,6 +900,41 @@ class InspectorPanel(QTabWidget):
             dot.setProperty("role", "badge-ok" if ok else "badge-warn")
             dot.style().unpolish(dot)
             dot.style().polish(dot)
+
+        # Gate RMVPE & Vocal Separation checkboxes on actual model availability
+        prev_rmvpe = self._rmvpe_model_available
+        self._rmvpe_model_available = rmvpe_ok
+        self.chk_rmvpe_timing.blockSignals(True)
+        self.chk_rmvpe_timing.setEnabled(rmvpe_ok)
+        if not rmvpe_ok:
+            self.chk_rmvpe_timing.setChecked(False)
+            self.chk_rmvpe_timing.setToolTip(
+                "RMVPE disabled via --no-rmvpe"
+                if not use_rmvpe
+                else "Requires rmvpe.onnx – install it via 'Manage Models…' below"
+            )
+        else:
+            if prev_rmvpe is False:
+                self.chk_rmvpe_timing.setChecked(True)
+            self.chk_rmvpe_timing.setToolTip(
+                "Check & compensate global timing offset between notes and audio using RMVPE"
+            )
+        self.chk_rmvpe_timing.blockSignals(False)
+
+        self._vocals_model_available = vocals_ok
+        self.chk_sep_vocals.blockSignals(True)
+        self.chk_sep_vocals.setEnabled(vocals_ok)
+        if not vocals_ok:
+            self.chk_sep_vocals.setChecked(False)
+            self.chk_sep_vocals.setToolTip(
+                "Requires the Vocal Separation model (SC-Former / Demucs) – install it via 'Manage Models…' below"
+            )
+        else:
+            self.chk_sep_vocals.setToolTip(
+                "Isolate vocals with the separation model if no #VOCALS / vocals.wav exists yet "
+                "(slower; an existing vocals.wav in the song folder is always used automatically)"
+            )
+        self.chk_sep_vocals.blockSignals(False)
 
         if onnx_providers.gpu_available():
             dev_txt = "Device: NVIDIA CUDA GPU"

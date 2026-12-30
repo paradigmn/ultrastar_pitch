@@ -1441,3 +1441,75 @@ def test_insert_delete_notes_draggable_linebreak_and_drag_drop(demo_window, qapp
     drop_ev2 = QDropEvent(QPointF(100, 100), Qt.DropAction.CopyAction, mime_aud, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier)
     win.dropEvent(drop_ev2)
     assert opened_audio == [str(drop_audio)]
+
+
+def test_model_dependent_checkboxes_disabled_when_models_missing(qapp, tmp_path, monkeypatch):
+    """RMVPE timing and Separate Vocals checkboxes stay disabled & unchecked when models are missing."""
+    from types import SimpleNamespace
+
+    from ultrastar_pitch.editor import batch_dialogs as bd_mod
+    from ultrastar_pitch.editor import panels as panels_mod
+    from ultrastar_pitch.editor import window as win_mod
+
+    state = {"rmvpe": None, "vocals": None}
+    monkeypatch.setattr(panels_mod.rmvpe_mod, "default_model_path", lambda: state["rmvpe"])
+    monkeypatch.setattr(panels_mod, "default_vocal_path", lambda: state["vocals"])
+    monkeypatch.setattr(win_mod.rmvpe_mod, "default_model_path", lambda: state["rmvpe"])
+    monkeypatch.setattr(win_mod, "default_vocal_path", lambda: state["vocals"])
+    monkeypatch.setattr(bd_mod, "default_vocal_path", lambda: state["vocals"])
+
+    fake_pipe = SimpleNamespace(
+        fixes=(),
+        correct_timing=True,
+        use_rmvpe=True,
+        rmvpe_model=None,
+        vocal_model=None,
+        release_models=lambda: None,
+    )
+
+    win = win_mod.SongEditorWindow(detection_pipeline=fake_pipe)
+    try:
+        # 1. Neither RMVPE nor vocal model installed -> both checkboxes disabled & unchecked
+        assert not win.inspector.chk_rmvpe_timing.isEnabled()
+        assert not win.inspector.chk_rmvpe_timing.isChecked()
+        assert not win.inspector.chk_sep_vocals.isEnabled()
+        assert not win.inspector.chk_sep_vocals.isChecked()
+        assert "no model" in win.btn_ai_tab.toolTip()
+
+        # BatchFolderDialog also disables Separate Vocals when missing (and keeps it disabled after busy toggle)
+        bdlg = bd_mod.BatchFolderDialog(initial_folder=str(tmp_path), detection_pipeline=fake_pipe)
+        assert not bdlg.chk_sep_vocals.isEnabled()
+        assert not bdlg.chk_sep_vocals.isChecked()
+        bdlg._set_busy(True)
+        bdlg._set_busy(False)
+        assert not bdlg.chk_sep_vocals.isEnabled()
+        bdlg.close()
+
+        # 2. Models become installed (e.g. via Manage Models…) -> checkboxes enable & pipeline paths refresh
+        fake_rmvpe = tmp_path / "rmvpe.onnx"
+        fake_voc = tmp_path / "scformer_vocals.onnx"
+        fake_rmvpe.write_bytes(b"rmvpe")
+        fake_voc.write_bytes(b"vocals")
+        state["rmvpe"] = str(fake_rmvpe)
+        state["vocals"] = str(fake_voc)
+
+        win._on_models_or_gpu_changed()
+        assert win.inspector.chk_rmvpe_timing.isEnabled()
+        assert win.inspector.chk_rmvpe_timing.isChecked()
+        assert win.inspector.chk_sep_vocals.isEnabled()
+        assert not win.inspector.chk_sep_vocals.isChecked()
+        assert fake_pipe.rmvpe_model == str(fake_rmvpe)
+        assert fake_pipe.vocal_model == str(fake_voc)
+
+        bdlg2 = bd_mod.BatchFolderDialog(initial_folder=str(tmp_path), detection_pipeline=fake_pipe)
+        assert bdlg2.chk_sep_vocals.isEnabled()
+        bdlg2.close()
+
+        # 3. --no-rmvpe disables RMVPE checkbox even when rmvpe.onnx is installed
+        fake_pipe.use_rmvpe = False
+        win._refresh_model_status()
+        assert not win.inspector.chk_rmvpe_timing.isEnabled()
+        assert not win.inspector.chk_rmvpe_timing.isChecked()
+        assert win.inspector.chk_sep_vocals.isEnabled()
+    finally:
+        win.close()

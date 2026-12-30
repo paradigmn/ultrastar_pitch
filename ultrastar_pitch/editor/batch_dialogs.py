@@ -35,6 +35,7 @@ from PySide6.QtWidgets import (
 from .. import accept_new, note_hygiene, song_folder
 from ..detection_pipeline import check_note_file, find_note_files
 from ..project_parser import ProjectParserError
+from ..vocal_separator import default_model_path as default_vocal_path
 from .workers import PipelineWorker, create_default_detection_pipeline
 
 
@@ -93,6 +94,16 @@ class BatchFolderDialog(QDialog):
         self.chk_postproc.setChecked(True)
         self.chk_sep_vocals = QCheckBox("Separate vocals (vocals.wav)")
         self.chk_sep_vocals.setChecked(False)
+        pipe_voc = getattr(self._detection_pipeline, "vocal_model", None) if self._detection_pipeline else None
+        self._vocals_model_available = bool(
+            (pipe_voc and os.path.isfile(pipe_voc)) or default_vocal_path()
+        )
+        self.chk_sep_vocals.setEnabled(self._vocals_model_available)
+        self.chk_sep_vocals.setToolTip(
+            "Isolate vocals for songs without a vocals.wav yet (slower)"
+            if self._vocals_model_available
+            else "Requires the Vocal Separation model (SC-Former / Demucs) – install it via 'Manage Models…'"
+        )
         self.chk_style = QCheckBox("Include style hints")
         self.chk_style.setChecked(False)
         self.chk_fixes = QCheckBox("Apply DRC auto-fixes")
@@ -211,8 +222,9 @@ class BatchFolderDialog(QDialog):
     def _set_busy(self, busy: bool) -> None:
         self.ed_folder.setEnabled(not busy)
         self.cb_mode.setEnabled(not busy)
-        for chk in (self.chk_postproc, self.chk_sep_vocals, self.chk_style, self.chk_fixes):
+        for chk in (self.chk_postproc, self.chk_style, self.chk_fixes):
             chk.setEnabled(not busy)
+        self.chk_sep_vocals.setEnabled((not busy) and self._vocals_model_available)
         self.btn_run.setEnabled(not busy)
         self.btn_accept.setEnabled(not busy)
         self._prog_host.setVisible(busy)
@@ -266,7 +278,7 @@ class BatchFolderDialog(QDialog):
 
         mode = self._mode()
         postproc = self.chk_postproc.isChecked()
-        sep_vocals = self.chk_sep_vocals.isChecked()
+        sep_vocals = self.chk_sep_vocals.isEnabled() and self.chk_sep_vocals.isChecked()
         include_style = self.chk_style.isChecked()
         fixes = note_hygiene.FIXES if self.chk_fixes.isChecked() else ()
         existing_pipe = self._detection_pipeline

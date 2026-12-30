@@ -37,8 +37,11 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from .. import model_download
+from .. import rmvpe as rmvpe_mod
 from ..timing_pipeline import TimingPipeline
 from ..version import __version__
+from ..vocal_separator import default_model_path as default_vocal_path
 from .audio_engine import AudioEngine, musical_beat_step
 from .batch_dialogs import AcceptNewDialog, BatchFolderDialog
 from .dialogs import (
@@ -144,6 +147,7 @@ class SongEditorWindow(QMainWindow):
             self.inspector.chk_rmvpe_timing.setChecked(
                 bool(getattr(self.detection_pipeline, "correct_timing", True))
             )
+        self._refresh_model_status()
 
         # Select an interesting initial note in line 2 (index 2: uncertain line + RMVPE mismatch!)
         # and frame lines 1..2 cleanly in multi-line view
@@ -1718,10 +1722,25 @@ class SongEditorWindow(QMainWindow):
     def _is_pipeline_running(self) -> bool:
         return self._worker is not None and self._worker.isRunning()
 
+    def _refresh_model_status(self) -> None:
+        pipe = self.detection_pipeline
+        self.inspector.refresh_model_status(
+            rmvpe_model=getattr(pipe, "rmvpe_model", None) if pipe is not None else None,
+            vocal_model=getattr(pipe, "vocal_model", None) if pipe is not None else None,
+            use_rmvpe=bool(getattr(pipe, "use_rmvpe", True)) if pipe is not None else True,
+        )
+        self._update_detect_tooltip()
+
     def _update_detect_tooltip(self) -> None:
         pp = "On" if self.inspector.chk_postproc.isChecked() else "Off"
-        tm = "On" if self.inspector.chk_rmvpe_timing.isChecked() else "Off"
-        sep = "On" if self.inspector.chk_sep_vocals.isChecked() else "Off"
+        if not self.inspector.chk_rmvpe_timing.isEnabled():
+            tm = "Off (no model)"
+        else:
+            tm = "On" if self.inspector.chk_rmvpe_timing.isChecked() else "Off"
+        if not self.inspector.chk_sep_vocals.isEnabled():
+            sep = "Off (no model)"
+        else:
+            sep = "On" if self.inspector.chk_sep_vocals.isChecked() else "Off"
         self.btn_ai_tab.setToolTip(
             "Open the unified AI tab (Pitch Detection, Create from Lyrics, @Anchor Retime, Batch, Models & GPU)\n"
             f"Current pitch options: Post-proc: {pp} • RMVPE timing: {tm} • Separate vocals: {sep}"
@@ -1791,8 +1810,8 @@ class SongEditorWindow(QMainWindow):
 
         snapshot = copy.deepcopy(self.project)
         postproc = self.inspector.chk_postproc.isChecked()
-        correct_timing = self.inspector.chk_rmvpe_timing.isChecked()
-        separate_vocals = self.inspector.chk_sep_vocals.isChecked()
+        correct_timing = self.inspector.chk_rmvpe_timing.isEnabled() and self.inspector.chk_rmvpe_timing.isChecked()
+        separate_vocals = self.inspector.chk_sep_vocals.isEnabled() and self.inspector.chk_sep_vocals.isChecked()
         mix_16k = self._mix_16k
         vocals_16k = self._vocals_16k
         existing_pipe = self.detection_pipeline
@@ -2304,7 +2323,7 @@ class SongEditorWindow(QMainWindow):
         dlg = ModelsDialog(self)
         dlg.models_changed.connect(self._on_models_or_gpu_changed)
         dlg.exec()
-        self.inspector.refresh_model_status()
+        self._refresh_model_status()
 
     def _open_gpu_dialog(self) -> None:
         vocal_m = getattr(self.detection_pipeline, "vocal_model", None) if self.detection_pipeline else None
@@ -2316,7 +2335,13 @@ class SongEditorWindow(QMainWindow):
     def _on_models_or_gpu_changed(self) -> None:
         if self.detection_pipeline is not None:
             self.detection_pipeline.release_models()
-        self.inspector.refresh_model_status()
+            cur_voc = getattr(self.detection_pipeline, "vocal_model", None)
+            if not cur_voc or not os.path.isfile(cur_voc) or model_download.newer_model(cur_voc) is not None:
+                self.detection_pipeline.vocal_model = default_vocal_path()
+            cur_rmv = getattr(self.detection_pipeline, "rmvpe_model", None)
+            if not cur_rmv or not os.path.isfile(cur_rmv):
+                self.detection_pipeline.rmvpe_model = rmvpe_mod.default_model_path()
+        self._refresh_model_status()
 
     # ----------------------------------------------------------------------- #
     # Global Yass-inspired Keyboard Shortcuts (skip when editing text fields)
