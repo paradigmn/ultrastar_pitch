@@ -851,6 +851,11 @@ def test_real_detect_pitches_end_to_end_in_window_and_undo(qapp, tmp_path):
             qapp.processEvents()
             time.sleep(0.02)
 
+        # Unanalyzed .txt file must have all analysis overlay pills OFF & disabled on startup
+        for attr in ("show_rmvpe", "show_pitch_candidates", "show_onsets", "show_original_ghosts"):
+            assert not getattr(win.roll, attr)
+            assert not win._overlay_buttons[attr].isChecked()
+            assert not win._overlay_buttons[attr].isEnabled()
         assert all(not n.has_pitch_candidates for n in win.project.notes)
         win._run_pitch_detection()
         deadline = time.monotonic() + 15.0
@@ -867,6 +872,13 @@ def test_real_detect_pitches_end_to_end_in_window_and_undo(qapp, tmp_path):
         assert all(n.pitch_candidates[0][0] == n.pitch for n in win.project.notes)
         assert not win._is_pipeline_running()
         assert win.btn_detect.isEnabled()
+        # Candidates enabled (OFF by default), Original Diff auto-enabled; RMVPE/Onsets still OFF (use_rmvpe=False)
+        assert win._overlay_buttons["show_pitch_candidates"].isEnabled()
+        assert not win._overlay_buttons["show_pitch_candidates"].isChecked()
+        assert win._overlay_buttons["show_original_ghosts"].isEnabled()
+        assert win._overlay_buttons["show_original_ghosts"].isChecked()
+        assert not win._overlay_buttons["show_rmvpe"].isEnabled() and not win._overlay_buttons["show_rmvpe"].isChecked()
+        assert not win._overlay_buttons["show_onsets"].isEnabled() and not win._overlay_buttons["show_onsets"].isChecked()
 
         # Inject a note with uncertain pitch candidates -> 'Uncertain' line filter surfaces it
         win.project.notes[0].pitch_candidates = [(win.project.notes[0].pitch, 0.62), (win.project.notes[0].pitch + 1, 0.31)]
@@ -880,10 +892,12 @@ def test_real_detect_pitches_end_to_end_in_window_and_undo(qapp, tmp_path):
         assert not win.inspector._cand_btns[2].isVisible()
         win.line_panel._set_filter("all")
 
-        # Undo cleanly restores pre-detection state (pitches & empty candidates)
+        # Undo cleanly restores pre-detection state (pitches, empty candidates & disabled overlays)
         win.undo_stack.undo()
         assert [n.pitch for n in win.project.notes] == [0] * len(notes)
         assert all(not n.has_pitch_candidates for n in win.project.notes)
+        assert not win._overlay_buttons["show_pitch_candidates"].isEnabled()
+        assert not win._overlay_buttons["show_original_ghosts"].isChecked()
     finally:
         win.project.modified = False
         win.close()
@@ -1083,6 +1097,8 @@ def test_timing_retime_and_analysis_cache_hydration(qapp, tmp_path, monkeypatch)
         assert len(win2.project.analysis.onsets) >= 2
         assert win2.project.notes[0].rmvpe_pitch is not None
         assert win2.audio.mixer.has_track("vocals")
+        assert win2._overlay_buttons["show_rmvpe"].isEnabled() and win2._overlay_buttons["show_rmvpe"].isChecked()
+        assert win2._overlay_buttons["show_onsets"].isEnabled() and win2._overlay_buttons["show_onsets"].isChecked()
     finally:
         win2.project.modified = False
         win2.close()

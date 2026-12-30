@@ -155,6 +155,7 @@ class SongEditorWindow(QMainWindow):
                     break
         self._refresh_all(select_note_id=initial_note, ensure_visible=False)
         if self.project.file_path is None:
+            self._sync_overlays(auto_enable=("show_rmvpe", "show_onsets", "show_original_ghosts"))
             self.roll.px_per_beat = 11.5
             self.roll.center_on_line(2, fit_zoom=False)
             self.roll.set_playhead_ms(self.project.beat_to_ms(124))
@@ -285,14 +286,14 @@ class SongEditorWindow(QMainWindow):
 
         m_view.addSeparator()
         self._overlay_actions = {}
-        for label, attr, default_on in (
-            ("Show RMVPE Pitch Curve", "show_rmvpe", True),
-            ("Show Top-3 Pitch Candidates", "show_pitch_candidates", False),
-            ("Show CueNet Onsets", "show_onsets", True),
-            ("Show Original Pitch Diff", "show_original_ghosts", True),
+        for label, attr in (
+            ("Show RMVPE Pitch Curve", "show_rmvpe"),
+            ("Show Top-3 Pitch Candidates", "show_pitch_candidates"),
+            ("Show CueNet Onsets", "show_onsets"),
+            ("Show Original Pitch Diff", "show_original_ghosts"),
         ):
             a = QAction(label, self, checkable=True)
-            a.setChecked(default_on)
+            a.setChecked(False)
             a.triggered.connect(lambda c, k=attr: self._toggle_overlay(k, c))
             m_view.addAction(a)
             self._overlay_actions[attr] = a
@@ -415,23 +416,20 @@ class SongEditorWindow(QMainWindow):
 
         tb.addSeparator()
 
-        # Overlay pills (Candidates OFF by default)
+        # Overlay pills (all OFF until corresponding analysis data is available)
         self.btn_ov_rmvpe = QPushButton("RMVPE")
         self.btn_ov_cands = QPushButton("Candidates")
-        self.btn_ov_cands.setToolTip(
-            "Show clickable Top-3 pitch candidates on the Piano-Roll (key C, select with 1/2/3)"
-        )
         self.btn_ov_onsets = QPushButton("Onsets")
         self.btn_ov_ghost = QPushButton("Original Diff")
         self._overlay_buttons = {}
-        for btn, attr, default_on in (
-            (self.btn_ov_rmvpe, "show_rmvpe", True),
-            (self.btn_ov_cands, "show_pitch_candidates", False),
-            (self.btn_ov_onsets, "show_onsets", True),
-            (self.btn_ov_ghost, "show_original_ghosts", True),
+        for btn, attr in (
+            (self.btn_ov_rmvpe, "show_rmvpe"),
+            (self.btn_ov_cands, "show_pitch_candidates"),
+            (self.btn_ov_onsets, "show_onsets"),
+            (self.btn_ov_ghost, "show_original_ghosts"),
         ):
             btn.setCheckable(True)
-            btn.setChecked(default_on)
+            btn.setChecked(False)
             btn.setProperty("role", "pill")
             btn.toggled.connect(lambda c, k=attr: self._toggle_overlay(k, c))
             tb.addWidget(btn)
@@ -646,6 +644,7 @@ class SongEditorWindow(QMainWindow):
             scroll_lyrics=not self._syncing_from_lyrics,
         )
         self._update_clock(self.roll.playhead_ms)
+        self._sync_overlays()
         self.audio.sync_project(self.project)
         self.roll.update()
         self.roll_container.minimap.update()
@@ -1220,7 +1219,72 @@ class SongEditorWindow(QMainWindow):
             act.setChecked(self.roll.vertical_mode == ymode)
             act.blockSignals(False)
 
+    def _overlay_availability(self) -> dict[str, bool]:
+        return {
+            "show_rmvpe": bool(self.project.analysis.rmvpe_pitch),
+            "show_pitch_candidates": any(n.has_pitch_candidates for n in self.project.notes),
+            "show_onsets": bool(self.project.analysis.onsets),
+            "show_original_ghosts": any(n.pitch_changed for n in self.project.notes),
+        }
+
+    def _sync_overlays(self, *, auto_enable: Sequence[str] = ()) -> None:
+        """Enable/disable overlay pills based on actual project data; clear overlays without data."""
+        avail = self._overlay_availability()
+        tips = {
+            "show_rmvpe": (
+                "Show continuous RMVPE pitch contour behind notes",
+                "RMVPE pitch curve not available yet – run 'Detect Pitches' or 'From Lyrics…'",
+            ),
+            "show_pitch_candidates": (
+                "Show clickable Top-3 pitch candidates on the Piano-Roll (key C, select with 1/2/3)",
+                "Top-3 pitch candidates not available yet – run 'Detect Pitches'",
+            ),
+            "show_onsets": (
+                "Show CueNet note onset markers",
+                "CueNet onsets not available yet – run 'From Lyrics…' or cached retiming",
+            ),
+            "show_original_ghosts": (
+                "Show dashed ghosts for notes whose pitch differs from original",
+                "No pitch changes compared to original file yet",
+            ),
+        }
+        auto_set = set(auto_enable)
+        for attr, is_avail in avail.items():
+            if not is_avail:
+                checked = False
+            elif attr in auto_set:
+                checked = True
+            else:
+                checked = bool(getattr(self.roll, attr))
+            setattr(self.roll, attr, checked)
+            tip = tips[attr][0] if is_avail else tips[attr][1]
+            if attr in self._overlay_buttons:
+                btn = self._overlay_buttons[attr]
+                btn.blockSignals(True)
+                btn.setEnabled(is_avail)
+                btn.setChecked(checked)
+                btn.setToolTip(tip)
+                btn.blockSignals(False)
+            if attr in self._overlay_actions:
+                act = self._overlay_actions[attr]
+                act.blockSignals(True)
+                act.setEnabled(is_avail)
+                act.setChecked(checked)
+                act.blockSignals(False)
+
     def _toggle_overlay(self, attr: str, enabled: bool) -> None:
+        avail = self._overlay_availability()
+        if enabled and not avail.get(attr, False):
+            # Refuse enabling an overlay that has no underlying analysis data yet
+            self._sync_overlays()
+            hints = {
+                "show_rmvpe": "RMVPE curve not available yet – run 'Detect Pitches' or 'From Lyrics…'",
+                "show_pitch_candidates": "Top-3 candidates not available yet – run 'Detect Pitches'",
+                "show_onsets": "CueNet onsets not available yet – run 'From Lyrics…' or cached retiming",
+                "show_original_ghosts": "Original Diff not available yet – no pitches have changed",
+            }
+            self.transport.hide_job(hints.get(attr, "Overlay data not available yet"))
+            return
         setattr(self.roll, attr, enabled)
         if attr in self._overlay_buttons:
             btn = self._overlay_buttons[attr]
@@ -1234,15 +1298,9 @@ class SongEditorWindow(QMainWindow):
             act.blockSignals(False)
         self.roll.update()
         if attr == "show_pitch_candidates":
-            has_any = any(n.has_pitch_candidates for n in self.project.notes)
-            if enabled and not has_any:
-                self.transport.hide_job(
-                    "Top-3 candidates: On – click 'Detect Pitches' to compute pitch probabilities"
-                )
-            else:
-                self.transport.hide_job(
-                    "Top-3 pitch candidates: On" if enabled else "Top-3 pitch candidates: Off"
-                )
+            self.transport.hide_job(
+                "Top-3 pitch candidates: On" if enabled else "Top-3 pitch candidates: Off"
+            )
 
     def _begin_audio_load(
         self,
@@ -1327,6 +1385,8 @@ class SongEditorWindow(QMainWindow):
             self.roll.set_decoded_audio_16k(self._mix_16k, voc_f32)
             self.audio.set_track_from_16k("vocals", voc_f32)
         self._refresh_all(select_note_id=self.roll.selected_note_id)
+        self._sync_overlays(auto_enable=("show_rmvpe", "show_onsets"))
+        self.roll.update()
         if not self._is_pipeline_running():
             self.transport.hide_job(
                 f"Hydrated cached overlays ({len(self.project.analysis.onsets)} CueNet onsets + RMVPE)"
@@ -1689,6 +1749,8 @@ class SongEditorWindow(QMainWindow):
                 new_analysis=new_analysis,
             )
         )
+        self._sync_overlays(auto_enable=("show_rmvpe", "show_original_ghosts"))
+        self.roll.update()
 
         # If separation produced a new vocals.wav on disk, reload audio so Vocals & Vocal Spectrum work immediately
         if (
@@ -1809,6 +1871,8 @@ class SongEditorWindow(QMainWindow):
                 new_analysis=new_analysis,
             )
         )
+        self._sync_overlays(auto_enable=("show_rmvpe", "show_onsets"))
+        self.roll.update()
 
         # Hydrate separated vocals into playback/spectrum if not loaded yet
         if outcome.vocals_16k is not None and not self.audio.mixer.has_track("vocals"):
@@ -1846,6 +1910,7 @@ class SongEditorWindow(QMainWindow):
             sel_id = proj.notes[0].id if proj.notes else None
 
         self._refresh_all(select_note_id=sel_id, ensure_visible=False)
+        self._sync_overlays(auto_enable=("show_rmvpe", "show_onsets"))
         self.roll.fit_initial_view()
         self._begin_audio_load(fallback_vocals_16k=outcome.vocals_16k, hydrate_cache=False)
 
@@ -1985,6 +2050,7 @@ class SongEditorWindow(QMainWindow):
         self.roll.set_project(self.project)
         target_id = next((n.id for n in self.project.notes if n.text.strip() == "time"), None)
         self._refresh_all(select_note_id=target_id, ensure_visible=True)
+        self._sync_overlays(auto_enable=("show_rmvpe", "show_onsets", "show_original_ghosts"))
         self._begin_audio_load()
         self.transport.hide_job("Demo song restored")
 

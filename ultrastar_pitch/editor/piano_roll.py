@@ -222,9 +222,9 @@ class PianoRollWidget(QWidget):
         self.waveform_source: str = "vocals"  # "vocals" | "mix"
         self.spectrum_short_window: bool = False  # False: 128 ms (2048 FFT), True: 64 ms (1024 -> 4096 FFT)
         self.show_harmonics: bool = False  # Optional view: project 2x..5x note multiples onto overtones
-        self.show_rmvpe: bool = True
-        self.show_onsets: bool = True
-        self.show_original_ghosts: bool = True
+        self.show_rmvpe: bool = False
+        self.show_onsets: bool = False
+        self.show_original_ghosts: bool = False
         self.show_pitch_candidates: bool = False  # Top-3 clickable pitch candidates on canvas
 
         self._spectrum_cache = SpectrumCache(project)
