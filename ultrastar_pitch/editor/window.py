@@ -40,6 +40,7 @@ from PySide6.QtWidgets import (
 from ..timing_pipeline import TimingPipeline
 from ..version import __version__
 from .audio_engine import AudioEngine, musical_beat_step
+from .batch_dialogs import AcceptNewDialog, BatchFolderDialog
 from .dialogs import (
     CreateFromLyricsDialog,
     GraphicsCardDialog,
@@ -329,11 +330,18 @@ class SongEditorWindow(QMainWindow):
         self.act_create_lyrics.triggered.connect(self._open_lyrics_dialog)
         act_fix = QAction("Run DRC Auto-Fix", self)
         act_fix.triggered.connect(self._run_autofix)
+        act_batch = QAction("Batch Process Folder…", self)
+        act_batch.triggered.connect(self._open_batch_dialog)
+        act_accept = QAction("Accept New Files…", self)
+        act_accept.triggered.connect(self._open_accept_new_dialog)
         act_models = QAction("Manage Models…", self)
         act_models.triggered.connect(self._open_models_dialog)
         act_gpu = QAction("Graphics Card (GPU)…", self)
         act_gpu.triggered.connect(self._open_gpu_dialog)
         for a in (self.act_detect_pitch, self.act_create_lyrics, act_fix):
+            m_ai.addAction(a)
+        m_ai.addSeparator()
+        for a in (act_batch, act_accept):
             m_ai.addAction(a)
         m_ai.addSeparator()
         for a in (act_models, act_gpu):
@@ -1732,11 +1740,19 @@ class SongEditorWindow(QMainWindow):
         )
         if not path:
             return
+        self._load_file_path(path, confirm_unsaved=False)
+
+    def _load_file_path(self, path: str, *, confirm_unsaved: bool = True) -> bool:
+        if self._is_pipeline_running():
+            QMessageBox.information(self, "Analysis Running", "Please stop or wait for the active analysis first.")
+            return False
+        if confirm_unsaved and not self._confirm_unsaved_changes():
+            return False
         try:
             proj = load_ultrastar_file(path)
         except Exception as err:
             QMessageBox.critical(self, "Error Loading File", f"Could not read file:\n{err}")
-            return
+            return False
         self._stop_playback()
         self.undo_stack.clear()
         self._header_dirty = False
@@ -1746,6 +1762,7 @@ class SongEditorWindow(QMainWindow):
         self._begin_audio_load()
         warn_note = f" • {len(proj.parser_warnings)} parser warning(s)" if proj.parser_warnings else ""
         self.transport.hide_job(f"Loaded: {os.path.basename(path)} ({len(proj.notes)} notes{warn_note})")
+        return True
 
     def _load_demo(self) -> None:
         if self._is_pipeline_running():
@@ -1851,6 +1868,39 @@ class SongEditorWindow(QMainWindow):
             self._apply_timing_outcome,
             "Create from Lyrics",
         )
+
+    def _open_batch_dialog(self) -> None:
+        initial_dir = os.path.dirname(self.project.file_path) if self.project.file_path else ""
+        dlg = BatchFolderDialog(
+            self,
+            initial_folder=initial_dir,
+            detection_pipeline=self.detection_pipeline,
+        )
+        opened_path: List[str] = []
+        accept_folder: List[str] = []
+
+        def _on_open(p: str) -> None:
+            opened_path.append(p)
+            dlg.accept()
+
+        def _on_accept_req(f: str) -> None:
+            accept_folder.append(f)
+            dlg.accept()
+
+        dlg.open_song_requested.connect(_on_open)
+        dlg.accept_new_requested.connect(_on_accept_req)
+        dlg.exec()
+        if dlg._detection_pipeline is not None:
+            self.detection_pipeline = dlg._detection_pipeline
+        if opened_path:
+            self._load_file_path(opened_path[0])
+        elif accept_folder:
+            self._open_accept_new_dialog(initial_path=accept_folder[0])
+
+    def _open_accept_new_dialog(self, _checked: bool = False, *, initial_path: str = "") -> None:
+        target = initial_path or (os.path.dirname(self.project.file_path) if self.project.file_path else "")
+        dlg = AcceptNewDialog(self, initial_path=target)
+        dlg.exec()
 
     def _open_models_dialog(self) -> None:
         dlg = ModelsDialog(self)
