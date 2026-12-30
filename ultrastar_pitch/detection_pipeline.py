@@ -69,6 +69,17 @@ logger = logging.getLogger(__name__)
 
 EPS = 1e-6
 
+
+def _scores_to_probs(scores: np.ndarray) -> np.ndarray:
+    """Convert [N, 12] log-scores / log-probabilities into row-wise normalized float32 probabilities."""
+    arr = np.asarray(scores, dtype=np.float64)
+    if arr.size == 0:
+        return np.zeros((0, 12), dtype=np.float32)
+    shifted = arr - arr.max(axis=1, keepdims=True)
+    ex = np.exp(shifted)
+    denom = np.maximum(ex.sum(axis=1, keepdims=True), 1e-12)
+    return (ex / denom).astype(np.float32)
+
 # --------------------------------------------------------------------------- #
 # note file hygiene without the pitch detection
 # --------------------------------------------------------------------------- #
@@ -288,6 +299,12 @@ class DetectionPipeline:
         self.last_fixes = {}  # type: Dict[str, int]
         # voicing per 10 ms frame of the last audio source the frame model (pitchnet_2026) saw, None otherwise
         self.last_frame_voicing = None  # type: Optional[np.ndarray]
+        # per-note 12-class probability distributions [N, 12] (float32) from the last transform(), for UI Top-3 candidates
+        self.last_note_probs = None  # type: Optional[np.ndarray]
+        self.last_free_probs = None  # type: Optional[np.ndarray]
+        # continuous 10 ms RMVPE MIDI curve (float32, 0 = unvoiced) and applied timing offset (s)
+        self.last_rmvpe_midi = None  # type: Optional[np.ndarray]
+        self.last_timing_offset_s = 0.0
 
     # ----------------------------------------------------------------------- #
     # models
@@ -497,7 +514,7 @@ class DetectionPipeline:
     def transform(
         self,
         notes_org: str,
-        notes_new: str,
+        notes_new: Optional[str],
         postproc: bool = True,
         separate_vocals: bool = False,
         progress: Optional[Progress] = None,
@@ -506,7 +523,8 @@ class DetectionPipeline:
         saliences: Optional[Tuple[np.ndarray, Optional[np.ndarray]]] = None,
         mark_title: bool = False,
     ) -> (np.ndarray, np.ndarray):
-        """ load note file, extract audio, detect pitches, and write to new notes.txt.
+        """ load note file, extract audio, detect pitches, and write to new notes.txt (or skip writing if
+            notes_new is None, e.g. when the interactive editor applies results in memory).
             separate_vocals isolates the vocals first (slow) and saves them as vocals.wav next to the
             notes. use_vocals: None = a #VOCALS header or an existing vocals.wav is used when present
             (free), True = like None but separate if there is none (same as separate_vocals), False =
@@ -521,6 +539,10 @@ class DetectionPipeline:
             of the new file, unless it replaces the old one. Returns the old and new pitches of the singable
             notes """
         progress = progress or Progress()
+        self.last_note_probs = None
+        self.last_free_probs = None
+        self.last_rmvpe_midi = None
+        self.last_timing_offset_s = 0.0
         parser = self.project_parser
         parser.load_note_file(notes_org)
         # structure of the note file (and style rules on request), reported before the analysis
@@ -761,6 +783,7 @@ class DetectionPipeline:
                 )
                 logger.info("Song was written in key: %d", key)
                 corrected = network.correct_v2(circ, other, base)
+                final_scores = corrected
                 pitches_new = corrected.argmax(axis=1)
                 logger.info("note context network: %d of %d notes changed",
                             int(np.sum(pitches_new != base.argmax(axis=1))), len(pitches_new))
@@ -781,10 +804,14 @@ class DetectionPipeline:
                         pooled = repetition_pooling.pool_repetitions(scores, weight=self.REPETITION_WEIGHT, **context)
                     key = int(self.stochastic_postprocessor.detect_key(pooled.argmax(axis=1).tolist()))
                     logger.info("Song was written in key: %d", key)
+                    final_scores = np.asarray(pooled, dtype=np.float64) + context_model_mod.V2_K_PRIOR * np.log(
+                        self.stochastic_postprocessor.key_prior(key)
+                    )
                     pitches_new = self.stochastic_postprocessor.correct_scores(
                         pooled, weight=context_model_mod.V2_K_PRIOR
                     )
                 else:
+                    final_scores = scores
                     pitches_new = scores.argmax(axis=1)
         elif postproc and segments:
             if self.pitch_classifier.frame_based and mix_rich is not None and abs(use_o - anchor) > 1e-6:
@@ -807,6 +834,9 @@ class DetectionPipeline:
             logger.info("Song was written in key: %d", key)
             weight = self.ensemble_weights()[2]
             if network is None or network.is_v2:
+                final_scores = np.asarray(pooled, dtype=np.float64) + weight * np.log(
+                    self.stochastic_postprocessor.key_prior(key)
+                )
                 pitches_new = self.stochastic_postprocessor.correct_scores(pooled, weight=weight)
             else:
                 key_logprior = np.log(self.stochastic_postprocessor.key_prior(key))[None].repeat(len(pooled), axis=0)
@@ -814,12 +844,21 @@ class DetectionPipeline:
                 corrected = network.correct(scores, pooled, key_logprior, decided,
                                             [end - start for start, end in final_seg],
                                             context["beats"], context["lengths"], context["phrases"])
+                final_scores = corrected
                 pitches_new = corrected.argmax(axis=1)
                 logger.info("note context network: %d of %d notes changed",
                             int(np.sum(pitches_new != decided.argmax(axis=1))), len(pitches_new))
                 self.last_models += "+context"
         else:
+            final_scores = scores
             pitches_new = scores.argmax(axis=1)
+        self.last_note_probs = _scores_to_probs(final_scores)
+        self.last_timing_offset_s = float(use_o)
+        best_sal = vocal_salience if vocal_salience is not None else salience
+        if best_sal is not None:
+            f0, _conf = rmvpe_mod.decode_salience(best_sal, threshold=self.RMVPE_THRESHOLD)
+            midi = np.where(f0 > 0, 69.0 + 12.0 * np.log2(np.maximum(f0, 1e-6) / 440.0), 0.0)
+            self.last_rmvpe_midi = midi.astype(np.float32)
         pitches_new = [int(p) for p in pitches_new]
         parser.update_pitches(pitches_new, keep_octave=self.keep_octave)
         if free_scores is not None:
@@ -829,13 +868,17 @@ class DetectionPipeline:
                     key = int(self.stochastic_postprocessor.detect_key(free_scores.argmax(axis=1).tolist()))
                     logger.info("Song was written in key: %d", key)
                 prior = self.ensemble_weights()[2] * np.log(self.stochastic_postprocessor.key_prior(key))
-                free_new = (free_scores + prior[None]).argmax(axis=1)
+                final_free_scores = free_scores + prior[None]
+                free_new = final_free_scores.argmax(axis=1)
             else:
+                final_free_scores = free_scores
                 free_new = free_scores.argmax(axis=1)
+            self.last_free_probs = _scores_to_probs(final_free_scores)
             parser.update_pitches([int(p) for p in free_new], keep_octave=self.keep_octave, unpitched=True)
             logger.info("freestyle / rap notes: %d estimated", len(free_new))
-        old, new = (os.path.normcase(os.path.realpath(path)) for path in (notes_org, notes_new))
-        lines = parser.render_lines((lambda title: title + NEW_TITLE_MARK) if mark_title and old != new else None)
         progress.check()                            # the last moment for a cancel
-        parser.save_note_file(notes_new, lines)
+        if notes_new is not None:
+            old, new = (os.path.normcase(os.path.realpath(path)) for path in (notes_org, notes_new))
+            lines = parser.render_lines((lambda title: title + NEW_TITLE_MARK) if mark_title and old != new else None)
+            parser.save_note_file(notes_new, lines)
         return np.array(pitches_org), np.array(pitches_new)
