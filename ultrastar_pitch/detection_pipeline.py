@@ -726,7 +726,7 @@ class DetectionPipeline:
             )
             rm_m = (
                 np.log(rmvpe_mod.chroma_per_note(salience, final_seg, cm_val) + EPS).astype(np.float32)
-                if salience is not None else lpm
+                if salience is not None else np.full_like(lpm, -np.log(12.0))
             )
             has_voc = voc_rich is not None and voc_rich[2] is not None
             if has_voc:
@@ -735,7 +735,7 @@ class DetectionPipeline:
                 )
                 rm_v = (
                     np.log(rmvpe_mod.chroma_per_note(vocal_salience, final_seg, cv_val) + EPS).astype(np.float32)
-                    if vocal_salience is not None else lpv
+                    if vocal_salience is not None else np.full_like(lpv, -np.log(12.0))
                 )
             else:
                 lpv, vv, ev, sv, rmv, rsv, rm_v = lpm, vm, em, sm, rmm, rsm, rm_m

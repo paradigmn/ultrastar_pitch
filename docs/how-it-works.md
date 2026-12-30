@@ -22,9 +22,9 @@ With RMVPE (or PitchNet's own voicing stream under `--no-rmvpe`) the timing of t
 
 ### Repetitions and key
 
-The postprocessing first shares the evidence of repeated phrases: notes at the same position of phrases with the same lyrics or the same rhythm (chorus, repeated lines) get the mean scores of their repetitions, each shifted by the transposition that fits best (key changes). This helps short notes most (+2.6 points below 60 ms).
+The postprocessing first shares the evidence of repeated phrases: notes at the same position of phrases with the same lyrics or the same rhythm (chorus, repeated lines) get the normalised mean of their own scores and their repetitions, each shifted by the transposition that fits best (with a small preference for zero shift to avoid spurious transpositions).
 
-Then the pseudo key of the song is determined and its pitch class probabilities are added as a soft prior to the scores, so only uncertain notes are moved towards the key (the old hard correction snapped every out-of-key note and lost accuracy within one semitone). Measured end-to-end on 197 songs at the timing of the file: repetition pooling +1.6 points on the mix (73.6 % -> 75.3 %), +1.2 points with vocals (75.5 % -> 76.8 %).
+Then the pseudo key of the song is determined from a circularly transposition-equivariant key profile and its pitch class probabilities are added as a soft prior to the scores, so only uncertain notes are moved towards the key (the old hard correction snapped every out-of-key note and lost accuracy within one semitone). Historical ablation numbers measured on 197 songs with `pitchnet_2020_12_14` and the earlier unnormalised additive pooling rule (versions 2.0–2.3): +2.6 points below 60 ms, +1.6 points on the mix (73.6 % -> 75.3 %) and +1.2 points with vocals (75.5 % -> 76.8 %) at the timing of the file.
 
 ### Context networks
 

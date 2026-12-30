@@ -52,8 +52,10 @@ computers. Afterwards the program explains the result:
 If you use the graphics card:
 
 * A song of 4:48 minutes took 49 instead of 170 s with the automatic timing, 32 instead of 133 s for the pitch detection
-  with `-s` and 10 instead of 16 s without it (Quadro RTX 5000 and Xeon Silver 4110, linux). Cards of AMD, Intel and Apple
-  are not measured yet.
+  with `-s` and 10 instead of 16 s without it (Quadro RTX 5000 and Xeon Silver 4110, linux; measured with the previous
+  single-window frame model `pitchnet_2026_12_12` — the current 3-window frame model `pitchnet_2026_12_29` runs on the
+  CPU and adds about 2.4 s on the mix, or 4.8 s with `-s`, in ONNX Runtime CPU benchmarks on a 4:48 song: 3.8 vs. 1.4 s
+  per source). Cards of AMD, Intel and Apple are not measured yet.
 * It needs up to 4 GB of graphics memory while a song is computed, and the screen can react slowly.
 * Now and then a note differs from the result of the CPU by the smallest step of the time grid.
 * If the graphics card fails, the CPU goes on with the song, and the program says so.

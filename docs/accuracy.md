@@ -79,8 +79,13 @@ onset pairs while improving the product path (`F100 83.6 -> 83.7 %`, `text_p100 
 
 Over all songs the difference between the two separations is not more than chance. German songs lost a little with SC-Former
 (1.0 instead of 0.7 % of the words more than half a second off), English songs gained (2.2 instead of 2.9 %); a few songs make up most
-of both. With Reranker V2 (`next`), English (`+0.20` product path `F100`) and German (`+0.12`) gain cleanly, while the 39 songs in
-other languages show a small dip at the `<50 ms` threshold (`-0.29` product path) with `gt500` and `rel_p100` slightly improved.
+of both. With Reranker V2 (`next`), the pre-registered oracle-syllable (`hyph`) holdout criterion was missed (`word_rel_p100`
+`+0.05 [-0.04, +0.14]`, not significant), while the default product path (`F100 +0.11 [+0.01, +0.21]`, `text_p100 +0.11 [+0.01, +0.21]`)
+and syllable/melisma structure (`syl_cen_rel_p50 +0.13*`, `frame_iou +0.09*`, `melisma_acc +0.11*`) improved and all 62
+out-of-order Viterbi onset pairs were eliminated. By language, English (`+0.20*` product path `F100`, `+0.29*` `word_rel_p50`)
+and German (`+0.12*` product path `F100`) gain cleanly, whereas the 39 songs in other languages show a dip at the `<50 ms`
+threshold (`-0.68 [-1.26, -0.16]` on `hyph word_rel_p50`, `-0.29 [-0.77, +0.16]` on product-path `text_p50`) with `gt500` and
+`rel_p100` slightly improved.
 
 ### The list of uncertain lines
 

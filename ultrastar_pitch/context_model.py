@@ -6,18 +6,21 @@
 @brief         note context network: corrects the pitch class scores of a song from its neighbouring notes
 @author        paradigm
 
-Small bidirectional GRUs over the notes of a song (four networks of 98k parameters each, about 20 milliseconds per
-song). Per note they see the combined log scores of the pitch models before and after the repetition pooling, the
-log prior of the detected key, the pause before the note, the note length and the phrase starts; each adds a
-correction to exactly what the postprocessing decides otherwise (repetition pooling + soft key prior), so it starts
-from that result. The model file holds all four and returns the mean of their log softmax.
+Small bidirectional GRUs over the notes of a song (four networks of hidden size 128 in
+context_v2_ensemble_2026_12_29.onnx, stored in float16 with float32 compute, ~25-30 ms per song on CPU;
+legacy V1 models with hidden size 96 remain supported automatically). Per note, V2 sees separate max-normalised
+log scores of the frame model and RMVPE on mix and vocals (repeating mix inputs when vocals are absent),
+normalised repetition-pooled scores, the circularly equivariant key log prior (72 circular features), and 22
+scalar cues (pause bin, log duration, phrase start, has_vocals, mix/vocals voicing, entropy, frame stability,
+octave-register mean and std, cross-source disagreements and repetition count). Each network adds a residual
+correction to the base postprocessing scores (repetition pooling + soft key prior); the ensemble averages the
+four log-softmax outputs.
 
-Trained with dev/context_gru_2026.py on the pipeline scores of the training songs of the frame model
-(pitchnet_2026_12_12 with the tuning correction, RMVPE weight 0.25): two networks on the mix (seeds 0, 1), two on
-the mix and the mix + vocals versions of the songs (seeds 0, 1), each epoch chosen on the 249 validation songs,
-joined by `context_gru_2026.py combine`. Training notes whose pitch label four other votes contradict (likely label
-errors, notes >= 0.05 s) are left out of the loss. The scores must come from pitchnet_2026_12_12: with another frame
-model the networks see inputs they were not trained on.
+Trained with dev/results/audit_2026-12-27/scripts/q2_context_v2.py on the outputs of the multiscale frame model
+(pitchnet_2026_12_29, with tuning correction, RMVPE weights 0.18 mix / 0.20 vocals, and 168 badly misaligned
+training songs realigned): two networks on the mix (seeds 0, 1) and two on mix and mix+vocals (seeds 0, 1),
+with suspected four-vote label errors (notes >= 0.05 s) ignored in the loss. The V2 inputs must come from
+pitchnet_2026_12_29; legacy V1 context ensembles expect pitchnet_2026_12_12.
 """
 
 import logging

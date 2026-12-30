@@ -205,3 +205,68 @@ def test_project_parser_rejects_stale_onnx_separator_vocals(tmp_path):
     parser.load_note_file(str(tmp_path / "notes.txt"))
     assert parser.find_vocals_file(expected_separator="scformer_vocals_2026_12_25.onnx") is None
     assert parser.find_vocals_file(expected_separator="htdemucs_vocals_nostft_2026_12_15.onnx") == str(tmp_path / "vocals.wav")
+
+
+def test_detection_pipeline_no_rmvpe_passes_uniform_rmvpe_to_context_v2(tmp_path):
+    """Under --no-rmvpe, ContextNetV2 must receive flat uniform -log(12) on RMVPE inputs, not a copy of PitchNet."""
+    import numpy as np
+    from ultrastar_pitch.audio_preprocessor import AudioPreprocessor
+    from ultrastar_pitch.detection_pipeline import DetectionPipeline
+    from ultrastar_pitch.stochastic_postprocessor import StochasticPostprocessor
+
+    write(tmp_path / "notes.txt", "#TITLE:T\n#ARTIST:A\n#BPM:120\n#MP3:song.mp3\n: 0 4 0 a\n: 4 4 2 b\nE\n")
+
+    class _FakeMultiPC:
+        multiscale = True
+        frame_based = True
+        model_name = "pitchnet_2026_12_29.onnx"
+
+        def predict_frames_rich(self, samples, tuning_cents=0.0):
+            t = len(samples) // 160 + 1
+            lp = np.full((t, 12), -3.0, dtype=np.float32)
+            lp[:, 0] = -0.1
+            return lp, np.ones(t, dtype=np.float32), np.full(t, 24.0, dtype=np.float32), np.ones(t, dtype=np.float32)
+
+        def frame_scores_per_note(self, lp, segs):
+            return np.tile(lp[0], (len(segs), 1))
+
+        def pool_rich_notes(self, lp, v, rm, rv, segs):
+            n = len(segs)
+            return (
+                np.tile(lp[0], (n, 1)).astype(np.float32),
+                np.ones(n, dtype=np.float32),
+                np.full(n, 0.2, dtype=np.float32),
+                np.full(n, 0.9, dtype=np.float32),
+                np.full(n, 24.0, dtype=np.float32),
+                np.ones(n, dtype=np.float32),
+            )
+
+    seen = {}
+
+    class _FakeCtxV2:
+        is_v2 = True
+
+        def correct_v2(self, circ, other, base):
+            seen["circ"] = circ.copy()
+            seen["other"] = other.copy()
+            return base
+
+    det = DetectionPipeline(
+        ProjectParser(), AudioPreprocessor(stride=128), _FakeMultiPC(), StochasticPostprocessor(),
+        use_rmvpe=False,
+    )
+    det._context_model = _FakeCtxV2()
+    det._get_context_model = lambda: det._context_model
+    audio = np.zeros(16000 * 3, dtype=np.int16)
+    det.transform(str(tmp_path / "notes.txt"), str(tmp_path / "out.txt"), True, audio=(audio, None))
+    assert det.last_models == "pitchnet+context"
+    # circ[:, 24:48] holds norm12(rm_m) and norm12(rm_v): must be identically 0.0 (flat uniform), NOT PitchNet scores!
+    assert "circ" in seen
+    assert np.allclose(seen["circ"][:, 24:48], 0.0, atol=1e-6)
+    # PitchNet mix block circ[:, 0:12] is peaked (non-zero range)
+    assert float(np.ptp(seen["circ"][:, 0:12])) > 1.0
+    # Also verify mix+vocals under use_rmvpe=False
+    seen.clear()
+    det.transform(str(tmp_path / "notes.txt"), str(tmp_path / "out2.txt"), True, use_vocals=True, audio=(audio, audio))
+    assert det.last_models == "pitchnet+context"
+    assert np.allclose(seen["circ"][:, 24:48], 0.0, atol=1e-6)
