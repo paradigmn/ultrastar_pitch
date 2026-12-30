@@ -180,6 +180,7 @@ class PianoRollWidget(QWidget):
     viewport_changed = Signal()         # emitted whenever scroll/zoom changes
     note_edit_committed = Signal(int, tuple, tuple, str)  # note_id, old_state, new_state, desc
     notes_batch_edit_committed = Signal(object, object, str)  # old_notes, new_notes, desc
+    linebreak_moved = Signal(int, int, int)  # line_index, old_beat, new_beat
     candidate_pitch_selected = Signal(int, int)  # (note_id, candidate_pitch)
     spectrum_options_changed = Signal()  # emitted when 64ms/harmonics toggles change
     status_hint = Signal(str)
@@ -234,10 +235,13 @@ class PianoRollWidget(QWidget):
         self._hover_note_id: Optional[int] = None
         self._hover_candidate: Optional[Tuple[int, int]] = None  # (note_id, cand_pitch)
         self._hover_pitch: Optional[int] = None
+        self._hover_break_line: Optional[int] = None
         self._playing_midi_pitch: Optional[int] = None
-        self._drag_mode: Optional[str] = None  # None | 'move' | 'move_group' | 'resize_l' | 'resize_r' | 'pan' | 'scrub'
+        self._drag_mode: Optional[str] = None  # None | 'move' | 'move_group' | 'resize_l' | 'resize_r' | 'pan' | 'scrub' | 'linebreak'
         self._drag_note_id: Optional[int] = None
         self._drag_harmonic: int = 1  # 1 for fundamental note, 2..5 when dragging a harmonic multiple
+        self._drag_break_line: Optional[int] = None
+        self._drag_break_orig_beat: Optional[int] = None
         self._drag_origin_pos: QPointF = QPointF()
         self._drag_origin_state: Optional[Tuple[int, int, int, str, str]] = None
         self._drag_group_origin_notes: Optional[List[Note]] = None
@@ -1574,16 +1578,31 @@ class PianoRollWidget(QWidget):
             p.setPen(QColor(COLORS["text_muted"]))
             p.drawText(QRectF(x + 3, 18, 48, 14), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, f"B{b}")
 
-        # Line badges & anchor pins
+        # Line badges & anchor pins (L2, L3, ... pills with break_beat are draggable horizontally)
         for line in self.project.lines:
+            if self.project.active_voice is not None and line.voice != self.project.active_voice:
+                continue
             b0, _ = self.project.line_beat_range(line.index)
             lx = self.beat_to_x(line.break_beat if line.break_beat is not None else b0)
-            if ruler.left() - 20 <= lx <= ruler.right() + 20:
+            if ruler.left() - 24 <= lx <= ruler.right() + 24:
                 pill = QRectF(lx + 2, 18, 34 if line.is_uncertain else 24, 14)
-                bg = QColor("#452c0e") if line.is_uncertain else QColor(COLORS["bg_elevated"])
-                fg = QColor("#fcd34d") if line.is_uncertain else QColor(COLORS["text_secondary"])
+                is_break_hot = (
+                    line.break_beat is not None
+                    and (line.index == self._hover_break_line or line.index == self._drag_break_line)
+                )
+                if is_break_hot:
+                    p.setPen(QPen(QColor(COLORS["accent"]), 2.0))
+                    p.drawLine(QPointF(lx, 0), QPointF(lx, self.RULER_HEIGHT))
+                    bg = QColor(COLORS["accent_soft"])
+                    fg = QColor("#ffffff")
+                elif line.is_uncertain:
+                    bg = QColor("#452c0e")
+                    fg = QColor("#fcd34d")
+                else:
+                    bg = QColor(COLORS["bg_elevated"])
+                    fg = QColor(COLORS["text_secondary"])
                 p.setBrush(bg)
-                p.setPen(QPen(fg, 0.8))
+                p.setPen(QPen(QColor(COLORS["accent"]) if is_break_hot else fg, 1.2 if is_break_hot else 0.8))
                 p.drawRoundedRect(pill, 3.0, 3.0)
                 p.setPen(fg)
                 tag = f"L{line.index + 1}!" if line.is_uncertain else f"L{line.index + 1}"
@@ -1689,6 +1708,21 @@ class PianoRollWidget(QWidget):
                     return note, rank, cand_pitch, prob
         return None
 
+    def _hit_test_linebreak(self, pos: QPointF) -> Optional[int]:
+        """Return `line.index` if `pos` hits a draggable `-` line-break badge/tick in the ruler."""
+        if pos.y() >= self.RULER_HEIGHT or pos.x() < self.KEY_WIDTH:
+            return None
+        for line in reversed(self.project.lines):
+            if line.break_beat is None:
+                continue
+            if self.project.active_voice is not None and line.voice != self.project.active_voice:
+                continue
+            lx = self.beat_to_x(line.break_beat)
+            pill = QRectF(lx + 2, 18, 34 if line.is_uncertain else 24, 14)
+            if pill.adjusted(-4, -3, 4, 3).contains(pos) or (abs(pos.x() - lx) <= 5.0 and pos.y() >= 14.0):
+                return line.index
+        return None
+
     def _hit_test_note(self, pos: QPointF) -> Tuple[Optional[Note], str]:
         note, zone, _h = self._hit_test_note_ex(pos)
         return note, zone
@@ -1697,8 +1731,24 @@ class PianoRollWidget(QWidget):
         self._close_inline_editor(commit=True)
         pos = event.position()
 
-        # Ruler click -> scrub playhead
+        # Ruler click -> drag line-break marker if hit, otherwise scrub playhead
         if pos.y() < self.RULER_HEIGHT and pos.x() >= self.KEY_WIDTH:
+            if event.button() == Qt.MouseButton.LeftButton:
+                hit_li = self._hit_test_linebreak(pos)
+                if hit_li is not None:
+                    line = self.project.lines[hit_li]
+                    self._drag_mode = "linebreak"
+                    self._drag_break_line = hit_li
+                    self._drag_break_orig_beat = line.break_beat
+                    self._drag_origin_pos = pos
+                    self._drag_hud_pos = QPointF(pos.x(), self.RULER_HEIGHT + 38.0)
+                    self._drag_hud_text = (
+                        f"Line {hit_li + 1} break (-) • Beat {line.break_beat} "
+                        f"({format_time(self.project.beat_to_ms(line.break_beat or 0))})"
+                    )
+                    self.setCursor(Qt.CursorShape.SizeHorCursor)
+                    self.update()
+                    return
             self._drag_mode = "scrub"
             self._scrub_to_x(pos.x())
             return
@@ -1801,6 +1851,19 @@ class PianoRollWidget(QWidget):
             self._scrub_to_x(pos.x())
             return
 
+        if self._drag_mode == "linebreak" and self._drag_break_line is not None:
+            li = self._drag_break_line
+            if 0 <= li < len(self.project.lines):
+                new_beat = max(0, int(round(self.x_to_beat(pos.x()))))
+                self.project.lines[li].break_beat = new_beat
+                self._drag_hud_pos = QPointF(pos.x(), self.RULER_HEIGHT + 38.0)
+                self._drag_hud_text = (
+                    f"Line {li + 1} break (-) • Beat {new_beat} "
+                    f"({format_time(self.project.beat_to_ms(new_beat))})"
+                )
+                self.update()
+            return
+
         if self._drag_mode == "pan":
             dx = pos.x() - self._drag_origin_pos.x()
             dy = pos.y() - self._drag_origin_pos.y()
@@ -1862,6 +1925,17 @@ class PianoRollWidget(QWidget):
             return
 
         # Idle hover feedback
+        if pos.y() < self.RULER_HEIGHT and pos.x() >= self.KEY_WIDTH:
+            self._hover_pitch = None
+            hit_li = self._hit_test_linebreak(pos)
+            self._hover_break_line = hit_li
+            self._hover_note_id = None
+            self._hover_candidate = None
+            self.setCursor(Qt.CursorShape.SizeHorCursor if hit_li is not None else Qt.CursorShape.ArrowCursor)
+            self.update()
+            return
+
+        self._hover_break_line = None
         if pos.y() >= self.RULER_HEIGHT:
             self._hover_pitch = self.y_to_pitch(pos.y())
         else:
@@ -1893,6 +1967,22 @@ class PianoRollWidget(QWidget):
         self.update()
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        if self._drag_mode == "linebreak":
+            li = self._drag_break_line
+            orig_beat = self._drag_break_orig_beat
+            new_beat = self.project.lines[li].break_beat if (li is not None and 0 <= li < len(self.project.lines)) else None
+            self._drag_mode = None
+            self._drag_break_line = None
+            self._drag_break_orig_beat = None
+            self._drag_hud_text = ""
+            self.setCursor(Qt.CursorShape.ArrowCursor)
+            if li is not None and orig_beat is not None and new_beat is not None and new_beat != orig_beat:
+                # Restore original before emitting so Undo snapshot captures the pre-drag beat cleanly
+                self.project.lines[li].break_beat = orig_beat
+                self.linebreak_moved.emit(li, orig_beat, new_beat)
+            self.update()
+            return
+
         if self._drag_mode == "move_group":
             clicked_id = self._drag_note_id
             moved = self._drag_group_moved

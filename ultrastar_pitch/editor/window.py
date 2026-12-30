@@ -50,6 +50,7 @@ from .dialogs import (
 from .lyrics_panel import YassLyricsEdit
 from .models import (
     Note,
+    SongLine,
     SongProject,
     apply_hygiene_fixes,
     check_hygiene,
@@ -74,6 +75,9 @@ from .workers import (
     run_timing_from_lyrics_job,
     try_load_cached_analysis,
 )
+
+
+_AUDIO_DROP_EXTS = {".mp3", ".ogg", ".opus", ".m4a", ".flac", ".wav", ".aac", ".wma"}
 
 
 def _app_icon_path() -> Optional[str]:
@@ -129,6 +133,7 @@ class SongEditorWindow(QMainWindow):
         self._timing_pipeline_factory = None  # optional test injection hook
 
         self.resize(1460, 880)
+        self.setAcceptDrops(True)
         self._build_menus()
         self._build_toolbar()
         self._build_central()
@@ -218,10 +223,17 @@ class SongEditorWindow(QMainWindow):
         m_edit.addAction(self.act_redo)
         m_edit.addSeparator()
 
+        act_insert = QAction("Insert Note (Insert)", self)
+        act_insert.triggered.connect(self._insert_note)
+        act_delete = QAction("Delete Selected Note(s) (Del)", self)
+        act_delete.triggered.connect(self._delete_selected_notes)
         act_split = QAction("Split Note (S)", self)
         act_split.triggered.connect(self._split_selected_note)
         act_merge = QAction("Merge with Next Note (M)", self)
         act_merge.triggered.connect(self._merge_selected_note)
+        m_edit.addAction(act_insert)
+        m_edit.addAction(act_delete)
+        m_edit.addSeparator()
         m_edit.addAction(act_split)
         m_edit.addAction(act_merge)
 
@@ -535,6 +547,7 @@ class SongEditorWindow(QMainWindow):
         )
         self.roll.note_edit_committed.connect(self._commit_note_edit)
         self.roll.notes_batch_edit_committed.connect(self._commit_notes_batch_edit)
+        self.roll.linebreak_moved.connect(self._commit_linebreak_move)
         self.roll.candidate_pitch_selected.connect(self._apply_candidate_pitch)
         self.roll.spectrum_options_changed.connect(self._sync_spectrum_menu_state)
         self.roll.status_hint.connect(lambda msg: self.transport.hide_job(msg))
@@ -544,6 +557,8 @@ class SongEditorWindow(QMainWindow):
 
         # Bottom Lyrics Strip
         self.lyrics_strip.note_clicked.connect(lambda nid: self.roll.select_note(nid, ensure_visible=True))
+        self.lyrics_strip.insert_requested.connect(self._insert_note)
+        self.lyrics_strip.delete_requested.connect(self._delete_selected_notes)
         self.lyrics_strip.split_requested.connect(self._split_selected_note)
         self.lyrics_strip.merge_requested.connect(self._merge_selected_note)
         self.lyrics_strip.snap_rmvpe_requested.connect(
@@ -763,6 +778,141 @@ class SongEditorWindow(QMainWindow):
         new = (note.start, note.duration, note.original_pitch, note.kind, note.text)
         self._commit_note_edit(note.id, old, new, "Revert to original pitch")
 
+    def _insert_note(self) -> None:
+        old_notes = copy.deepcopy(self.project.notes)
+        old_lines = copy.deepcopy(self.project.lines)
+        new_notes = copy.deepcopy(self.project.notes)
+        new_lines = copy.deepcopy(self.project.lines)
+        if not new_lines:
+            new_lines.append(SongLine(index=0, voice=self.project.active_voice or 1))
+
+        sel = self.project.note_by_id(self.roll.selected_note_id) if self.roll.selected_note_id else None
+        if sel is not None:
+            li = sel.line_index
+            voice = sel.voice
+            line_notes = [n for n in new_notes if n.line_index == li]
+            pos_in_line = next((i for i, n in enumerate(line_notes) if n.id == sel.id), len(line_notes) - 1)
+            next_note = line_notes[pos_in_line + 1] if pos_in_line + 1 < len(line_notes) else None
+            start = sel.end
+            if next_note is not None and next_note.start > sel.end:
+                dur = min(4, max(1, next_note.start - sel.end))
+            else:
+                dur = max(1, min(4, sel.duration))
+            pitch = sel.pitch
+            text = " la"
+            new_note = Note(
+                id=self.project.next_note_id(),
+                kind=":",
+                start=start,
+                duration=dur,
+                pitch=pitch,
+                text=text,
+                line_index=li,
+                voice=voice,
+                original_pitch=pitch,
+            )
+            insert_idx = next((i for i, n in enumerate(new_notes) if n.id == sel.id), len(new_notes) - 1) + 1
+            new_notes.insert(insert_idx, new_note)
+        else:
+            li = max(0, min(self.roll.active_line_index, len(new_lines) - 1))
+            voice = new_lines[li].voice
+            start = max(0, int(round(self.project.ms_to_beat(self.roll.playhead_ms))))
+            has_line_notes = any(n.line_index == li for n in new_notes)
+            new_note = Note(
+                id=self.project.next_note_id(),
+                kind=":",
+                start=start,
+                duration=4,
+                pitch=0,
+                text=" la" if has_line_notes else "la",
+                line_index=li,
+                voice=voice,
+                original_pitch=0,
+            )
+            new_notes.append(new_note)
+
+        new_id = new_note.id
+        self.undo_stack.push(
+            SnapshotProjectCommand(
+                self.project,
+                old_notes,
+                old_lines,
+                new_notes,
+                new_lines,
+                on_applied=lambda nid=new_id: self._refresh_all(select_note_id=nid, ensure_visible=True),
+                description="Insert note",
+            )
+        )
+        self.transport.hide_job(f"Inserted note at beat {new_note.start} ({pitch_to_name(new_note.pitch)})")
+
+    def _delete_selected_notes(self) -> None:
+        sel_ids = self.roll.ordered_selected_note_ids()
+        if not sel_ids:
+            return
+        sel_set = set(sel_ids)
+        ordered = sorted(self.project.notes, key=lambda n: (n.line_index, n.start, n.id))
+        first_idx = next((i for i, n in enumerate(ordered) if n.id in sel_set), 0)
+        remaining_ordered = [n for n in ordered if n.id not in sel_set]
+        if remaining_ordered:
+            fallback_id: Optional[int] = remaining_ordered[min(first_idx, len(remaining_ordered) - 1)].id
+        else:
+            fallback_id = None
+
+        old_notes = copy.deepcopy(self.project.notes)
+        old_lines = copy.deepcopy(self.project.lines)
+        old_extra = (
+            self.project.has_end_marker,
+            list(self.project.trailing_lines_after_end),
+            list(self.project.voices),
+        )
+
+        new_notes = [n for n in copy.deepcopy(self.project.notes) if n.id not in sel_set]
+        used_lines = {n.line_index for n in new_notes}
+        surviving = [copy.deepcopy(ln) for ln in self.project.lines if ln.index in used_lines]
+        if not surviving:
+            surviving = [SongLine(index=0, break_beat=None, voice=1)]
+        index_map = {ln.index: new_idx for new_idx, ln in enumerate(surviving)}
+        prev_voice: Optional[int] = None
+        for new_idx, ln in enumerate(surviving):
+            ln.index = new_idx
+            if new_idx == 0 or ln.voice != prev_voice:
+                ln.break_beat = None
+                ln.break_beat2 = None
+            prev_voice = ln.voice
+        for n in new_notes:
+            n.line_index = index_map[n.line_index]
+
+        new_voices = sorted({n.voice for n in new_notes}) or [1]
+        new_extra = (
+            self.project.has_end_marker,
+            list(self.project.trailing_lines_after_end),
+            new_voices,
+        )
+
+        def _after_delete(fid=fallback_id) -> None:
+            if fid is not None and self.project.note_by_id(fid) is not None:
+                self._refresh_all(select_note_id=fid, ensure_visible=True)
+            else:
+                first_id = self.project.notes[0].id if self.project.notes else None
+                self.roll.select_notes([first_id] if first_id is not None else [])
+                self._refresh_all(select_note_id=first_id)
+
+        label = "Delete note" if len(sel_ids) == 1 else f"Delete {len(sel_ids)} notes"
+        self.undo_stack.push(
+            SnapshotProjectCommand(
+                self.project,
+                old_notes,
+                old_lines,
+                new_notes,
+                surviving,
+                on_applied=_after_delete,
+                description=label,
+                old_extra=old_extra,
+                new_extra=new_extra,
+            )
+        )
+        self.transport.hide_job(f"{label} (Ctrl+Z to undo)")
+
     def _split_selected_note(self) -> None:
         if self.roll.selected_note_id is None:
             return
@@ -876,6 +1026,27 @@ class SongEditorWindow(QMainWindow):
                 description="Move line break",
             )
         )
+
+    def _commit_linebreak_move(self, line_index: int, old_beat: int, new_beat: int) -> None:
+        if not (0 <= line_index < len(self.project.lines)) or old_beat == new_beat:
+            return
+        old_notes = copy.deepcopy(self.project.notes)
+        old_lines = copy.deepcopy(self.project.lines)
+        old_lines[line_index].break_beat = old_beat
+        new_lines = copy.deepcopy(old_lines)
+        new_lines[line_index].break_beat = new_beat
+        self.undo_stack.push(
+            SnapshotProjectCommand(
+                self.project,
+                old_notes,
+                old_lines,
+                old_notes,
+                new_lines,
+                on_applied=lambda: self._refresh_all(select_note_id=self.roll.selected_note_id),
+                description=f"Move line {line_index + 1} break",
+            )
+        )
+        self.transport.hide_job(f"Moved line {line_index + 1} break (-) to beat {new_beat}")
 
     def _set_anchor_at_playhead(self) -> None:
         li = self.roll.active_line_index
@@ -1713,6 +1884,37 @@ class SongEditorWindow(QMainWindow):
             return self._save_file()
         return reply == QMessageBox.StandardButton.Discard
 
+    def dragEnterEvent(self, event) -> None:  # noqa: N802
+        mime = event.mimeData()
+        if mime is not None and mime.hasUrls():
+            for url in mime.urls():
+                if url.isLocalFile():
+                    ext = os.path.splitext(url.toLocalFile())[1].lower()
+                    if ext == ".txt" or ext in _AUDIO_DROP_EXTS:
+                        event.acceptProposedAction()
+                        return
+        event.ignore()
+
+    def dropEvent(self, event) -> None:  # noqa: N802
+        mime = event.mimeData()
+        if mime is None or not mime.hasUrls():
+            return
+        for url in mime.urls():
+            if not url.isLocalFile():
+                continue
+            path = url.toLocalFile()
+            if not os.path.isfile(path):
+                continue
+            ext = os.path.splitext(path)[1].lower()
+            if ext == ".txt":
+                event.acceptProposedAction()
+                self._load_file_path(path)
+                return
+            if ext in _AUDIO_DROP_EXTS:
+                event.acceptProposedAction()
+                self._open_lyrics_dialog(initial_audio=path)
+                return
+
     def closeEvent(self, event) -> None:  # noqa: N802
         if self._is_pipeline_running() and self._worker is not None:
             self._worker.cancel()
@@ -1819,13 +2021,13 @@ class SongEditorWindow(QMainWindow):
     def _export_file(self) -> None:
         self._save_file_as()
 
-    def _open_lyrics_dialog(self) -> None:
+    def _open_lyrics_dialog(self, _checked: bool = False, *, initial_audio: str = "") -> None:
         if self._is_pipeline_running():
             return
-        initial_audio = self.project.analysis.audio_mix_path or ""
+        audio_prefill = initial_audio or self.project.analysis.audio_mix_path or ""
         dlg = CreateFromLyricsDialog(
             self,
-            initial_audio=initial_audio,
+            initial_audio=audio_prefill,
             check_models=(self._timing_pipeline_factory is None),
         )
         if not dlg.exec():
@@ -2015,11 +2217,18 @@ class SongEditorWindow(QMainWindow):
         if key == Qt.Key.Key_K and mods == Qt.KeyboardModifier.NoModifier:
             self._set_metronome_enabled(not self._metronome_enabled)
             return True
+        if key == Qt.Key.Key_Insert and mods == Qt.KeyboardModifier.NoModifier:
+            self._insert_note()
+            return True
 
         sel_ids = self.roll.ordered_selected_note_ids()
         note = self.project.note_by_id(self.roll.selected_note_id) if self.roll.selected_note_id else None
         if note is None or not sel_ids:
             return False
+
+        if key in (Qt.Key.Key_Delete, Qt.Key.Key_Backspace) and mods == Qt.KeyboardModifier.NoModifier:
+            self._delete_selected_notes()
+            return True
 
         # Keys 1 / 2 / 3 pick Top-1 / Top-2 / Top-3 pitch candidate for the selected note
         if mods == Qt.KeyboardModifier.NoModifier and key in (Qt.Key.Key_1, Qt.Key.Key_2, Qt.Key.Key_3):

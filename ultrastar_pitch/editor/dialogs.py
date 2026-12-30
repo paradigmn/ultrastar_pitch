@@ -834,11 +834,6 @@ class ShortcutsDialog(QDialog):
         self.resize(500, 410)
 
         v = QVBoxLayout(self)
-        table = QTableWidget(18, 2)
-        table.setHorizontalHeaderLabels(["Shortcut", "Action"])
-        table.verticalHeader().setVisible(False)
-        table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
-
         shortcuts = [
             ("Space", "Play current selection / Stop"),
             ("Shift + Space / P / B / N", "Play selection / line / before / after with MIDI only"),
@@ -849,6 +844,8 @@ class ShortcutsDialog(QDialog):
             ("← / →", "Select previous / next note"),
             ("Alt + ← / →", "Move note by ±1 beat"),
             ("Shift + ← / →", "Change note duration by ±1 beat"),
+            ("Insert / Delete", "Insert a new note / Delete selected note(s)"),
+            ("Drag L2/L3 in Ruler", "Move line break (-) marker horizontally"),
             ("Double-click note", "Edit syllable text inline on the canvas"),
             ("G / F / R", "Toggle Golden (*) / Freestyle (F) / Rap (R)"),
             ("S / M", "Split note / Merge with next note"),
@@ -859,6 +856,10 @@ class ShortcutsDialog(QDialog):
             ("Ctrl + Wheel", "Horizontal zoom (+Shift: vertical zoom; double-click PITCH: reset)"),
             ("Ctrl + Z / Ctrl + Y", "Undo / Redo (QUndoStack)"),
         ]
+        table = QTableWidget(len(shortcuts), 2)
+        table.setHorizontalHeaderLabels(["Shortcut", "Action"])
+        table.verticalHeader().setVisible(False)
+        table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         for r, (k, desc) in enumerate(shortcuts):
             table.setItem(r, 0, QTableWidgetItem(k))
             table.setItem(r, 1, QTableWidgetItem(desc))

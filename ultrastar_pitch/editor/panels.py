@@ -223,6 +223,8 @@ class LyricsStripPanel(QFrame):
     """Yass-style interactive syllable strip for the currently active line."""
 
     note_clicked = Signal(int)
+    insert_requested = Signal()
+    delete_requested = Signal()
     split_requested = Signal()
     merge_requested = Signal()
     snap_rmvpe_requested = Signal()
@@ -249,6 +251,14 @@ class LyricsStripPanel(QFrame):
         top.addWidget(self.line_badge)
         top.addStretch(1)
 
+        self.btn_insert = QPushButton("+ Note")
+        self.btn_insert.setToolTip("Insert a new note after selection / at playhead (Insert)")
+        self.btn_insert.clicked.connect(self.insert_requested.emit)
+
+        self.btn_delete = QPushButton("Delete")
+        self.btn_delete.setToolTip("Delete selected note(s) (Delete / Backspace)")
+        self.btn_delete.clicked.connect(self.delete_requested.emit)
+
         self.btn_split = QPushButton("Split syllable")
         self.btn_split.setToolTip("Split selected note into two halves (S)")
         self.btn_split.clicked.connect(self.split_requested.emit)
@@ -265,7 +275,7 @@ class LyricsStripPanel(QFrame):
         self.btn_anchor.setToolTip("Set time anchor (@m:ss) for fast cached retiming")
         self.btn_anchor.clicked.connect(self.set_anchor_requested.emit)
 
-        for b in (self.btn_split, self.btn_merge, self.btn_rmvpe, self.btn_anchor):
+        for b in (self.btn_insert, self.btn_delete, self.btn_split, self.btn_merge, self.btn_rmvpe, self.btn_anchor):
             b.setProperty("role", "pill")
             top.addWidget(b)
         layout.addLayout(top)
@@ -362,6 +372,7 @@ class LyricsStripPanel(QFrame):
         self.preview_lbl.setText("".join(html_parts))
 
         has_sel = selected_note_id is not None
+        self.btn_delete.setEnabled(has_sel)
         self.btn_split.setEnabled(has_sel)
         self.btn_merge.setEnabled(has_sel)
         self.btn_rmvpe.setEnabled(has_sel)
