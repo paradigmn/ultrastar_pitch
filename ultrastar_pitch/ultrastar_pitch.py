@@ -683,9 +683,15 @@ def run(console: Console):
         )
     # run graphical user interface for pitch detection
     if args.gui or getattr(sys, "frozen", False):
-        from .gui import Gui
+        from .editor import GuiDependencyError, launch_editor
 
-        Gui(detection_pipeline)
+        initial_file = args.input if args.input and os.path.isfile(args.input) else None
+        try:
+            code = launch_editor(detection_pipeline=detection_pipeline, initial_file=initial_file)
+        except GuiDependencyError as err:
+            sys.exit("error: {0}".format(err))
+        if code:
+            sys.exit(code)
         return
     # run command line interface for pitch detection
     if folder:
