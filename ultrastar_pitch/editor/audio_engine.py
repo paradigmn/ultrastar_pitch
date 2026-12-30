@@ -784,7 +784,11 @@ class AudioEngine:
             with self._load_lock:
                 if gen != self._load_gen:
                     return
-            self.mixer.set_tracks(mix_44k, voc_44k)
+            if voc_44k is not None:
+                self.mixer.set_tracks(mix_44k, voc_44k)
+            else:
+                # Preserve any vocals track hydrated from analysis_cache for this same load generation
+                self.mixer.set_track("mix", mix_44k)
             on_done(gen, mix_44k, voc_44k, mix_16k, voc_16k)
 
         t = threading.Thread(target=_worker, name="ultrastar_audio_loader", daemon=True)

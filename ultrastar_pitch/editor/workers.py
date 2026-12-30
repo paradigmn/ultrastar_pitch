@@ -641,8 +641,9 @@ def _build_timed_project_with_pitches(
             project.modified = True
             project.analysis.audio_mix_path = abs_audio
 
-            # Attach vocals.wav if one already sits next to the audio file
+            # Attach vocals.wav if a matching one already sits next to the audio file
             probe = ProjectParser()
+            probe.load_note_file(timed_path)
             probe.proj_dir = os.path.dirname(abs_audio)
             project.analysis.audio_vocals_path = probe.find_vocals_file()
 

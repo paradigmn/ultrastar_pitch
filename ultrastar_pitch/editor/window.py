@@ -1098,10 +1098,11 @@ class SongEditorWindow(QMainWindow):
         if gen != self.audio.current_load_gen:
             return
         self._mix_16k = mix_16k
-        self._vocals_16k = vocals_16k
-        self.roll.set_decoded_audio_16k(mix_16k, vocals_16k)
+        if vocals_16k is not None:
+            self._vocals_16k = vocals_16k
+        self.roll.set_decoded_audio_16k(self._mix_16k, self._vocals_16k)
         has_mix = mix_44k is not None
-        has_voc = vocals_44k is not None
+        has_voc = vocals_44k is not None or self.audio.mixer.has_track("vocals")
         # If Vocals is selected but only Mix exists, switch cleanly to Mix so playback is immediately audible
         if has_mix and not has_voc and self.transport._audio_source == "vocals":
             self.transport.set_audio_source("mix")
