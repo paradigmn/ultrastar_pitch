@@ -1064,3 +1064,307 @@ def test_timing_retime_and_analysis_cache_hydration(qapp, tmp_path, monkeypatch)
         win2.project.modified = False
         win2.close()
         qapp.processEvents()
+
+
+# --------------------------------------------------------------------------- #
+# Milestone 4: ModelsDialog, GraphicsCardDialog, Batch, AcceptNew & Tools
+# --------------------------------------------------------------------------- #
+
+def test_models_dialog_status_download_and_obsolete_cleanup(qapp, tmp_path, monkeypatch):
+    import time
+    from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import QMessageBox
+    from ultrastar_pitch import model_download
+    from ultrastar_pitch.editor import dialogs as dialogs_mod
+    from ultrastar_pitch.editor.dialogs import ModelsDialog
+
+    monkeypatch.setattr(model_download, "user_model_dir", lambda: str(tmp_path))
+    monkeypatch.setattr(dialogs_mod, "user_model_dir", lambda: str(tmp_path))
+    monkeypatch.setattr(dialogs_mod.rmvpe_mod, "default_model_path", lambda: None)
+    monkeypatch.setattr(dialogs_mod, "default_vocal_path", lambda: None)
+    monkeypatch.setattr(dialogs_mod, "default_ctc_path", lambda: None)
+
+    # Create a stale interrupted download (.part > 1h old) so obsolete cleanup is enabled
+    stale_part = tmp_path / "rmvpe.onnx.abc123.part"
+    stale_part.write_bytes(b"x" * 2048)
+    old_ts = time.time() - (model_download.PART_FILE_MIN_AGE_S + 60.0)
+    os.utime(stale_part, (old_ts, old_ts))
+
+    dlg = ModelsDialog()
+    changed_events = []
+    dlg.models_changed.connect(lambda: changed_events.append(True))
+    try:
+        assert set(dlg.selected_model_names()) == {"rmvpe", "vocals", "lyrics"}
+        assert dlg.btn_clean.isEnabled()
+
+        # Select only 'vocals' and run mocked download through PipelineWorker
+        for row in range(2, 5):
+            item = dlg.table.item(row, 0)
+            key = item.data(Qt.ItemDataRole.UserRole)
+            item.setCheckState(Qt.CheckState.Checked if key == "vocals" else Qt.CheckState.Unchecked)
+        assert dlg.selected_model_names() == ["vocals"]
+
+        downloaded = []
+
+        def fake_download(names, progress=None):
+            downloaded.extend(names)
+            if progress:
+                progress("scformer_vocals_2026_12_25.onnx", 16_000_000, 32_000_000)
+                progress("scformer_vocals_2026_12_25.onnx", 32_000_000, 32_000_000)
+            return [str(tmp_path / "scformer.onnx")]
+
+        monkeypatch.setattr(model_download, "download_models", fake_download)
+        dlg._start_download()
+        deadline = time.monotonic() + 5.0
+        while dlg._is_running() and time.monotonic() < deadline:
+            qapp.processEvents()
+            time.sleep(0.01)
+        qapp.processEvents()
+        assert downloaded == ["vocals"]
+        assert len(changed_events) == 1
+        assert "verified" in dlg.lbl_status.text().lower()
+
+        # Clean up obsolete .part file
+        monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: QMessageBox.StandardButton.Yes)
+        dlg._clean_obsolete()
+        assert not stale_part.exists()
+        assert not dlg.btn_clean.isEnabled()
+    finally:
+        dlg.close()
+
+
+def test_graphics_card_dialog_status_and_test_flow(qapp, tmp_path, monkeypatch):
+    import time
+    from PySide6.QtWidgets import QMessageBox
+    from ultrastar_pitch import onnx_providers, webgpu, webgpu_check
+    from ultrastar_pitch.editor.dialogs import GraphicsCardDialog
+
+    fake_rmvpe = tmp_path / "rmvpe.onnx"
+    fake_rmvpe.write_bytes(b"stub")
+
+    gpu_state = {"on": False}
+    monkeypatch.setattr(onnx_providers, "gpu_available", lambda: False)
+    monkeypatch.setattr(webgpu, "unsupported", lambda: None)
+    monkeypatch.setattr(webgpu, "is_downloaded", lambda: True)
+    monkeypatch.setattr(webgpu, "status", lambda _paths=(): webgpu.ON if gpu_state["on"] else webgpu.OFF)
+    monkeypatch.setattr(webgpu, "tested_card", lambda: "Mock Radeon RX")
+    monkeypatch.setattr(webgpu, "switch_off", lambda: gpu_state.__setitem__("on", False))
+    monkeypatch.setattr(webgpu_check, "switch_on", lambda _res, _m: gpu_state.__setitem__("on", True))
+    monkeypatch.setattr(
+        webgpu_check,
+        "installed_models",
+        lambda *_a, **_k: {"rmvpe": str(fake_rmvpe)},
+    )
+    monkeypatch.setattr(
+        webgpu_check,
+        "run_test",
+        lambda _models, _prog: webgpu_check.Result(
+            verdict=webgpu_check.FASTER,
+            name="Mock Radeon RX",
+            card="1002:1234",
+            networks=("rmvpe",),
+            cpu_s=60.0,
+            card_s=15.0,
+        ),
+    )
+
+    dlg = GraphicsCardDialog(rmvpe_model=str(fake_rmvpe))
+    changed = []
+    dlg.gpu_changed.connect(lambda: changed.append(True))
+    try:
+        assert dlg.btn_test.isEnabled()
+        assert not dlg.btn_off.isEnabled()
+
+        monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: QMessageBox.StandardButton.Yes)
+        dlg._start_test()
+        deadline = time.monotonic() + 5.0
+        while dlg._is_running() and time.monotonic() < deadline:
+            qapp.processEvents()
+            time.sleep(0.01)
+        qapp.processEvents()
+
+        assert gpu_state["on"] is True
+        assert dlg.btn_off.isEnabled()
+        assert "Mock Radeon RX" in dlg.lbl_status.text()
+        assert "4 times" in dlg.txt_result.toPlainText()
+        assert len(changed) == 1
+
+        dlg.btn_off.click()
+        assert gpu_state["on"] is False
+        assert not dlg.btn_off.isEnabled()
+        assert len(changed) == 2
+    finally:
+        dlg.close()
+
+
+def test_batch_folder_dialog_check_detect_and_accept_new(qapp, tmp_path, monkeypatch):
+    import time
+    from PySide6.QtWidgets import QMessageBox
+    from ultrastar_pitch.audio_preprocessor import AudioPreprocessor
+    from ultrastar_pitch.detection_pipeline import DetectionPipeline
+    from ultrastar_pitch.editor.batch_dialogs import AcceptNewDialog, BatchFolderDialog
+    from ultrastar_pitch.pitch_classifier import PitchClassifier
+    from ultrastar_pitch.project_parser import ProjectParser
+    from ultrastar_pitch.stochastic_postprocessor import StochasticPostprocessor
+
+    dir_a = tmp_path / "song_a"
+    dir_b = tmp_path / "song_b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    _make_synth_song(dir_a)
+    _make_synth_song(dir_b)
+    # Introduce a fixable trailing space in song_b so check-only writes notes_fixed.txt
+    txt_b = dir_b / "notes.txt"
+    txt_b.write_text(txt_b.read_text(encoding="utf-8").replace("\nE\n", "\nE\nextra after end\n"), encoding="utf-8")
+
+    pipe = DetectionPipeline(
+        ProjectParser(), AudioPreprocessor(stride=128), PitchClassifier(), StochasticPostprocessor(), use_rmvpe=False
+    )
+
+    dlg = BatchFolderDialog(initial_folder=str(tmp_path), detection_pipeline=pipe)
+    try:
+        assert "2 song(s) found" in dlg.lbl_scan.text()
+        assert "2 pending" in dlg.lbl_scan.text()
+
+        # 1. Batch Check Only with DRC auto-fixes
+        dlg.cb_mode.setCurrentIndex(1)  # "check"
+        dlg.chk_fixes.setChecked(True)
+        dlg._start_batch()
+        deadline = time.monotonic() + 10.0
+        while dlg._is_running() and time.monotonic() < deadline:
+            qapp.processEvents()
+            time.sleep(0.02)
+        qapp.processEvents()
+        assert dlg.table.rowCount() == 2
+        assert (dir_b / "notes_fixed.txt").is_file()
+
+        # 2. Batch Pitch Detection writes <name>_new.txt with " (new)" in #TITLE
+        dlg.cb_mode.setCurrentIndex(0)  # "detect"
+        dlg.chk_fixes.setChecked(False)
+        dlg._start_batch()
+        deadline = time.monotonic() + 25.0
+        while dlg._is_running() and time.monotonic() < deadline:
+            qapp.processEvents()
+            time.sleep(0.02)
+        qapp.processEvents()
+        assert dlg.table.rowCount() == 2
+        assert (dir_a / "notes_new.txt").is_file()
+        assert (dir_b / "notes_new.txt").is_file()
+        assert "#TITLE:Synth Song (new)" in (dir_a / "notes_new.txt").read_text(encoding="utf-8")
+        assert "0 pending" in dlg.lbl_scan.text()
+    finally:
+        dlg.close()
+
+    # 3. AcceptNewDialog promotes both _new.txt files and keeps _old.txt.bak backups
+    acc = AcceptNewDialog(initial_path=str(tmp_path))
+    try:
+        assert len(acc.selected_new_files()) == 2
+        assert acc.btn_accept.isEnabled()
+        monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: QMessageBox.StandardButton.Yes)
+        acc._accept_selected()
+        assert not (dir_a / "notes_new.txt").exists()
+        assert not (dir_b / "notes_new.txt").exists()
+        assert (dir_a / "notes_old.txt.bak").is_file()
+        assert (dir_b / "notes_old.txt.bak").is_file()
+        assert "#TITLE:Synth Song\n" in (dir_a / "notes.txt").read_text(encoding="utf-8")
+        assert not acc.btn_accept.isEnabled()
+    finally:
+        acc.close()
+
+
+def test_insert_delete_notes_draggable_linebreak_and_drag_drop(demo_window, qapp, tmp_path, monkeypatch):
+    from PySide6.QtCore import QMimeData, QPointF, Qt, QUrl
+    from PySide6.QtGui import QDragEnterEvent, QDropEvent, QKeyEvent, QMouseEvent
+    from PySide6.QtWidgets import QApplication
+
+    win = demo_window
+    orig_count = len(win.project.notes)
+    sel_before = win.project.note_by_id(win.roll.selected_note_id)
+    assert sel_before is not None
+
+    # 1. Insert note via Insert key + undo
+    assert win._handle_editor_key(QKeyEvent(QKeyEvent.Type.KeyPress, Qt.Key.Key_Insert, Qt.KeyboardModifier.NoModifier))
+    assert len(win.project.notes) == orig_count + 1
+    inserted = win.project.note_by_id(win.roll.selected_note_id)
+    assert inserted is not None and inserted.id != sel_before.id
+    assert inserted.start == sel_before.end and inserted.line_index == sel_before.line_index
+    win.undo_stack.undo()
+    assert len(win.project.notes) == orig_count
+
+    # 2. Delete all notes of the last line -> cleans up empty line, undo restores cleanly
+    orig_lines = len(win.project.lines)
+    last_line_notes = win.project.notes_in_line(orig_lines - 1)
+    assert last_line_notes
+    win.roll.select_notes([n.id for n in last_line_notes])
+    assert win._handle_editor_key(QKeyEvent(QKeyEvent.Type.KeyPress, Qt.Key.Key_Delete, Qt.KeyboardModifier.NoModifier))
+    assert len(win.project.lines) == orig_lines - 1
+    assert len(win.project.notes) == orig_count - len(last_line_notes)
+    win.undo_stack.undo()
+    assert len(win.project.lines) == orig_lines
+    assert len(win.project.notes) == orig_count
+
+    # 3. Draggable '-' line-break marker in ruler + undo
+    win.roll.fit_line(2)
+    qapp.processEvents()
+    orig_break = win.project.lines[2].break_beat
+    assert orig_break is not None
+    x0 = win.roll.beat_to_x(orig_break) + 6.0  # inside L3 pill
+    x1 = win.roll.beat_to_x(orig_break + 4)
+    press_ev = QMouseEvent(
+        QMouseEvent.Type.MouseButtonPress,
+        QPointF(x0, 24.0),
+        QPointF(x0, 24.0),
+        Qt.MouseButton.LeftButton,
+        Qt.MouseButton.LeftButton,
+        Qt.KeyboardModifier.NoModifier,
+    )
+    move_ev = QMouseEvent(
+        QMouseEvent.Type.MouseMove,
+        QPointF(x1, 24.0),
+        QPointF(x1, 24.0),
+        Qt.MouseButton.NoButton,
+        Qt.MouseButton.LeftButton,
+        Qt.KeyboardModifier.NoModifier,
+    )
+    rel_ev = QMouseEvent(
+        QMouseEvent.Type.MouseButtonRelease,
+        QPointF(x1, 24.0),
+        QPointF(x1, 24.0),
+        Qt.MouseButton.LeftButton,
+        Qt.MouseButton.NoButton,
+        Qt.KeyboardModifier.NoModifier,
+    )
+    QApplication.sendEvent(win.roll, press_ev)
+    assert win.roll._drag_mode == "linebreak" and win.roll._drag_break_line == 2
+    QApplication.sendEvent(win.roll, move_ev)
+    QApplication.sendEvent(win.roll, rel_ev)
+    assert win.project.lines[2].break_beat == orig_break + 4
+    win.undo_stack.undo()
+    assert win.project.lines[2].break_beat == orig_break
+
+    # 4. Drag & Drop a .txt note file loads it; dropping an audio file triggers CreateFromLyricsDialog
+    win.project.modified = False
+    drop_txt = tmp_path / "dropped.txt"
+    drop_txt.write_text(
+        "#TITLE:Dropped Song\n#ARTIST:Dropper\n#MP3:dropped.wav\n#BPM:200\n#GAP:0\n: 0 4 0 Drop\nE\n",
+        encoding="utf-8",
+    )
+    mime_txt = QMimeData()
+    mime_txt.setUrls([QUrl.fromLocalFile(str(drop_txt))])
+    drag_ev = QDragEnterEvent(QPointF(100, 100).toPoint(), Qt.DropAction.CopyAction, mime_txt, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier)
+    win.dragEnterEvent(drag_ev)
+    assert drag_ev.isAccepted()
+    drop_ev = QDropEvent(QPointF(100, 100), Qt.DropAction.CopyAction, mime_txt, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier)
+    win.dropEvent(drop_ev)
+    assert win.project.file_path == str(drop_txt)
+    assert win.project.headers.get("#TITLE") == "Dropped Song"
+
+    drop_audio = tmp_path / "Artist - Track.mp3"
+    drop_audio.write_bytes(b"")
+    opened_audio = []
+    monkeypatch.setattr(win, "_open_lyrics_dialog", lambda _c=False, *, initial_audio="": opened_audio.append(initial_audio))
+    mime_aud = QMimeData()
+    mime_aud.setUrls([QUrl.fromLocalFile(str(drop_audio))])
+    drop_ev2 = QDropEvent(QPointF(100, 100), Qt.DropAction.CopyAction, mime_aud, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier)
+    win.dropEvent(drop_ev2)
+    assert opened_audio == [str(drop_audio)]
