@@ -390,7 +390,7 @@ class LyricsStripPanel(QFrame):
         if project.is_empty:
             self.preview_lbl.setText(
                 f"<span style='color:{COLORS['text_muted']};'>"
-                "Open an UltraStar .txt file or create one from lyrics to view &amp; edit syllables here."
+                "Open an UltraStar .txt file or create one from an audio file to view &amp; edit syllables here."
                 "</span>"
             )
         else:
@@ -671,8 +671,8 @@ class InspectorPanel(QTabWidget):
         timing_desc.setProperty("role", "muted")
         tv.addWidget(timing_desc)
 
-        self.btn_ai_from_lyrics = QPushButton("Create from Lyrics…")
-        self.btn_ai_from_lyrics.setToolTip("Align lyrics to audio (TimingPipeline) and save vocals.wav in song folder")
+        self.btn_ai_from_lyrics = QPushButton("Create from Audio File…")
+        self.btn_ai_from_lyrics.setToolTip("Align lyrics to an audio file (TimingPipeline) and save vocals.wav in song folder")
         self.btn_ai_from_lyrics.clicked.connect(self.create_from_lyrics_requested.emit)
         tv.addWidget(self.btn_ai_from_lyrics)
 
@@ -1096,7 +1096,7 @@ class InspectorPanel(QTabWidget):
             self.lbl_note_anchor.setText("–")
             self.lbl_ai_line.setText("Active line: –")
             self.lbl_audio_tracks.setText(
-                "No song loaded (open an UltraStar .txt file or use Create from Lyrics…)"
+                "No song loaded (open an UltraStar .txt file or use Create from Audio File…)"
                 if project.is_empty
                 else "No local audio file linked (#MP3 / #AUDIO)"
             )
@@ -1550,7 +1550,7 @@ class TransportBar(QFrame):
         voc_btn.setToolTip(
             "Play isolated vocals track"
             if has_vocals
-            else "No vocals track found (#VOCALS / vocals.wav) – enable vocal separation or run 'From Lyrics…'"
+            else "No vocals track found (#VOCALS / vocals.wav) – enable vocal separation or run 'Create from Audio File…'"
         )
 
     def set_midi_enabled(self, enabled: bool) -> None:

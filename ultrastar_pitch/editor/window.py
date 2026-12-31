@@ -208,7 +208,7 @@ class SongEditorWindow(QMainWindow):
         act_open.triggered.connect(self._open_file)
         m_file.addAction(act_open)
 
-        self.act_create_lyrics = QAction("Create from Lyrics…", self)
+        self.act_create_lyrics = QAction("Create from Audio File…", self)
         self.act_create_lyrics.triggered.connect(self._open_lyrics_dialog)
         m_file.addAction(self.act_create_lyrics)
 
@@ -644,7 +644,7 @@ class SongEditorWindow(QMainWindow):
             self.setWindowTitle(f"ultrastar_pitch {__version__} – Song Editor")
             self.song_title_lbl.setText("No song loaded")
             self.song_meta_lbl.setText(
-                "File → Open UltraStar File… (Ctrl+O)  •  File → Create from Lyrics…  •  or drag & drop a file"
+                "File → Open UltraStar File… (Ctrl+O)  •  File → Create from Audio File…  •  or drag & drop a file"
             )
         else:
             self.setWindowTitle(f"{self.project.title_display}{mod} – ultrastar_pitch {__version__}")
@@ -1236,7 +1236,7 @@ class SongEditorWindow(QMainWindow):
             ),
             "spectrum_vocals": (
                 "Log-frequency spectrogram of vocals (MIDI C2–C7, Magma, key W)",
-                "Vocal spectrum not available – no #VOCALS / vocals.wav found (enable vocal separation or run 'From Lyrics…')",
+                "Vocal spectrum not available – no #VOCALS / vocals.wav found (enable vocal separation or run 'Create from Audio File…')",
             ),
         }
 
@@ -1378,7 +1378,7 @@ class SongEditorWindow(QMainWindow):
         tips = {
             "show_rmvpe": (
                 "Show continuous RMVPE pitch contour behind notes",
-                "RMVPE pitch curve not available yet – run 'Detect Pitches' or 'From Lyrics…'",
+                "RMVPE pitch curve not available yet – run 'Detect Pitches' or 'Create from Audio File…'",
             ),
             "show_pitch_candidates": (
                 "Show clickable Top-3 pitch candidates on the Piano-Roll (key C, select with 1/2/3)",
@@ -1386,7 +1386,7 @@ class SongEditorWindow(QMainWindow):
             ),
             "show_onsets": (
                 "Show CueNet note onset markers",
-                "CueNet onsets not available yet – run 'From Lyrics…' or cached retiming",
+                "CueNet onsets not available yet – run 'Create from Audio File…' or cached retiming",
             ),
             "show_original_ghosts": (
                 "Show dashed ghosts for notes whose pitch or timing changed compared to original",
@@ -1423,9 +1423,9 @@ class SongEditorWindow(QMainWindow):
             # Refuse enabling an overlay that has no underlying analysis data yet
             self._sync_overlays()
             hints = {
-                "show_rmvpe": "RMVPE curve not available yet – run 'Detect Pitches' or 'From Lyrics…'",
+                "show_rmvpe": "RMVPE curve not available yet – run 'Detect Pitches' or 'Create from Audio File…'",
                 "show_pitch_candidates": "Top-3 candidates not available yet – run 'Detect Pitches'",
-                "show_onsets": "CueNet onsets not available yet – run 'From Lyrics…' or cached retiming",
+                "show_onsets": "CueNet onsets not available yet – run 'Create from Audio File…' or cached retiming",
                 "show_original_ghosts": "Original Diff not available yet – no pitches have changed",
             }
             self.transport.hide_job(hints.get(attr, "Overlay data not available yet"))
@@ -1787,7 +1787,7 @@ class SongEditorWindow(QMainWindow):
         else:
             sep = "On" if self.inspector.chk_sep_vocals.isChecked() else "Off"
         self.btn_ai_tab.setToolTip(
-            "Open the unified AI tab (Pitch Detection, Create from Lyrics, @Anchor Retime, Batch, Models & GPU)\n"
+            "Open the unified AI tab (Pitch Detection, Create from Audio File, @Anchor Retime, Batch, Models & GPU)\n"
             f"Current pitch options: Post-proc: {pp} • RMVPE timing: {tm} • Separate vocals: {sep}"
         )
 
@@ -1849,7 +1849,7 @@ class SongEditorWindow(QMainWindow):
                 self,
                 "Audio File Required",
                 "Pitch detection requires a local audio file (#MP3 / #AUDIO) next to the note file.\n\n"
-                "Open a local UltraStar .txt song (File → Open…) or create one from lyrics (From Lyrics…).",
+                "Open a local UltraStar .txt song (File → Open…) or create one via File → Create from Audio File….",
             )
             return
 
@@ -2104,7 +2104,7 @@ class SongEditorWindow(QMainWindow):
         n_unc = sum(1 for ln in proj.lines if ln.is_uncertain)
         unc_tag = f" • {n_unc} uncertain line(s)" if n_unc else ""
         self.transport.hide_job(
-            f"Created from lyrics: {len(proj.lines)} lines, {len(proj.notes)} notes{unc_tag} • Ctrl+S to save"
+            f"Created from audio file: {len(proj.lines)} lines, {len(proj.notes)} notes{unc_tag} • Ctrl+S to save"
         )
 
         if outcome.report_lines and (
@@ -2336,9 +2336,9 @@ class SongEditorWindow(QMainWindow):
 
         self._start_worker(
             work,
-            "Creating note file from lyrics…",
+            "Creating note file from audio file…",
             self._apply_timing_outcome,
-            "Create from Lyrics",
+            "Create from Audio File",
         )
 
     def _open_batch_dialog(self) -> None:

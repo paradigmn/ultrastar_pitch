@@ -1142,7 +1142,7 @@ class PianoRollWidget(QWidget):
             QRectF(card.left() + 18.0, card.top() + 46.0, card.width() - 36.0, 44.0),
             Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop | Qt.TextFlag.TextWordWrap,
             "Open an UltraStar .txt file (Ctrl+O), drag & drop a .txt or audio file here,\n"
-            "or create a timed song via File → Create from Lyrics…",
+            "or create a timed song via File → Create from Audio File…",
         )
 
         hint_font = QFont(self.font())

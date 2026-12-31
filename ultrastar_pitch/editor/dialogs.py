@@ -73,7 +73,7 @@ def parse_artist_title_from_audio(audio_path: str) -> Tuple[str, str]:
 
 
 class CreateFromLyricsDialog(QDialog):
-    """Real Qt workflow for automatic timing ('Create Note File from Lyrics')."""
+    """Real Qt workflow for automatic timing ('Create Note File from Audio File')."""
 
     def __init__(
         self,
@@ -83,7 +83,7 @@ class CreateFromLyricsDialog(QDialog):
         check_models: bool = True,
     ):
         super().__init__(parent)
-        self.setWindowTitle("Create Note File from Lyrics")
+        self.setWindowTitle("Create Note File from Audio File")
         self.resize(700, 560)
         self._check_models = check_models
         self._suggested_lang: Optional[str] = None
@@ -330,7 +330,7 @@ class MissingModelsPromptDialog(QDialog):
                 "Higher-accuracy pitch detection (RMVPE + Pitchnet ensemble)",
                 "Continuous RMVPE pitch contour overlay in the Piano Roll",
                 "Global timing offset check (RMVPE timing offset check)",
-                "Required for Create from Lyrics… (automatic timing)",
+                "Required for Create from Audio File… (automatic timing)",
             ),
         ),
         "vocals": (
@@ -338,13 +338,13 @@ class MissingModelsPromptDialog(QDialog):
             (
                 "Isolate & save vocals.wav during single-song and batch pitch detection",
                 "Vocals-only playback and Vocal Spectrum background",
-                "Required for Create from Lyrics… (automatic timing)",
+                "Required for Create from Audio File… (automatic timing)",
             ),
         ),
         "lyrics": (
             "Lyrics Alignment CTC Model (ctc_lyrics_2026_12_14.onnx + .json)",
             (
-                "Create from Lyrics… — automatic note timing from audio + lyrics (12 languages)",
+                "Create from Audio File… — automatic note timing from audio + lyrics (12 languages)",
                 "Fast cached @Anchor retiming (Retime with Anchor)",
             ),
         ),
