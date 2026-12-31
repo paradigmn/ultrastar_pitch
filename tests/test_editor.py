@@ -1867,3 +1867,64 @@ def test_song_tab_cover_and_background_media_and_drc_clear(qapp, tmp_path):
     finally:
         win.project.modified = False
         win.close()
+
+
+def test_double_click_moves_playhead_and_lines_tab_follows_playback(qapp):
+    """Double-clicking empty canvas moves the red playhead line, and the Lines tab follows audio playback."""
+    from PySide6.QtCore import QPointF, Qt
+    from PySide6.QtGui import QMouseEvent
+    from PySide6.QtWidgets import QApplication
+
+    from ultrastar_pitch.editor.models import Note, SongLine, SongProject
+    from ultrastar_pitch.editor.window import SongEditorWindow
+
+    proj = SongProject(
+        headers={"#TITLE": "Follow", "#ARTIST": "Tester", "#BPM": "200", "#GAP": "0"},
+        bpm=200.0,
+        gap_ms=0.0,
+        notes=[
+            Note(id=1, kind=":", start=0, duration=6, pitch=0, text="One", line_index=0),
+            Note(id=2, kind=":", start=20, duration=6, pitch=2, text="Two", line_index=1),
+            Note(id=3, kind=":", start=40, duration=6, pitch=4, text="Three", line_index=2),
+        ],
+        lines=[
+            SongLine(index=0, break_beat=None),
+            SongLine(index=1, break_beat=14),
+            SongLine(index=2, break_beat=34),
+        ],
+    )
+    win = SongEditorWindow(proj)
+    try:
+        win.show()
+        qapp.processEvents()
+        win.roll.view_start_beat = -2.0
+        win.roll.px_per_beat = 14.0
+
+        # 1. Double-click empty canvas at beat 22 (well above note pitch 2 -> empty space) moves red playhead & syncs Line 2
+        target_x = win.roll.beat_to_x(22.0)
+        empty_y = win.roll.pitch_to_y(12) + win.roll.px_per_semi * 0.5
+        ev = QMouseEvent(
+            QMouseEvent.Type.MouseButtonDblClick,
+            QPointF(target_x, empty_y),
+            QPointF(target_x, empty_y),
+            Qt.MouseButton.LeftButton,
+            Qt.MouseButton.LeftButton,
+            Qt.KeyboardModifier.NoModifier,
+        )
+        QApplication.sendEvent(win.roll, ev)
+        assert win.roll.playhead_ms == pytest.approx(proj.beat_to_ms(22.0), abs=5.0)
+        assert win.line_panel.list_widget.currentItem().data(Qt.ItemDataRole.UserRole) == 1
+        assert win.roll.active_line_index == 1
+
+        # 2. During playback, Lines tab & bottom lyrics strip automatically follow playback progress across lines
+        win._playing = True
+        for beat, expected_line in ((2.0, 0), (16.0, 1), (22.0, 1), (36.0, 2), (42.0, 2)):
+            win._update_clock(proj.beat_to_ms(beat))
+            cur_item = win.line_panel.list_widget.currentItem()
+            assert cur_item is not None
+            assert cur_item.data(Qt.ItemDataRole.UserRole) == expected_line
+            assert win.roll.active_line_index == expected_line
+        win._playing = False
+        win._update_clock(proj.beat_to_ms(42.0))
+    finally:
+        win.close()

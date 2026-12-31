@@ -140,6 +140,7 @@ class SongEditorWindow(QMainWindow):
         self._playback_midi_active = False
         self._metronome_enabled = False
         self._last_play_beat: Optional[int] = None
+        self._last_play_line: Optional[int] = None
         self._play_timer = QTimer(self)
         self._play_timer.setInterval(16)
         self._play_timer.timeout.connect(self._on_play_tick)
@@ -563,7 +564,7 @@ class SongEditorWindow(QMainWindow):
         self.roll.selection_changed.connect(self._on_selection_changed)
         self.roll.line_activated.connect(self._on_line_activated)
         self.roll.playhead_changed.connect(self._update_clock)
-        self.roll.playhead_scrubbed.connect(self.audio.seek)
+        self.roll.playhead_scrubbed.connect(self._on_playhead_scrubbed)
         self.roll.pitch_clicked.connect(self.audio.preview_pitch)
         self.roll.viewport_changed.connect(
             lambda: self.transport.set_zoom_values(self.roll.px_per_beat, self.roll.px_per_semi)
@@ -733,10 +734,53 @@ class SongEditorWindow(QMainWindow):
             scroll_lyrics=not self._syncing_from_lyrics,
         )
 
+    def _line_index_for_beat(self, beat: float) -> Optional[int]:
+        """Return the song line index covering `beat` (matching active_voice if filtered)."""
+        if not self.project.lines:
+            return None
+        active_voice = self.project.active_voice
+        for n in self.project.notes:
+            if active_voice is not None and n.voice != active_voice:
+                continue
+            if n.start <= beat < n.end:
+                return n.line_index
+        chosen: Optional[int] = None
+        first_visible: Optional[int] = None
+        for ln in self.project.lines:
+            if active_voice is not None and ln.voice != active_voice:
+                continue
+            if first_visible is None:
+                first_visible = ln.index
+            b0, _ = self.project.line_beat_range(ln.index)
+            boundary = float(ln.break_beat) if ln.break_beat is not None else float(b0)
+            if boundary <= beat:
+                chosen = ln.index
+        return chosen if chosen is not None else first_visible
+
+    def _sync_line_for_beat(self, beat: float, *, update_strip: bool = True) -> None:
+        li = self._line_index_for_beat(beat)
+        if li is None:
+            return
+        self._last_play_line = li
+        self.line_panel.set_active_line(li, scroll_to=True)
+        if update_strip and self.roll.active_line_index != li:
+            self.roll.active_line_index = li
+            self.lyrics_strip.refresh(
+                self.project, li, self.roll.selected_note_id, self.roll.ordered_selected_note_ids()
+            )
+
+    def _on_playhead_scrubbed(self, ms: float) -> None:
+        """Seek audio and sync the Lines tab when the user moves the red playhead (ruler or double-click)."""
+        self.audio.seek(ms)
+        if self._playing and self._play_stop_ms is not None and ms >= self._play_stop_ms:
+            self._play_stop_ms = None
+        self._sync_line_for_beat(self.project.ms_to_beat(ms), update_strip=True)
+
     def _update_clock(self, ms: float) -> None:
         beat = self.project.ms_to_beat(ms)
         self.transport.set_clock(ms, self.project.total_ms, beat)
         if not self._playing:
+            self._last_play_line = None
             self.inspector.set_playhead_note(None)
             self.roll.set_playing_midi_pitch(None)
             return
@@ -749,6 +793,18 @@ class SongEditorWindow(QMainWindow):
         self.roll.set_playing_midi_pitch(
             active_note.pitch if (self._playback_midi_active and active_note is not None) else None
         )
+        play_line = active_note.line_index if active_note is not None else self._line_index_for_beat(beat)
+        if play_line is not None and play_line != self._last_play_line:
+            self._last_play_line = play_line
+            self.line_panel.set_active_line(play_line, scroll_to=True)
+            if self.roll.active_line_index != play_line:
+                self.roll.active_line_index = play_line
+                self.lyrics_strip.refresh(
+                    self.project,
+                    play_line,
+                    self.roll.selected_note_id,
+                    self.roll.ordered_selected_note_ids(),
+                )
         if self._metronome_enabled:
             step = musical_beat_step(self.project.ms_per_beat, self.project.version_major)
             cur_click = int(math.floor(beat / step))

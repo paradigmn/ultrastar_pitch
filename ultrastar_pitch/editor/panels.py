@@ -132,13 +132,15 @@ class LineListPanel(QWidget):
         self._issues = issues
         self._rebuild_list(select_line=active_line)
 
-    def set_active_line(self, line_index: int) -> None:
+    def set_active_line(self, line_index: int, *, scroll_to: bool = False) -> None:
         self._updating = True
         try:
             for row in range(self.list_widget.count()):
                 item = self.list_widget.item(row)
                 if item.data(Qt.ItemDataRole.UserRole) == line_index:
                     self.list_widget.setCurrentRow(row)
+                    if scroll_to:
+                        self.list_widget.scrollToItem(item)
                     break
         finally:
             self._updating = False

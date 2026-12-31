@@ -1143,6 +1143,7 @@ class ShortcutsDialog(QDialog):
             ("Insert / Delete", "Insert a new note / Delete selected note(s)"),
             ("Drag L2/L3 in Ruler", "Move line break (-) marker horizontally"),
             ("Double-click note", "Split note at cursor position (Alt+Double-click or F2: edit text)"),
+            ("Double-click empty canvas", "Move red playhead line to clicked position"),
             ("G / F / R", "Toggle Golden (*) / Freestyle (F) / Rap (R)"),
             ("S / M", "Split note in half / Merge with next note"),
             ("1 / 2 / 3", "Apply Top-1 / Top-2 / Top-3 pitch candidate"),

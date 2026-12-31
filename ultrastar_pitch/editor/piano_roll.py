@@ -2113,6 +2113,17 @@ class PianoRollWidget(QWidget):
             raw_beat = int(round(self.x_to_beat(pos.x())))
             split_beat = max(note.start + 1, min(note.end - 1, raw_beat))
             self.note_split_requested.emit(note.id, split_beat)
+            return
+
+        # Double-clicking empty canvas (or ruler) repositions the red playhead line
+        if pos.x() >= self.KEY_WIDTH and not self.project.is_empty:
+            self._drag_mode = None
+            self._drag_note_id = None
+            self._drag_origin_state = None
+            self._drag_hud_text = ""
+            self._scrub_to_x(pos.x())
+            beat = int(round(self.project.ms_to_beat(self.playhead_ms)))
+            self.status_hint.emit(f"Playhead set to {format_time(self.playhead_ms)} (Beat {beat})")
 
     def edit_selected_note_text(self) -> None:
         """Open the inline syllable editor on the currently selected note (F2 shortcut)."""
