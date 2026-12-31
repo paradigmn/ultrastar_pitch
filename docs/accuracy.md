@@ -89,12 +89,16 @@ threshold (`-0.68 [-1.26, -0.16]` on `hyph word_rel_p50`, `-0.29 [-0.77, +0.16]`
 
 ### The list of uncertain lines
 
-Evaluating `line_confidence` after `close_line_gaps` with refitted weights (`next`, `RISK_LIMIT = 0.33`) improves both
-recall and precision at nearly the same alert rate:
+Evaluating `line_confidence` after `close_line_gaps` drives most of the improvement in recall and precision; refitting the
+weights on the repaired line times (`next`, `RISK_LIMIT = 0.33`) mainly tightens the operating point to a slightly shorter
+list with higher file-text precision at nearly unchanged AUC:
 
 * On the 249 validation songs (SC-Former + Reranker V2): `3.5 %` of lines listed hold **`70.5 %`** of the gross words
-  (`68.0 %` before), **`64.1 %`** precision (`58.3 %`), AUC `0.9724 -> 0.9802`. With lyrics from the web (188 songs):
-  `4.3 %` listed, **`66.1 %`** gross words held (`61.7 %`), **`53.2 %`** precision (`45.4 %`), AUC `0.9315 -> 0.9546`.
+  (`68.0 %` before; `72.0 %` post-repair before refit), **`64.1 %`** precision (`58.3 %`), AUC `0.9724 -> 0.9802`. With
+  lyrics from the web (188 songs): `4.3 %` listed, **`66.1 %`** gross words held (`61.7 %`; `69.3 %` before refit),
+  **`53.2 %`** precision (`45.4 %`), AUC `0.9315 -> 0.9546`.
 * On the 288 independent holdout songs: `3.5 %` of lines listed (`3.4 %` in 2.3.0) hold **`50.9 %`** of the gross words
-  (`47.4 %` in 2.3.0), **`58.9 %`** precision (`54.3 %`), AUC `0.9144 -> 0.9217`, and one round of simulated corrections
-  reduces gross errors by **`34 %`** (`1.45 -> 0.96 %`, vs. `-30 %` in 2.3.0).
+  (`47.4 %` in 2.3.0; `53 %` in 2.2.0 with HTDemucs), **`58.9 %`** precision (`54.3 %`), AUC `0.9144 -> 0.9217`. This
+  still falls short of the **60 % recall target**, with wide uncertainty because a few songs hold a large share of all
+  misplaced words. Under an upper-bound simulation (error-free placement of the first misplaced word in each wrong listed
+  line), one correction round lowers gross errors by **`34 %`** (`1.45 -> 0.96 %`, vs. `-30 %` in 2.3.0).

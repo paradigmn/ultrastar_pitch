@@ -12,11 +12,14 @@ line starts somewhere else (at least 0.5 s and at least 3 s away), how clearly i
 hears singing there, whether it is sung as fast as its repeats, and the pauses before and inside the line. A logistic
 regression turns them into the risk.
 
-Its weights come from 2,000 training songs (networks that did not hear these songs), 600 of them with two lines of another
-song in the lyrics. RISK_LIMIT lists 5 % of the lines of the other 1,400. On the 249 validation songs these are 3.4 % of the
-lines (two per song): they hold 65 % of all words that are more than half a second off, and 59 % of them really have such
-a word. With lyrics from the web (188 songs) 5.0 %, 46 % and 39 %. Lines that nobody sings, with exact lyrics: 96 % listed.
-Often wrong (3 of 10) without being listed: a line with a pause of a second or more inside.
+Its weights come from 2,000 HTDemucs out-of-fold training songs (networks that did not hear these songs), 600 of them with
+two lines of another song planted in the lyrics, fitted on post-close_line_gaps line times. RISK_LIMIT (0.33) lists 5 % of
+the lines of the other 1,400 normal training songs. With SC-Former and Reranker V2 on the 249 validation songs, 3.5 % of the
+lines are listed: they hold 70.5 % of all words that are more than half a second off, and 64.1 % of them contain such a
+word (web lyrics, 188 songs: 4.3 % listed, 66.1 % held, 53.2 % precision; planted foreign lines, exact lyrics: 93.6 %
+listed). On the 288 independent holdout songs, 3.5 % of the lines are listed and hold 50.9 % of the misplaced words (58.9 %
+precision), which remains short of the 60 % recall target. Often wrong without being listed: a line with a pause of a second
+or more inside.
 """
 
 from typing import Dict, List, Sequence, Tuple
