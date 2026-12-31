@@ -21,7 +21,8 @@ A chunk has a fixed length (8 s or 7.8 s, 44.1 kHz, stereo), longer songs are pr
 are blended with a triangular window (same scheme as demucs.apply.apply_model with shifts=0). The default overlap
 0.02 (a crossfade of 0.16 s) needs about a quarter less time than the 0.25 of demucs and of ultrastar_pitch 2.0.0;
 measured with HTDemucs on 249 songs, the timing and pitch results stay within the noise of the 0.25 setting, and
-SC-Former was measured with 0.02 only (dev/README.md).
+SC-Former was also evaluated at 0.25 and 0.50 overlap on 249 validation songs (plus 188 web-lyrics songs) with no
+downstream gain (0.02 kept; dev/README.md).
 Only numpy and onnxruntime are needed, torch isn't.
 """
 
@@ -314,7 +315,8 @@ class VocalSeparator:
             try:
                 scale = 1.0
                 if self._mask:
-                    # prevent SC-Former collapse on quiet chunks (<= -36 dBFS); linear rescaling preserves 0 dB chunks
+                    # guard against SC-Former collapse on very quiet chunks (synthetic signal collapsed between -38.4
+                    # and -44.4 dBFS); linear rescaling to RMS 0.03 (-30.5 dBFS) leaves louder chunks untouched
                     rms = float(np.sqrt(np.mean(chunk ** 2)))
                     if 1e-6 < rms < 0.03:
                         scale = 0.03 / rms
