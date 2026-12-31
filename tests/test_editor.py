@@ -1618,3 +1618,55 @@ def test_empty_startup_workspace_and_load_demo_from_file_menu(qapp):
         assert win._overlay_buttons["show_rmvpe"].isChecked()
     finally:
         win.close()
+
+
+def test_pipeline_worker_low_priority_and_job_releases_models(qapp, tmp_path):
+    """Background PipelineWorker defaults to LowPriority and pitch detection releases ONNX models after running."""
+    import inspect
+    from PySide6.QtCore import QThread
+
+    from ultrastar_pitch.editor.workers import PipelineWorker, run_pitch_detection_job
+    from ultrastar_pitch.editor.models import Note, SongLine, SongProject
+
+    sig = inspect.signature(PipelineWorker.start)
+    assert sig.parameters["priority"].default == QThread.Priority.LowPriority
+
+    released = []
+
+    class _FakePipe:
+        correct_timing = True
+        fixes = ()
+        last_note_probs = None
+        last_free_probs = None
+        last_rmvpe_midi = None
+        last_models = "pitchnet"
+        last_sources = "mix"
+        last_timing_offset_s = 0.0
+        last_timing = None
+
+        class _Parser:
+            singable = [{"pitch_out": 2}]
+            unpitched = []
+
+            @staticmethod
+            def find_vocals_file():
+                return None
+
+        project_parser = _Parser()
+
+        def transform(self, *_a, **_kw):
+            pass
+
+        def release_models(self):
+            released.append(True)
+
+    proj = SongProject(
+        file_path=str(tmp_path / "song.txt"),
+        headers={"#TITLE": "T", "#ARTIST": "A", "#MP3": "a.wav"},
+        bpm=200.0,
+        gap_ms=0.0,
+        notes=[Note(id=1, kind=":", start=0, duration=4, pitch=0, text="Hi", line_index=0)],
+        lines=[SongLine(index=0)],
+    )
+    run_pitch_detection_job(proj, detection_pipeline=_FakePipe())
+    assert released == [True]

@@ -352,6 +352,11 @@ class SpectrumCache:
             self._spec_cache.pop((source, short_w), None)
             self._qimg_cache.pop((source, short_w), None)
 
+    def clear_images(self) -> None:
+        """Drop cached spectrogram arrays and QImages to free RAM before heavy AI jobs."""
+        self._spec_cache.clear()
+        self._qimg_cache.clear()
+
     def _get_pcm(self, source: str) -> Optional[np.ndarray]:
         if source in self._pcm_cache:
             return self._pcm_cache[source]

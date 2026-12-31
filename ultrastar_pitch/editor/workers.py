@@ -31,6 +31,7 @@ from ..cuenet import COMBO_MODEL_NAME, KINDS_MODEL_NAME
 from ..detection_pipeline import DetectionPipeline
 from ..line_confidence import RISK_LIMIT
 from ..note_timing import render_note_file
+from ..onnx_providers import release_memory
 from ..pitch_classifier import PitchClassifier
 from ..progress import Cancelled, Progress
 from ..project_parser import VOCALS_FILE_NAME, ProjectParser, set_output_mode
@@ -80,6 +81,10 @@ class PipelineWorker(QThread):
     def cancel(self) -> None:
         """Request cooperative cancellation at the next pipeline checkpoint (thread-safe)."""
         self._progress.cancel()
+
+    def start(self, priority: QThread.Priority = QThread.Priority.LowPriority) -> None:  # type: ignore[override]
+        """Start background AI inference at LowPriority so the Qt UI & OS desktop stay responsive."""
+        super().start(priority)
 
     @property
     def is_cancelled(self) -> bool:
@@ -618,6 +623,7 @@ def run_pitch_detection_job(
     finally:
         pipe.correct_timing = old_correct_timing
         pipe.fixes = old_fixes
+        pipe.release_models()
         if tmp_path is not None and os.path.exists(tmp_path):
             try:
                 os.remove(tmp_path)
@@ -818,6 +824,7 @@ def _build_timed_project_with_pitches(
             return project, pipe.last_models, pipe.last_sources
     finally:
         pipe.fixes = old_fixes
+        pipe.release_models()
 
 
 def run_timing_from_lyrics_job(
@@ -839,8 +846,11 @@ def run_timing_from_lyrics_job(
     if detection_pipeline is not None:
         detection_pipeline.release_models()
     tp = timing_pipeline or TimingPipeline(exact_lyrics=exact_lyrics, cache=use_cache)
-    result, mix_i16, analysis = tp.analyse(audio_path, lyrics_text, language, progress=progress)
-    tp._models.clear()
+    try:
+        result, mix_i16, analysis = tp.analyse(audio_path, lyrics_text, language, progress=progress)
+    finally:
+        tp._models.clear()
+        release_memory()
 
     hdrs = header_lines(artist, title, language, os.path.basename(audio_path))
     project, models_used, sources_used = _build_timed_project_with_pitches(
@@ -900,10 +910,13 @@ def run_cached_retime_job(
     if detection_pipeline is not None:
         detection_pipeline.release_models()
     tp = timing_pipeline or TimingPipeline(exact_lyrics=True, cache=True)
-    result, mix_i16, analysis = tp.analyse(
-        audio_path, anchored_lyrics, lang, mode="hyph", progress=progress
-    )
-    tp._models.clear()
+    try:
+        result, mix_i16, analysis = tp.analyse(
+            audio_path, anchored_lyrics, lang, mode="hyph", progress=progress
+        )
+    finally:
+        tp._models.clear()
+        release_memory()
 
     artist = project_snapshot.headers.get("#ARTIST", "").strip() or "Unknown"
     title = project_snapshot.headers.get("#TITLE", "").strip() or "Untitled"

@@ -39,6 +39,7 @@ from PySide6.QtWidgets import (
 
 from .. import model_download
 from .. import rmvpe as rmvpe_mod
+from ..onnx_providers import release_memory
 from ..timing_pipeline import TimingPipeline
 from ..version import __version__
 from ..vocal_separator import default_model_path as default_vocal_path
@@ -57,6 +58,7 @@ from .dialogs import (
 )
 from .lyrics_panel import YassLyricsEdit
 from .models import (
+    AnalysisData,
     Note,
     SongLine,
     SongProject,
@@ -1835,6 +1837,30 @@ class SongEditorWindow(QMainWindow):
             self._worker.cancel()
             self.transport.show_job("Stopping…", self.transport.job_bar.value())
 
+    def _lightweight_project_snapshot(self) -> SongProject:
+        """Clone editable song data for worker threads without duplicating large waveform/RMVPE arrays."""
+        p = self.project
+        return SongProject(
+            file_path=p.file_path,
+            headers=dict(p.headers),
+            header_order=list(p.header_order),
+            bpm=p.bpm,
+            gap_ms=p.gap_ms,
+            version=p.version,
+            encoding=p.encoding,
+            notes=copy.deepcopy(p.notes),
+            lines=copy.deepcopy(p.lines),
+            voices=list(p.voices),
+            active_voice=p.active_voice,
+            has_end_marker=p.has_end_marker,
+            trailing_lines_after_end=list(p.trailing_lines_after_end),
+            analysis=AnalysisData(
+                audio_mix_path=p.analysis.audio_mix_path,
+                audio_vocals_path=p.analysis.audio_vocals_path,
+            ),
+            modified=p.modified,
+        )
+
     def _run_pitch_detection(self) -> None:
         if self._is_pipeline_running():
             return
@@ -1853,7 +1879,7 @@ class SongEditorWindow(QMainWindow):
             )
             return
 
-        snapshot = copy.deepcopy(self.project)
+        snapshot = self._lightweight_project_snapshot()
         postproc = self.inspector.chk_postproc.isChecked()
         correct_timing = self.inspector.chk_rmvpe_timing.isEnabled() and self.inspector.chk_rmvpe_timing.isChecked()
         separate_vocals = self.inspector.chk_sep_vocals.isEnabled() and self.inspector.chk_sep_vocals.isChecked()
@@ -1985,7 +2011,8 @@ class SongEditorWindow(QMainWindow):
                 )
                 return
 
-        snapshot = copy.deepcopy(self.project)
+        snapshot = self._lightweight_project_snapshot()
+        self.roll._spectrum_cache.clear_images()
         postproc = self.inspector.chk_postproc.isChecked()
         existing_pipe = self.detection_pipeline
         tp_factory = self._timing_pipeline_factory
@@ -2304,6 +2331,11 @@ class SongEditorWindow(QMainWindow):
         if not self._confirm_unsaved_changes():
             return
         params = dlg.get_params()
+        self.roll._spectrum_cache.clear_images()
+        if self.detection_pipeline is not None:
+            self.detection_pipeline.release_models()
+        else:
+            release_memory()
         postproc = self.inspector.chk_postproc.isChecked()
         existing_pipe = self.detection_pipeline
         tp_factory = self._timing_pipeline_factory
