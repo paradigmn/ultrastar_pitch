@@ -1986,3 +1986,69 @@ def test_speed_slider_magnetic_snaps_free_values_and_reset(qapp):
         assert sl.rate() == pytest.approx(1.0)
     finally:
         win.close()
+
+
+def test_lyrics_strip_chip_double_click_edits_text_inline_and_undo(qapp):
+    """Double-clicking a syllable chip in the bottom strip opens an inline QLineEdit, commits with Undo, and Esc cancels."""
+    from PySide6.QtCore import QPointF, Qt
+    from PySide6.QtGui import QKeyEvent, QMouseEvent
+    from PySide6.QtWidgets import QApplication
+
+    from ultrastar_pitch.editor.models import Note, SongLine, SongProject
+    from ultrastar_pitch.editor.window import SongEditorWindow
+
+    proj = SongProject(
+        headers={"#TITLE": "ChipEdit", "#ARTIST": "Tester", "#BPM": "200", "#GAP": "0"},
+        bpm=200.0,
+        gap_ms=0.0,
+        notes=[
+            Note(id=1, kind=":", start=0, duration=4, pitch=0, text="Hel", line_index=0),
+            Note(id=2, kind=":", start=4, duration=4, pitch=2, text="lo", line_index=0),
+        ],
+        lines=[SongLine(index=0)],
+    )
+    win = SongEditorWindow(proj)
+    try:
+        win.show()
+        qapp.processEvents()
+
+        # Clicking unselected chip #2 keeps the chip widget alive so double-click works seamlessly
+        chip2 = win.lyrics_strip._chip_buttons[2]
+        chip2.click()
+        assert win.lyrics_strip._chip_buttons[2] is chip2
+
+        dbl = QMouseEvent(
+            QMouseEvent.Type.MouseButtonDblClick,
+            QPointF(10.0, 10.0),
+            QPointF(10.0, 10.0),
+            Qt.MouseButton.LeftButton,
+            Qt.MouseButton.LeftButton,
+            Qt.KeyboardModifier.NoModifier,
+        )
+        QApplication.sendEvent(chip2, dbl)
+        ed = win.lyrics_strip._inline_edit
+        assert ed is not None and ed.isVisible()
+        assert ed.text() == "lo"
+
+        # Edit text & press Enter -> commits undoably and updates chip + preview
+        ed.setText(" world")
+        ed.editingFinished.emit()
+        assert win.project.note_by_id(2).text == " world"
+        assert "world" in win.lyrics_strip._chip_buttons[2].text()
+
+        # Undo restores original syllable text
+        win.undo_stack.undo()
+        assert win.project.note_by_id(2).text == "lo"
+
+        # Escape cancels inline edit without modifying the note
+        QApplication.sendEvent(win.lyrics_strip._chip_buttons[1], dbl)
+        ed2 = win.lyrics_strip._inline_edit
+        assert ed2 is not None
+        ed2.setText("ABORTED")
+        esc = QKeyEvent(QKeyEvent.Type.KeyPress, Qt.Key.Key_Escape, Qt.KeyboardModifier.NoModifier)
+        QApplication.sendEvent(ed2, esc)
+        assert win.lyrics_strip._inline_edit is None
+        assert win.project.note_by_id(1).text == "Hel"
+    finally:
+        win.project.modified = False
+        win.close()

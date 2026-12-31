@@ -582,6 +582,7 @@ class SongEditorWindow(QMainWindow):
 
         # Bottom Lyrics Strip
         self.lyrics_strip.note_clicked.connect(lambda nid: self.roll.select_note(nid, ensure_visible=True))
+        self.lyrics_strip.note_text_edited.connect(self._commit_note_text_edit)
         self.lyrics_strip.insert_requested.connect(self._insert_note)
         self.lyrics_strip.delete_requested.connect(self._delete_selected_notes)
         self.lyrics_strip.split_requested.connect(self._split_selected_note)
@@ -828,6 +829,15 @@ class SongEditorWindow(QMainWindow):
             description=description,
         )
         self.undo_stack.push(cmd)
+
+    def _commit_note_text_edit(self, note_id: int, new_text: str) -> None:
+        note = self.project.note_by_id(note_id)
+        if note is None or new_text == note.text:
+            return
+        old_state = (note.start, note.duration, note.pitch, note.kind, note.text)
+        new_state = (note.start, note.duration, note.pitch, note.kind, new_text)
+        self._commit_note_edit(note.id, old_state, new_state, "Edit syllable text")
+        self.transport.hide_job(f"Updated syllable text: '{new_text}' (Ctrl+Z to undo)")
 
     def _commit_notes_batch_edit(
         self, old_notes: List[Note], new_notes: List[Note], description: str

@@ -233,10 +233,31 @@ class LineListPanel(QWidget):
 # Center Bottom: Lyrics & Syllables Strip
 # --------------------------------------------------------------------------- #
 
+class _SyllableChip(QPushButton):
+    """Clickable syllable chip that supports single-click select and double-click inline text editing."""
+
+    double_clicked = Signal(int)
+
+    def __init__(self, note_id: int, text: str, parent: Optional[QWidget] = None):
+        super().__init__(text, parent)
+        self.note_id = note_id
+        self.setProperty("role", "chip")
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setToolTip("Click to select • Double-click to edit syllable text")
+
+    def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.double_clicked.emit(self.note_id)
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)
+
+
 class LyricsStripPanel(QFrame):
     """Yass-style interactive syllable strip for the currently active line."""
 
     note_clicked = Signal(int)
+    note_text_edited = Signal(int, str)  # (note_id, new_text)
     insert_requested = Signal()
     delete_requested = Signal()
     split_requested = Signal()
@@ -249,6 +270,12 @@ class LyricsStripPanel(QFrame):
         self.setProperty("role", "panel")
         self.setMinimumHeight(112)
         self.setMaximumHeight(148)
+        self._project: Optional[SongProject] = None
+        self._chip_note_ids: List[int] = []
+        self._chip_buttons: Dict[int, _SyllableChip] = {}
+        self._inline_edit: Optional[QLineEdit] = None
+        self._inline_note_id: Optional[int] = None
+        self._inline_canceled: bool = False
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(10, 7, 10, 7)
@@ -322,6 +349,7 @@ class LyricsStripPanel(QFrame):
         selected_note_id: Optional[int],
         selected_note_ids: Optional[Sequence[int]] = None,
     ) -> None:
+        self._project = project
         sel_set: Set[int] = (
             set(selected_note_ids)
             if selected_note_ids is not None
@@ -356,22 +384,36 @@ class LyricsStripPanel(QFrame):
         else:
             self.line_badge.setVisible(False)
 
-        # Clear previous chips
-        while self._chips_layout.count():
-            item = self._chips_layout.takeAt(0)
-            if item.widget() is not None:
-                item.widget().deleteLater()
+        note_ids = [n.id for n in notes]
+        if note_ids != self._chip_note_ids:
+            self._close_inline_editor(commit=False)
+            while self._chips_layout.count():
+                item = self._chips_layout.takeAt(0)
+                if item.widget() is not None:
+                    item.widget().deleteLater()
+            self._chip_buttons.clear()
+            self._chip_note_ids = list(note_ids)
+            for n in notes:
+                chip = _SyllableChip(n.id, "", self._chips_host)
+                chip.clicked.connect(lambda checked=False, nid=n.id: self.note_clicked.emit(nid))
+                chip.double_clicked.connect(self._start_inline_edit)
+                self._chips_layout.addWidget(chip)
+                self._chip_buttons[n.id] = chip
+            self._chips_layout.addStretch(1)
 
         html_parts: List[str] = []
         for n in notes:
             txt = n.text if n.text else "·"
             type_tag = "  ★" if n.kind == "*" else (f"  [{n.kind}]" if n.kind in ("F", "R", "G") else "")
-            chip = QPushButton(f"{txt.strip() or '·'}  ({pitch_to_name(n.pitch)}){type_tag}")
-            chip.setProperty("role", "chip")
+            chip = self._chip_buttons.get(n.id)
             is_sel = n.id in sel_set
-            chip.setProperty("selected", "true" if is_sel else "false")
-            chip.clicked.connect(lambda checked=False, nid=n.id: self.note_clicked.emit(nid))
-            self._chips_layout.addWidget(chip)
+            if chip is not None:
+                chip.setText(f"{txt.strip() or '·'}  ({pitch_to_name(n.pitch)}){type_tag}")
+                sel_flag = "true" if is_sel else "false"
+                if chip.property("selected") != sel_flag:
+                    chip.setProperty("selected", sel_flag)
+                    chip.style().unpolish(chip)
+                    chip.style().polish(chip)
 
             esc = (
                 txt.replace("&", "&amp;")
@@ -386,7 +428,6 @@ class LyricsStripPanel(QFrame):
             else:
                 html_parts.append(esc)
 
-        self._chips_layout.addStretch(1)
         if project.is_empty:
             self.preview_lbl.setText(
                 f"<span style='color:{COLORS['text_muted']};'>"
@@ -404,6 +445,55 @@ class LyricsStripPanel(QFrame):
         self.btn_split.setEnabled(has_sel)
         self.btn_merge.setEnabled(has_sel)
         self.btn_rmvpe.setEnabled(has_sel)
+
+    def _start_inline_edit(self, note_id: int) -> None:
+        if self._project is None:
+            return
+        note = self._project.note_by_id(note_id)
+        chip = self._chip_buttons.get(note_id)
+        if note is None or chip is None:
+            return
+        self._close_inline_editor(commit=False)
+        self._inline_note_id = note_id
+        self._inline_canceled = False
+
+        ed = QLineEdit(note.text, self._chips_host)
+        ed.setToolTip("Edit syllable text (leading space starts a new word) • Enter to save, Esc to cancel")
+        ed.setStyleSheet(
+            f"background-color: {COLORS['bg_base']}; color: #ffffff; "
+            f"border: 1.5px solid {COLORS['accent']}; border-radius: 4px; padding: 2px 6px; font-size: 12px;"
+        )
+        geo = chip.geometry()
+        ed.setGeometry(geo.x(), geo.y(), max(90, geo.width() + 12), max(26, geo.height()))
+        ed.selectAll()
+        ed.installEventFilter(self)
+        ed.editingFinished.connect(lambda: self._close_inline_editor(commit=not self._inline_canceled))
+        self._inline_edit = ed
+        ed.show()
+        ed.raise_()
+        ed.setFocus()
+
+    def _close_inline_editor(self, *, commit: bool) -> None:
+        ed = self._inline_edit
+        nid = self._inline_note_id
+        if ed is None:
+            return
+        self._inline_edit = None
+        self._inline_note_id = None
+        new_text = ed.text()
+        ed.removeEventFilter(self)
+        ed.hide()
+        ed.deleteLater()
+        if commit and nid is not None:
+            self.note_text_edited.emit(nid, new_text)
+
+    def eventFilter(self, obj, event) -> bool:  # noqa: N802
+        if obj is self._inline_edit and event.type() == event.Type.KeyPress:
+            if event.key() == Qt.Key.Key_Escape:
+                self._inline_canceled = True
+                self._close_inline_editor(commit=False)
+                return True
+        return super().eventFilter(obj, event)
 
 
 # --------------------------------------------------------------------------- #
