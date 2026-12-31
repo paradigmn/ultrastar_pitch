@@ -1513,3 +1513,68 @@ def test_model_dependent_checkboxes_disabled_when_models_missing(qapp, tmp_path,
         assert win.inspector.chk_sep_vocals.isEnabled()
     finally:
         win.close()
+
+
+def test_startup_missing_models_prompt_and_dont_show_again(qapp, tmp_path, monkeypatch):
+    """Startup popup lists only missing optional models, opens Manage Models on request, and persists opt-out."""
+    from types import SimpleNamespace
+
+    from ultrastar_pitch.editor import dialogs as dlg_mod
+    from ultrastar_pitch.editor import window as win_mod
+
+    prefs_dir = tmp_path / "user_data"
+    monkeypatch.setattr(dlg_mod, "user_model_dir", lambda: str(prefs_dir))
+
+    # Start with RMVPE & vocals missing, lyrics installed
+    fake_ctc = tmp_path / "ctc_lyrics.onnx"
+    fake_ctc.write_bytes(b"ctc")
+    (tmp_path / "ctc_lyrics.onnx.json").write_text("{}", encoding="utf-8")
+
+    state = {"rmvpe": None, "vocals": None, "ctc": str(fake_ctc)}
+    monkeypatch.setattr(dlg_mod.rmvpe_mod, "default_model_path", lambda: state["rmvpe"])
+    monkeypatch.setattr(dlg_mod, "default_vocal_path", lambda: state["vocals"])
+    monkeypatch.setattr(dlg_mod, "default_ctc_path", lambda: state["ctc"])
+
+    assert dlg_mod.missing_optional_models() == ["rmvpe", "vocals"]
+    assert dlg_mod.missing_optional_models(use_rmvpe=False) == ["vocals"]
+
+    win = win_mod.SongEditorWindow()
+    try:
+        # 1. Clicking "Manage Models…" opens ModelsDialog
+        shown_keys = []
+        opened_models = []
+
+        def fake_exec_manage(dlg_self):
+            shown_keys.append(list(dlg_self.missing_keys))
+            dlg_self._on_manage_clicked()
+            return 1
+
+        monkeypatch.setattr(dlg_mod.MissingModelsPromptDialog, "exec", fake_exec_manage)
+        monkeypatch.setattr(win, "_open_models_dialog", lambda: opened_models.append(True))
+
+        assert win.maybe_show_missing_models_prompt() is True
+        assert shown_keys == [["rmvpe", "vocals"]]
+        assert opened_models == [True]
+
+        # 2. Checking "Don't show again" persists preference and suppresses subsequent calls
+        def fake_exec_dismiss_forever(dlg_self):
+            dlg_self.chk_dont_show.setChecked(True)
+            return 0
+
+        monkeypatch.setattr(dlg_mod.MissingModelsPromptDialog, "exec", fake_exec_dismiss_forever)
+        assert win.maybe_show_missing_models_prompt() is True
+        assert (prefs_dir / dlg_mod.EDITOR_PREFS_FILE).is_file()
+        assert dlg_mod.load_editor_prefs().get("hide_missing_models_prompt") is True
+        assert win.maybe_show_missing_models_prompt() is False
+
+        # 3. When all 3 optional models are installed, even force=True shows nothing
+        fake_rmv = tmp_path / "rmvpe.onnx"
+        fake_voc = tmp_path / "scformer.onnx"
+        fake_rmv.write_bytes(b"r")
+        fake_voc.write_bytes(b"v")
+        state["rmvpe"] = str(fake_rmv)
+        state["vocals"] = str(fake_voc)
+        assert dlg_mod.missing_optional_models() == []
+        assert win.maybe_show_missing_models_prompt(force=True) is False
+    finally:
+        win.close()

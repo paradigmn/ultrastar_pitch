@@ -9,8 +9,10 @@ Dialogs for the ultrastar_pitch Qt Song Editor:
 
 from __future__ import annotations
 
+import json
 import os
-from typing import Dict, List, Optional, Tuple
+import tempfile
+from typing import Dict, List, Optional, Sequence, Tuple
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
@@ -316,6 +318,159 @@ class CreateFromLyricsDialog(QDialog):
             "use_cache": self.chk_cache.isChecked(),
             "save_vocals": self.chk_save_vocals.isChecked(),
         }
+
+
+class MissingModelsPromptDialog(QDialog):
+    """Startup notice explaining optional offline AI models available to download or sideload."""
+
+    _MODEL_FEATURES: Dict[str, Tuple[str, Tuple[str, ...]]] = {
+        "rmvpe": (
+            "RMVPE Pitch Model (rmvpe.onnx)",
+            (
+                "Higher-accuracy pitch detection (RMVPE + Pitchnet ensemble)",
+                "Continuous RMVPE pitch contour overlay in the Piano Roll",
+                "Global timing offset check (RMVPE timing offset check)",
+                "Required for Create from Lyrics… (automatic timing)",
+            ),
+        ),
+        "vocals": (
+            "SC-Former Vocal Separation (scformer_vocals_2026_12_25.onnx)",
+            (
+                "Isolate & save vocals.wav during single-song and batch pitch detection",
+                "Vocals-only playback and Vocal Spectrum background",
+                "Required for Create from Lyrics… (automatic timing)",
+            ),
+        ),
+        "lyrics": (
+            "Lyrics Alignment CTC Model (ctc_lyrics_2026_12_14.onnx + .json)",
+            (
+                "Create from Lyrics… — automatic note timing from audio + lyrics (12 languages)",
+                "Fast cached @Anchor retiming (Retime with Anchor)",
+            ),
+        ),
+    }
+
+    def __init__(self, missing_keys: Sequence[str], parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self.setWindowTitle("Optional AI Models Available")
+        self.setMinimumWidth(640)
+        self.missing_keys = [k for k in missing_keys if k in self._MODEL_FEATURES]
+        self.open_models_requested = False
+
+        v = QVBoxLayout(self)
+        v.setContentsMargins(16, 14, 16, 14)
+        v.setSpacing(10)
+
+        intro = QLabel(
+            "Some optional offline AI models are not installed yet. "
+            "Basic editing, DRC checks, and base pitch detection already work out of the box — "
+            "downloading or sideloading these models unlocks additional features:"
+        )
+        intro.setWordWrap(True)
+        v.addWidget(intro)
+
+        for key in self.missing_keys:
+            title, bullets = self._MODEL_FEATURES[key]
+            size_mb = sum(f.size for f in model_download.MODELS[key]) / 1e6
+            grp = QGroupBox(f"{title}  •  ~{size_mb:.0f} MB")
+            gv = QVBoxLayout(grp)
+            gv.setContentsMargins(10, 12, 10, 10)
+            gv.setSpacing(4)
+            for bullet in bullets:
+                bullet_lbl = QLabel(f"• {bullet}")
+                bullet_lbl.setWordWrap(True)
+                gv.addWidget(bullet_lbl)
+            v.addWidget(grp)
+
+        sideload = QLabel(
+            "You can download & verify (SHA-256) these models directly via 'Manage Models…', "
+            f"or sideload them manually into:\n{user_model_dir()}"
+        )
+        sideload.setWordWrap(True)
+        sideload.setProperty("role", "muted")
+        sideload.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        v.addWidget(sideload)
+
+        self.chk_dont_show = QCheckBox("Don't show this reminder on startup again")
+        v.addWidget(self.chk_dont_show)
+
+        footer = QHBoxLayout()
+        footer.addStretch(1)
+        self.btn_later = QPushButton("Later")
+        self.btn_later.clicked.connect(self.reject)
+        self.btn_manage = QPushButton("Manage Models…")
+        self.btn_manage.setProperty("role", "primary")
+        self.btn_manage.setDefault(True)
+        self.btn_manage.clicked.connect(self._on_manage_clicked)
+        footer.addWidget(self.btn_later)
+        footer.addWidget(self.btn_manage)
+        v.addLayout(footer)
+        self.adjustSize()
+
+    def _on_manage_clicked(self) -> None:
+        self.open_models_requested = True
+        self.accept()
+
+
+EDITOR_PREFS_FILE = "editor_prefs.json"
+
+
+def _editor_prefs_path() -> str:
+    return os.path.join(user_model_dir(), EDITOR_PREFS_FILE)
+
+
+def load_editor_prefs() -> Dict[str, object]:
+    """Read lightweight JSON editor UI preferences from user_model_dir()."""
+    path = _editor_prefs_path()
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+            return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_editor_prefs(prefs: Dict[str, object]) -> None:
+    """Atomically save editor UI preferences into user_model_dir()."""
+    path = _editor_prefs_path()
+    target_dir = os.path.dirname(path)
+    tmp_path: Optional[str] = None
+    try:
+        os.makedirs(target_dir, exist_ok=True)
+        fd, tmp_path = tempfile.mkstemp(prefix=".editor_prefs_", suffix=".tmp", dir=target_dir)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(prefs, handle, indent=2, sort_keys=True)
+        os.replace(tmp_path, path)
+    except OSError:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+
+
+def missing_optional_models(
+    *,
+    rmvpe_model: Optional[str] = None,
+    vocal_model: Optional[str] = None,
+    use_rmvpe: bool = True,
+) -> List[str]:
+    """Return ordered list of missing optional model keys among ('rmvpe', 'vocals', 'lyrics')."""
+    missing: List[str] = []
+    if use_rmvpe:
+        rmvpe_ok = bool(
+            (rmvpe_model and os.path.isfile(rmvpe_model)) or rmvpe_mod.default_model_path()
+        )
+        if not rmvpe_ok:
+            missing.append("rmvpe")
+    vocals_ok = bool((vocal_model and os.path.isfile(vocal_model)) or default_vocal_path())
+    if not vocals_ok:
+        missing.append("vocals")
+    ctc_path = default_ctc_path()
+    lyrics_ok = bool(ctc_path and os.path.isfile(ctc_path + ".json"))
+    if not lyrics_ok:
+        missing.append("lyrics")
+    return missing
 
 
 class ModelsDialog(QDialog):

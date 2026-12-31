@@ -47,8 +47,12 @@ from .batch_dialogs import AcceptNewDialog, BatchFolderDialog
 from .dialogs import (
     CreateFromLyricsDialog,
     GraphicsCardDialog,
+    MissingModelsPromptDialog,
     ModelsDialog,
     ShortcutsDialog,
+    load_editor_prefs,
+    missing_optional_models,
+    save_editor_prefs,
 )
 from .lyrics_panel import YassLyricsEdit
 from .models import (
@@ -2325,6 +2329,28 @@ class SongEditorWindow(QMainWindow):
         dlg.exec()
         self._refresh_model_status()
 
+    def maybe_show_missing_models_prompt(self, *, force: bool = False) -> bool:
+        """Show a startup dialog when optional models are missing unless dismissed permanently."""
+        prefs = load_editor_prefs()
+        if not force and prefs.get("hide_missing_models_prompt"):
+            return False
+        pipe = self.detection_pipeline
+        missing = missing_optional_models(
+            rmvpe_model=getattr(pipe, "rmvpe_model", None) if pipe is not None else None,
+            vocal_model=getattr(pipe, "vocal_model", None) if pipe is not None else None,
+            use_rmvpe=bool(getattr(pipe, "use_rmvpe", True)) if pipe is not None else True,
+        )
+        if not missing:
+            return False
+        dlg = MissingModelsPromptDialog(missing, parent=self)
+        dlg.exec()
+        if dlg.chk_dont_show.isChecked():
+            prefs["hide_missing_models_prompt"] = True
+            save_editor_prefs(prefs)
+        if dlg.open_models_requested:
+            self._open_models_dialog()
+        return True
+
     def _open_gpu_dialog(self) -> None:
         vocal_m = getattr(self.detection_pipeline, "vocal_model", None) if self.detection_pipeline else None
         rmvpe_m = getattr(self.detection_pipeline, "rmvpe_model", None) if self.detection_pipeline else None
@@ -2652,6 +2678,8 @@ def launch_editor(
 
     if screenshot_dir:
         QTimer.singleShot(120, lambda: (_save_screenshots(win, screenshot_dir), app.quit()))
+    else:
+        QTimer.singleShot(150, win.maybe_show_missing_models_prompt)
 
     return int(app.exec())
 
