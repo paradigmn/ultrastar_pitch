@@ -21,6 +21,7 @@ The models: the CTC model, the separation model and RMVPE are downloads (--downl
 reranker and the syllable dictionary are part of the package.
 """
 
+import inspect
 import logging
 import os
 import tempfile
@@ -38,7 +39,7 @@ from .lyrics_match import line_text, match_lyrics
 from .model_files import CTC_MODEL_ENV_VAR, CTC_MODEL_FILE_NAME, find_model
 from .note_timing import (estimate_grid, make_notes, note_kinds, pause_convention, rap_song, refine_segments,
                           render_note_file)
-from .onnx_providers import CPU, CUDA, default_providers, gpu_available, gpu_in_use
+from .onnx_providers import CPU, CUDA, default_providers, gpu_available, gpu_in_use, low_memory_machine, release_memory
 from .onset_reranker import Reranker
 from .progress import (ALIGNMENT, DECODING, KEPT_ANALYSIS, NOTE_STARTS, NOTES, PITCHES, SEPARATION, SUNG_PITCH,
                        Progress)
@@ -236,7 +237,9 @@ class TimingPipeline:
         if gpu is None:
             gpu = self.gpu and name not in self.cpu_fallbacks
         if name not in self._models:
-            self._models.clear()
+            if self._models:
+                self._models.clear()
+                release_memory()
             if name == "separator":
                 self._models[name] = VocalSeparator(self.vocal_model, num_threads=self.num_threads,
                                                     providers=None if gpu else [CPU])
@@ -267,31 +270,53 @@ class TimingPipeline:
 
     def _run_networks(self, audio_path: str, mix: np.ndarray, progress: Progress) -> Analysis:
         """ all networks on one song """
+        low_mem = low_memory_machine()
+
+        def _cuenet_probs(net, voc_arr, mix_arr):
+            if low_mem and "chunk_s" in inspect.signature(net.probs).parameters:
+                return net.probs(voc_arr, mix_arr, chunk_s=30.0)
+            return net.probs(voc_arr, mix_arr)
+
+        def _rmvpe_sal(model, samples):
+            audio = samples.astype(np.float32) / 32768.0
+            if low_mem and "chunk_s" in inspect.signature(model.salience).parameters:
+                return model.salience(audio, chunk_s=10, progress=progress.part)
+            return model.salience(audio, progress=progress.part)
+
+        def _ctc_em(model, samples):
+            audio = samples.astype(np.float32) / 32768.0
+            if low_mem and "chunk_s" in inspect.signature(model.emission).parameters:
+                return model.emission(audio, progress=progress.part, chunk_s=15.0)
+            return model.emission(audio, progress=progress.part)
+
         progress.step(SEPARATION)
         vocals = np.asarray(
             self._run("separator", lambda sep: ProjectParser().separate_audio_file(audio_path, SR, sep, progress.part)),
             dtype=np.int16,
         )
         progress.step(NOTE_STARTS)
-        probs = self._run("combo", lambda net: net.probs(vocals, mix))
+        probs = self._run("combo", lambda net: _cuenet_probs(net, vocals, mix))
         progress.step(NOTE_STARTS)
-        kind_probs = self._run("kinds", lambda net: net.probs(vocals, mix))
-        saliences = []
-        for samples in (mix, vocals):
-            progress.step(SUNG_PITCH)
-            # no variable for the model, it would keep it in memory during the next step
-            saliences.append(
-                self._run("rmvpe", lambda model, s=samples: model.salience(s.astype(np.float32) / 32768.0,
-                                                                           progress=progress.part))
-            )
-        salience_mix, salience = saliences
-        midi = rmvpe_midi(salience)
+        kind_probs = self._run("kinds", lambda net: _cuenet_probs(net, vocals, mix))
+
+        # Cast RMVPE saliences to float16 immediately and release RMVPE before loading the 189 MB CTC model
+        progress.step(SUNG_PITCH)
+        salience_mix_f16 = self._run("rmvpe", lambda model: _rmvpe_sal(model, mix)).astype(np.float16)
+        progress.step(SUNG_PITCH)
+        salience_voc = self._run("rmvpe", lambda model: _rmvpe_sal(model, vocals))
+        midi = rmvpe_midi(salience_voc)
+        salience_voc_f16 = salience_voc.astype(np.float16)
+        del salience_voc
+
         progress.step(ALIGNMENT)
-        emission = self._run("ctc", lambda model: model.emission(vocals.astype(np.float32) / 32768.0,
-                                                                 progress=progress.part))
-        # float16: the emission is rounded to it already, the salience loses nothing that matters for a pitch
-        return Analysis(vocals, probs, kind_probs, midi, emission.astype(np.float16), salience_mix.astype(np.float16),
-                        salience.astype(np.float16))
+        emission_f16 = self._run("ctc", lambda model: _ctc_em(model, vocals)).astype(np.float16)
+        # Drop the 189 MB ONNX session immediately while keeping the lightweight JSON alphabet in self._models["ctc"]
+        ctc_obj = self._models.get("ctc")
+        if hasattr(ctc_obj, "release"):
+            ctc_obj.release()
+        else:
+            release_memory()
+        return Analysis(vocals, probs, kind_probs, midi, emission_f16, salience_mix_f16, salience_voc_f16)
 
     def _analysis(self, audio_path: str, mix: np.ndarray, progress: Progress) -> Analysis:
         """ the analysis kept by an earlier run, else that of the networks """
@@ -359,6 +384,7 @@ class TimingPipeline:
                 _copy_atomic(timed, output)
             else:
                 self._models.clear()                # the pitch detection loads its own models
+                release_memory()
                 detection_pipeline.transform(
                     timed, output, postproc, use_vocals=True, audio=(mix, analysis.vocals), progress=progress,
                     saliences=(analysis.salience_mix.astype(np.float32), analysis.salience_vocals.astype(np.float32)))

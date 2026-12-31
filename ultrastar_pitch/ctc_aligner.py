@@ -30,7 +30,7 @@ from typing import Callable, Dict, List, NamedTuple, Optional, Sequence, Tuple
 import numpy as np
 
 from .lyrics import LyricsError
-from .onnx_providers import CPU, make_session
+from .onnx_providers import CPU, configure_session_options, make_session, release_memory
 
 logger = logging.getLogger(__name__)
 
@@ -90,12 +90,17 @@ class CtcModel:
     def _load(self):
         import onnxruntime as ort
         options = ort.SessionOptions()
-        options.log_severity_level = 3
-        if self._num_threads > 0:
-            options.intra_op_num_threads = self._num_threads
+        configure_session_options(options, num_threads=self._num_threads)
         self._session = make_session(self.model_path, options, self._providers)
         self._input = self._session.get_inputs()[0].name
         logger.info("CTC model %s on %s", self.model_path, self._session.get_providers())
+
+    def release(self) -> None:
+        """ drop the ONNX session weights while keeping the loaded JSON alphabet/labels """
+        self._session = None
+        self._cpu_session = None
+        self._input = None
+        release_memory()
 
     def normalise(self, text: str) -> str:
         """ the characters of a syllable the model knows: apostrophe variants -> ', the case of the model, letters
@@ -122,9 +127,7 @@ class CtcModel:
         if self._cpu_session is None:
             import onnxruntime as ort
             options = ort.SessionOptions()
-            options.log_severity_level = 3
-            if self._num_threads > 0:
-                options.intra_op_num_threads = self._num_threads
+            configure_session_options(options, num_threads=self._num_threads)
             self._cpu_session = make_session(self.model_path, options, [CPU])
             logger.info("CTC model: short inputs on the CPU")
         return self._cpu_session
@@ -138,7 +141,8 @@ class CtcModel:
         return log_softmax(logits[0].astype(np.float32))
 
     def emission(self, audio: np.ndarray, round_float16: bool = True,
-                 progress: Optional[Callable[[int, int], None]] = None) -> np.ndarray:
+                 progress: Optional[Callable[[int, int], None]] = None,
+                 chunk_s: Optional[float] = None) -> np.ndarray:
         """ log posteriors [len(audio) // hop, labels] of a song (16 kHz mono float in -1 .. 1), computed in padded
             chunks; round_float16 rounds them to float16 (and back), as the caches of the development pipeline;
             progress(done, total) is called after every chunk and may raise an exception to abort """
@@ -147,7 +151,7 @@ class CtcModel:
         # initialise to blank-only log posteriors so any unfilled tail frame is treated as blank (not p=1 for all tokens)
         out = np.full((n_frames, len(self.labels)), -20.0, dtype=np.float32)
         out[:, self.blank] = 0.0
-        chunk, pad = int(CHUNK_S * SR), int(PAD_S * SR)
+        chunk, pad = int((CHUNK_S if chunk_s is None else chunk_s) * SR), int(PAD_S * SR)
         for start in range(0, len(audio), chunk):
             a = max(0, start - pad)
             b = min(len(audio), start + chunk + pad)

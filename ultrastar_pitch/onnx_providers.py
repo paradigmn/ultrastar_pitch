@@ -12,7 +12,10 @@ them may be installed. For graphics cards of any make there is a third way, whic
 request of the user.
 """
 
+import ctypes
+import gc
 import importlib.metadata
+import os
 import sys
 from typing import List, Optional, Sequence
 
@@ -20,7 +23,114 @@ CUDA = "CUDAExecutionProvider"
 WEBGPU = "WebGpuExecutionProvider"
 CPU = "CPUExecutionProvider"
 PACKAGES = ("onnxruntime", "onnxruntime-gpu")
+THREADS_ENV_VAR = "ULTRASTAR_PITCH_THREADS"
+LOW_MEMORY_ENV_VAR = "ULTRASTAR_PITCH_LOW_MEMORY"
+# laptops with <= 8 GB RAM often report ~7.6–7.8 GiB in /proc/meminfo
+LOW_MEMORY_GIB = 8.5
 _model_on_gpu = None  # type: Optional[bool]        # where the model that was loaded last runs, see log_device
+
+
+def total_memory_gib() -> Optional[float]:
+    """ total physical RAM of the machine in GiB, or None if it cannot be determined """
+    if sys.platform == "win32":
+        try:
+            class _MemoryStatusEx(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+            status = _MemoryStatusEx()
+            status.dwLength = ctypes.sizeof(status)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+                return status.ullTotalPhys / float(1024 ** 3)
+        except Exception:
+            return None
+        return None
+    try:
+        with open("/proc/meminfo", encoding="ascii", errors="ignore") as handle:
+            for line in handle:
+                if line.startswith("MemTotal:"):
+                    kib = int(line.split()[1])
+                    return kib / float(1024 ** 2)
+    except (OSError, ValueError, IndexError):
+        pass
+    try:
+        pages = os.sysconf("SC_PHYS_PAGES")
+        page_size = os.sysconf("SC_PAGE_SIZE")
+        if pages > 0 and page_size > 0:
+            return (pages * page_size) / float(1024 ** 3)
+    except (AttributeError, OSError, ValueError):
+        pass
+    return None
+
+
+def low_memory_machine() -> bool:
+    """ True on machines with <= 8.5 GiB RAM (or when ULTRASTAR_PITCH_LOW_MEMORY=1) """
+    env = os.environ.get(LOW_MEMORY_ENV_VAR, "").strip().lower()
+    if env in ("1", "true", "yes", "on"):
+        return True
+    if env in ("0", "false", "no", "off"):
+        return False
+    mem = total_memory_gib()
+    return mem is not None and mem <= LOW_MEMORY_GIB
+
+
+def default_cpu_threads() -> int:
+    """ responsive CPU thread budget for ONNX Runtime and SciPy FFT: uses half the logical cores
+        (capped at 8, at least 1) so the OS desktop, audio playback and Qt GUI never freeze """
+    raw = os.environ.get(THREADS_ENV_VAR, "").strip()
+    if raw:
+        try:
+            val = int(raw)
+            if val > 0:
+                return val
+        except ValueError:
+            pass
+    n_cpus = os.cpu_count() or 2
+    return min(8, max(1, n_cpus // 2))
+
+
+def configure_session_options(options, *, num_threads: int = 0, low_memory: bool = True) -> None:
+    """ configure an onnxruntime.SessionOptions for low peak RAM and a responsive desktop:
+        bounded CPU threads, sequential graph execution, no busy-spin waiting, and (by default)
+        no persistent CPU memory arena or memory pattern planner """
+    options.log_severity_level = 3
+    options.intra_op_num_threads = num_threads if num_threads > 0 else default_cpu_threads()
+    if hasattr(options, "inter_op_num_threads"):
+        options.inter_op_num_threads = 1
+    if hasattr(options, "execution_mode"):
+        try:
+            import onnxruntime as ort
+            options.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+        except Exception:
+            pass
+    if low_memory:
+        options.enable_mem_pattern = False
+        if hasattr(options, "enable_cpu_mem_arena"):
+            options.enable_cpu_mem_arena = False
+    if hasattr(options, "add_session_config_entry"):
+        try:
+            options.add_session_config_entry("session.intra_op.allow_spinning", "0")
+            options.add_session_config_entry("session.inter_op.allow_spinning", "0")
+        except Exception:
+            pass
+
+
+def release_memory() -> None:
+    """ run garbage collection and ask Linux glibc to return freed ONNX/NumPy heap pages to the OS """
+    gc.collect()
+    if sys.platform.startswith("linux"):
+        try:
+            ctypes.CDLL("libc.so.6").malloc_trim(0)
+        except Exception:
+            pass
 
 
 def gpu_available() -> bool:

@@ -102,3 +102,38 @@ def test_the_time_left_follows_the_device_that_is_used(monkeypatch):
         session = types.SimpleNamespace(get_providers=lambda: active)
         onnx_providers.log_device(logging.getLogger("test"), "model.onnx", session, [CUDA, CPU])
         assert share() == pytest.approx(expected)
+
+
+def test_default_cpu_threads_leaves_headroom_and_respects_env(monkeypatch):
+    monkeypatch.delenv(onnx_providers.THREADS_ENV_VAR, raising=False)
+    for cpus, expected in ((1, 1), (2, 1), (4, 2), (8, 4), (16, 8), (32, 8)):
+        monkeypatch.setattr(onnx_providers.os, "cpu_count", lambda c=cpus: c)
+        assert onnx_providers.default_cpu_threads() == expected
+    monkeypatch.setenv(onnx_providers.THREADS_ENV_VAR, "3")
+    assert onnx_providers.default_cpu_threads() == 3
+
+
+def test_low_memory_machine_threshold_and_env(monkeypatch):
+    monkeypatch.delenv(onnx_providers.LOW_MEMORY_ENV_VAR, raising=False)
+    monkeypatch.setattr(onnx_providers, "total_memory_gib", lambda: 7.7)
+    assert onnx_providers.low_memory_machine() is True
+    monkeypatch.setattr(onnx_providers, "total_memory_gib", lambda: 15.5)
+    assert onnx_providers.low_memory_machine() is False
+    monkeypatch.setenv(onnx_providers.LOW_MEMORY_ENV_VAR, "1")
+    assert onnx_providers.low_memory_machine() is True
+    monkeypatch.setenv(onnx_providers.LOW_MEMORY_ENV_VAR, "0")
+    monkeypatch.setattr(onnx_providers, "total_memory_gib", lambda: 3.8)
+    assert onnx_providers.low_memory_machine() is False
+
+
+def test_configure_session_options_disables_spinning_and_arena(monkeypatch):
+    monkeypatch.delenv(onnx_providers.THREADS_ENV_VAR, raising=False)
+    monkeypatch.setattr(onnx_providers.os, "cpu_count", lambda: 4)
+    opts = onnxruntime.SessionOptions()
+    onnx_providers.configure_session_options(opts)
+    assert opts.intra_op_num_threads == 2
+    assert opts.inter_op_num_threads == 1
+    assert opts.execution_mode == onnxruntime.ExecutionMode.ORT_SEQUENTIAL
+    assert opts.enable_mem_pattern is False
+    assert opts.enable_cpu_mem_arena is False
+    onnx_providers.release_memory()

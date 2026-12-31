@@ -26,7 +26,7 @@ import numpy as np
 
 from . import tuning_correction as tc
 from .model_files import RMVPE_MODEL_ENV_VAR, RMVPE_MODEL_FILE_NAME, find_model, user_model_dir
-from .onnx_providers import CPU, CUDA, default_providers, gpu_available, make_session
+from .onnx_providers import CPU, CUDA, configure_session_options, default_providers, gpu_available, make_session
 
 logger = logging.getLogger(__name__)
 
@@ -74,9 +74,7 @@ class Rmvpe:
                 "data folder (see README)"
             )
         options = ort.SessionOptions()
-        options.log_severity_level = 3
-        if threads > 0:
-            options.intra_op_num_threads = threads
+        configure_session_options(options, num_threads=threads)
         try:
             self.sess = make_session(model_path, options, providers_for(gpu, model_path))
         except Exception as err:

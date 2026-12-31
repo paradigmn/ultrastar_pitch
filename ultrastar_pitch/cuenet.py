@@ -21,6 +21,8 @@ from typing import Optional, Sequence
 
 import numpy as np
 
+from .onnx_providers import configure_session_options
+
 logger = logging.getLogger(__name__)
 
 SR = 16000
@@ -62,9 +64,7 @@ class CueNet:
     def __init__(self, model_path: str, providers: Optional[Sequence[str]] = None, num_threads: int = 0):
         import onnxruntime as ort
         options = ort.SessionOptions()
-        options.log_severity_level = 3
-        if num_threads > 0:
-            options.intra_op_num_threads = num_threads
+        configure_session_options(options, num_threads=num_threads)
         self.model_path = model_path
         self._session = ort.InferenceSession(model_path, options,
                                              providers=list(providers or ["CPUExecutionProvider"]))
@@ -74,7 +74,8 @@ class CueNet:
         meta = self._session.get_modelmeta().custom_metadata_map or {}
         self.n_out = len(meta.get("outputs", "activity, onset, offset").split(","))
 
-    def probs(self, vocals: np.ndarray, mix: np.ndarray, round_float16: bool = True) -> np.ndarray:
+    def probs(self, vocals: np.ndarray, mix: np.ndarray, round_float16: bool = True,
+              chunk_s: Optional[float] = None) -> np.ndarray:
         """ probabilities [n_out, N // 160 + 1] of a song from its vocals and mix (16 kHz mono, int16 or float in
             -1 .. 1, cut to the shorter of both). round_float16 rounds them to float16 (and back), as the caches
             of the development pipeline stored them """
@@ -83,7 +84,7 @@ class CueNet:
         x = x.astype(np.float32) / (32768.0 if x.dtype == np.int16 else 1.0)
         n_frames = n // HOP + 1
         out = np.zeros((self.n_out, n_frames), dtype=np.float32)
-        chunk, margin = int(CHUNK_S * SR), int(MARGIN_S * SR)
+        chunk, margin = int((CHUNK_S if chunk_s is None else chunk_s) * SR), int(MARGIN_S * SR)
         pos = 0
         while pos < n:
             s, e = max(0, pos - margin), min(n, pos + chunk + margin)

@@ -45,6 +45,7 @@ folder for it (CLI --check-only, GUI "Check").
 """
 
 import contextlib
+import inspect
 import logging
 import os
 import re
@@ -55,6 +56,7 @@ import numpy as np
 from .project_parser import AudioSeparationError, ProjectParser, ProjectParserError
 from .vocal_separator import SeparatorModelError, VocalSeparator
 from .audio_preprocessor import AudioPreprocessor
+from .onnx_providers import low_memory_machine, release_memory
 from .pitch_classifier import PitchClassifier
 from .progress import PITCHES, SEPARATION, SUNG_PITCH, Progress
 from .stochastic_postprocessor import StochasticPostprocessor
@@ -351,9 +353,11 @@ class DetectionPipeline:
         return self._rmvpe
 
     def release_models(self) -> None:
-        """ drop the separation model and RMVPE to free their (graphics) memory; they are loaded again on demand """
+        """ drop optional models and return freed heap pages to the OS; they are loaded again on demand """
         self._separator = self._separator_path = None
         self._rmvpe = self._rmvpe_path = None
+        self._context = self._context_path = None
+        release_memory()
 
     def _get_context_model(self) -> Optional[context_model_mod.ContextModel]:
         """ the note context network or None (disabled, not a frame model, or the file is missing) """
@@ -392,7 +396,11 @@ class DetectionPipeline:
     @staticmethod
     def salience(rmvpe: rmvpe_mod.Rmvpe, samples: np.ndarray, progress: Optional[Progress] = None) -> np.ndarray:
         """ RMVPE salience [frames, 360] of 16 bit samples """
-        return rmvpe.salience(samples.astype(np.float32) / 32768.0, progress=progress.part if progress else None)
+        audio = samples.astype(np.float32) / 32768.0
+        cb = progress.part if progress else None
+        if low_memory_machine() and "chunk_s" in inspect.signature(rmvpe.salience).parameters:
+            return rmvpe.salience(audio, chunk_s=10, progress=cb)
+        return rmvpe.salience(audio, progress=cb)
 
     def rmvpe_scores(self, rmvpe: rmvpe_mod.Rmvpe, samples: np.ndarray, segments,
                      salience: Optional[np.ndarray] = None, tuning=None) -> np.ndarray:

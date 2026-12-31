@@ -292,6 +292,15 @@ def _copy_options(options):
     copy = ort.SessionOptions()
     for name in ("log_severity_level", "enable_mem_pattern", "intra_op_num_threads"):
         setattr(copy, name, getattr(options, name))
+    for opt_name in ("enable_cpu_mem_arena", "inter_op_num_threads", "execution_mode"):
+        if hasattr(options, opt_name) and hasattr(copy, opt_name):
+            setattr(copy, opt_name, getattr(options, opt_name))
+    if hasattr(copy, "add_session_config_entry"):
+        try:
+            copy.add_session_config_entry("session.intra_op.allow_spinning", "0")
+            copy.add_session_config_entry("session.inter_op.allow_spinning", "0")
+        except Exception:
+            pass
     return copy
 
 

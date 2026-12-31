@@ -26,7 +26,7 @@ import numpy as np
 import onnxruntime as rt
 import scipy.fft
 
-from .onnx_providers import default_providers, log_device
+from .onnx_providers import configure_session_options, default_cpu_threads, default_providers, log_device
 
 MODEL_NAME = "pitchnet_2026_12_29.onnx"
 LOGGER = logging.getLogger(__name__)
@@ -67,7 +67,7 @@ def _log_filterbank(n_fft: int):
     return result
 
 
-def multiscale_spectrogram(audio: np.ndarray, tuning_cents: float = 0.0, chunk: int = 4096) -> np.ndarray:
+def multiscale_spectrogram(audio: np.ndarray, tuning_cents: float = 0.0, chunk: int = 2048) -> np.ndarray:
     """ float32 waveform [N] (-1 .. 1) -> [3, T, 216] standardised log-frequency spectrograms for the
         64, 128 and 256 ms Hann windows, T = N // FRAME_HOP + 1, tuning corrected in the spectrum """
     audio = np.asarray(audio, dtype=np.float32)
@@ -96,8 +96,9 @@ def multiscale_spectrogram(audio: np.ndarray, tuning_cents: float = 0.0, chunk: 
         else:
             n_bins = n_used
         power = np.empty((n, n_bins), dtype=np.float32)
+        fft_workers = default_cpu_threads()
         for s in range(0, n, chunk):
-            sp = scipy.fft.rfft(frames[s:s + chunk] * win, axis=1, workers=-1)[:, :n_bins]
+            sp = scipy.fft.rfft(frames[s:s + chunk] * win, axis=1, workers=fft_workers)[:, :n_bins]
             power[s:s + chunk] = sp.real ** 2 + sp.imag ** 2
         if abs(cents) > 1e-6:
             power = shift_power(power, cents, n_out=n_used)
@@ -109,7 +110,7 @@ def multiscale_spectrogram(audio: np.ndarray, tuning_cents: float = 0.0, chunk: 
     return np.stack(views, axis=0)
 
 
-def power_spectrogram(audio: np.ndarray, chunk: int = 4096, n_bins: int = FRAME_FFT_BINS) -> np.ndarray:
+def power_spectrogram(audio: np.ndarray, chunk: int = 2048, n_bins: int = FRAME_FFT_BINS) -> np.ndarray:
     """ float32 waveform [N] (-1 .. 1) -> power of the first n_bins (FRAME_FFT_BINS) FFT bins per 10 ms frame
         [T, n_bins], T = N // FRAME_HOP + 1, frame t centred at t * 10 ms (reflect padded, periodic
         Hann window, like torch.stft(center=True) in the training) """
@@ -121,8 +122,9 @@ def power_spectrogram(audio: np.ndarray, chunk: int = 4096, n_bins: int = FRAME_
     frames = np.lib.stride_tricks.as_strided(x, (n, FRAME_N_FFT), (x.strides[0] * FRAME_HOP, x.strides[0]))
     window = (0.5 - 0.5 * np.cos(2 * np.pi * np.arange(FRAME_N_FFT) / FRAME_N_FFT)).astype(np.float32)
     out = np.empty((n, n_bins), dtype=np.float32)
+    fft_workers = default_cpu_threads()
     for s in range(0, n, chunk):
-        spec = scipy.fft.rfft(frames[s:s + chunk] * window, axis=1, workers=-1)[:, :n_bins]
+        spec = scipy.fft.rfft(frames[s:s + chunk] * window, axis=1, workers=fft_workers)[:, :n_bins]
         out[s:s + chunk] = spec.real ** 2 + spec.imag ** 2
     return out
 
@@ -145,8 +147,8 @@ class PitchClassifier:
     def __init__(self, model: str = None):
         """ load and init onnx model """
         sess_options = rt.SessionOptions()
-        # enable parallel graph execution
-        sess_options.execution_mode = rt.ExecutionMode.ORT_PARALLEL
+        # sequential + low-memory + bounded threads (avoids huge ORT_PARALLEL arenas & UI freezes)
+        configure_session_options(sess_options)
         # optimize graph at runtime
         sess_options.graph_optimization_level = (
             rt.GraphOptimizationLevel.ORT_ENABLE_ALL

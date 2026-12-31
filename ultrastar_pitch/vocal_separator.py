@@ -35,7 +35,7 @@ import numpy as np
 logger = logging.getLogger(__name__)
 
 from .model_files import VOCAL_MODEL_ENV_VAR as MODEL_ENV_VAR, VOCAL_MODEL_FILE_NAMES as MODEL_FILE_NAMES, find_model
-from .onnx_providers import default_providers, log_device, make_session
+from .onnx_providers import configure_session_options, default_providers, log_device, make_session
 
 # overlap of the chunks (share of the chunk length); 0.25 up to version 2.0.0
 DEFAULT_OVERLAP = 0.02
@@ -164,11 +164,8 @@ class VocalSeparator:
         import onnxruntime as ort  # imported here, so the module stays cheap to import
 
         options = ort.SessionOptions()
-        options.log_severity_level = 3  # errors only
-        # without the memory pattern the peak memory is about 1.5 GB lower at the same speed and output
-        options.enable_mem_pattern = False
-        if num_threads > 0:
-            options.intra_op_num_threads = num_threads
+        # disables memory pattern + CPU arena + busy-spinning so peak RAM stays low and the UI stays responsive
+        configure_session_options(options, num_threads=num_threads)
         try:
             requested = list(providers or default_providers(model_path))
             self._session = make_session(model_path, options, requested)
@@ -290,7 +287,9 @@ class VocalSeparator:
             mono = wav.mean(0)
             mean = mono.mean()
             std = mono.std(ddof=1) + 1e-8 if n_samples > 1 else 1e-8
-        wav_norm = (wav - mean) / std
+            wav_norm = (wav - mean) / std
+        else:
+            wav_norm = wav      # avoid an unnecessary ~85 MB stereo float32 copy for SC-Former
         stride = int((1 - self._overlap) * segment)
         # triangular window with maximum in the middle of the chunk
         weight = np.concatenate(
@@ -330,4 +329,8 @@ class VocalSeparator:
             total_weight[offset : offset + length] += weight[:length]
             if progress is not None:
                 progress(idx + 1, len(offsets))
-        return (out / total_weight) * std + mean
+        out /= total_weight
+        if not self._mask:
+            out *= std
+            out += mean
+        return out
