@@ -13,7 +13,7 @@ from __future__ import annotations
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 from PySide6.QtCore import QPointF, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QIcon, QPainter, QPen, QPixmap, QPolygonF
+from PySide6.QtGui import QColor, QIcon, QMouseEvent, QPainter, QPen, QPixmap, QPolygonF, QWheelEvent
 from PySide6.QtWidgets import (
     QButtonGroup,
     QCheckBox,
@@ -1436,6 +1436,117 @@ def _make_metronome_icon(color_hex: str, tilt: float = 1.0) -> QIcon:
     return QIcon(pm)
 
 
+class SpeedSlider(QSlider):
+    """Playback speed slider (0.25×..2.00×) with magnetic detents at 0.5×, 0.75×, 1×, and 1.25×."""
+
+    MIN_PCT = 25
+    MAX_PCT = 200
+    SNAP_VALUES: Tuple[int, ...] = (50, 75, 100, 125)
+    SNAP_RADIUS: int = 5
+    COARSE_STEP: int = 5
+
+    def __init__(self, parent: Optional[QWidget] = None):
+        super().__init__(Qt.Orientation.Horizontal, parent)
+        self.setRange(self.MIN_PCT, self.MAX_PCT)
+        self.setSingleStep(self.COARSE_STEP)
+        self.setPageStep(25)
+        self.setValue(100)
+        self.setFixedWidth(96)
+        self.setFixedHeight(26)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setToolTip(
+            "Playback speed (0.25× – 2.0×) • Snaps to 0.5×, 0.75×, 1×, 1.25×\n"
+            "Hold Shift for fine 1% steps • Double-click to reset to 1×"
+        )
+        self._dragging = False
+
+    @classmethod
+    def snap_pct(cls, raw_pct: float, *, fine: bool = False) -> int:
+        """Apply magnetic detents at presets (unless `fine=True` via Shift) and clamp to [25, 200]."""
+        clamped = max(float(cls.MIN_PCT), min(float(cls.MAX_PCT), float(raw_pct)))
+        if fine:
+            return int(round(clamped))
+        for target in cls.SNAP_VALUES:
+            if abs(clamped - target) <= cls.SNAP_RADIUS:
+                return target
+        stepped = int(round(clamped / cls.COARSE_STEP) * cls.COARSE_STEP)
+        return max(cls.MIN_PCT, min(cls.MAX_PCT, stepped))
+
+    def rate(self) -> float:
+        return self.value() / 100.0
+
+    def set_rate(self, rate: float) -> None:
+        pct = max(self.MIN_PCT, min(self.MAX_PCT, int(round(rate * 100.0))))
+        self.setValue(pct)
+
+    def _x_to_raw_pct(self, x: float) -> float:
+        margin = 6.0
+        span = max(1.0, self.width() - 2.0 * margin)
+        frac = max(0.0, min(1.0, (x - margin) / span))
+        return self.MIN_PCT + frac * (self.MAX_PCT - self.MIN_PCT)
+
+    def _pct_to_x(self, pct: int) -> float:
+        margin = 6.0
+        span = max(1.0, self.width() - 2.0 * margin)
+        frac = (pct - self.MIN_PCT) / float(self.MAX_PCT - self.MIN_PCT)
+        return margin + frac * span
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._dragging = True
+            fine = bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier)
+            self.setValue(self.snap_pct(self._x_to_raw_pct(event.position().x()), fine=fine))
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        if self._dragging and (event.buttons() & Qt.MouseButton.LeftButton):
+            fine = bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier)
+            self.setValue(self.snap_pct(self._x_to_raw_pct(event.position().x()), fine=fine))
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton and self._dragging:
+            self._dragging = False
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._dragging = False
+            self.setValue(100)
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)
+
+    def wheelEvent(self, event: QWheelEvent) -> None:  # noqa: N802
+        delta = event.angleDelta().y() or event.angleDelta().x()
+        if delta == 0:
+            return
+        step = 1 if (event.modifiers() & Qt.KeyboardModifier.ShiftModifier) else self.COARSE_STEP
+        nxt = self.value() + (step if delta > 0 else -step)
+        self.setValue(max(self.MIN_PCT, min(self.MAX_PCT, nxt)))
+        event.accept()
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        super().paintEvent(event)
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+        y_bot = self.height() - 1
+        for snap in self.SNAP_VALUES:
+            x = int(round(self._pct_to_x(snap)))
+            is_unity = snap == 100
+            col = QColor(COLORS["accent"] if is_unity else COLORS["border_strong"])
+            p.setPen(QPen(col, 1.5 if is_unity else 1.0))
+            tick_h = 5 if is_unity else 3
+            p.drawLine(x, y_bot - tick_h, x, y_bot)
+        p.end()
+
+
 class TransportBar(QFrame):
     """Yass-style playback bar with Audio mix, MIDI & Metronome toggles, zoom, and job progress."""
 
@@ -1578,14 +1689,19 @@ class TransportBar(QFrame):
         self.btn_metronome.toggled.connect(self.metronome_toggled.emit)
         h.addWidget(self.btn_metronome)
 
-        self.cb_speed = QComboBox()
-        for rate in (0.5, 0.75, 1.0, 1.25):
-            self.cb_speed.addItem(f"{rate:g}×", rate)
-        self.cb_speed.setCurrentIndex(2)
-        self.cb_speed.currentIndexChanged.connect(
-            lambda: self.speed_changed.emit(float(self.cb_speed.currentData()))
+        self.sl_speed = SpeedSlider(self)
+        self.sl_speed.valueChanged.connect(self._on_speed_slider_changed)
+        h.addWidget(self.sl_speed)
+
+        self.btn_speed_val = QPushButton("1×")
+        self.btn_speed_val.setProperty("role", "pill")
+        self.btn_speed_val.setFixedWidth(44)
+        self.btn_speed_val.setStyleSheet(
+            "font-family: 'JetBrains Mono', 'Cascadia Mono', monospace; padding: 3px 4px;"
         )
-        h.addWidget(self.cb_speed)
+        self.btn_speed_val.setToolTip("Current playback speed – click to reset to 1×")
+        self.btn_speed_val.clicked.connect(lambda: self.sl_speed.set_rate(1.0))
+        h.addWidget(self.btn_speed_val)
 
         h.addWidget(self._vsep())
 
@@ -1612,16 +1728,15 @@ class TransportBar(QFrame):
         self.btn_fit.clicked.connect(self.fit_line_requested.emit)
         h.addWidget(self.btn_fit)
 
-        h.addStretch(1)
-
-        # Inline job progress (shown during simulated pitch/timing/download jobs)
+        # Inline job progress (shown during active background jobs)
         self.job_box = QWidget()
         jl = QHBoxLayout(self.job_box)
         jl.setContentsMargins(0, 0, 0, 0)
         jl.setSpacing(6)
+        jl.addStretch(1)
         self.job_lbl = QLabel("")
         self.job_lbl.setProperty("role", "muted")
-        self.job_lbl.setMinimumWidth(110)
+        self.job_lbl.setMinimumWidth(80)
         self.job_bar = QProgressBar()
         self.job_bar.setFixedWidth(88)
         self.btn_cancel_job = QPushButton("Stop")
@@ -1631,11 +1746,17 @@ class TransportBar(QFrame):
         jl.addWidget(self.job_bar)
         jl.addWidget(self.btn_cancel_job)
         self.job_box.setVisible(False)
-        h.addWidget(self.job_box)
+        h.addWidget(self.job_box, 1)
 
         self.status_lbl = QLabel("Ready  •  No song loaded")
         self.status_lbl.setProperty("role", "muted")
-        h.addWidget(self.status_lbl)
+        self.status_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self.status_lbl.setMinimumWidth(0)
+        self.status_lbl.setSizePolicy(
+            self.status_lbl.sizePolicy().horizontalPolicy().Ignored,
+            self.status_lbl.sizePolicy().verticalPolicy(),
+        )
+        h.addWidget(self.status_lbl, 1)
 
     @staticmethod
     def _vsep() -> QFrame:
@@ -1706,6 +1827,18 @@ class TransportBar(QFrame):
 
     def _reset_metronome_icon(self) -> None:
         self.btn_metronome.setIcon(self._metro_icon_idle)
+
+    def _on_speed_slider_changed(self, pct: int) -> None:
+        rate = pct / 100.0
+        self.btn_speed_val.setText(f"{rate:.2f}".rstrip("0").rstrip(".") + "×")
+        self.speed_changed.emit(rate)
+
+    def set_speed(self, rate: float) -> None:
+        self.sl_speed.blockSignals(True)
+        self.sl_speed.set_rate(rate)
+        actual = self.sl_speed.rate()
+        self.btn_speed_val.setText(f"{actual:.2f}".rstrip("0").rstrip(".") + "×")
+        self.sl_speed.blockSignals(False)
 
     def set_clock(self, ms: float, total_ms: float, beat: float) -> None:
         self.clock_lbl.setText(f"{format_time(ms)} / {format_time(total_ms)}   •   Beat {int(round(beat))}")

@@ -1928,3 +1928,61 @@ def test_double_click_moves_playhead_and_lines_tab_follows_playback(qapp):
         win._update_clock(proj.beat_to_ms(42.0))
     finally:
         win.close()
+
+
+def test_speed_slider_magnetic_snaps_free_values_and_reset(qapp):
+    """Playback speed slider snaps to 0.5x/0.75x/1x/1.25x, allows wider free speeds, and resets on click/double-click."""
+    from PySide6.QtCore import QPointF, Qt
+    from PySide6.QtGui import QMouseEvent
+    from PySide6.QtWidgets import QApplication
+
+    from ultrastar_pitch.editor.panels import SpeedSlider
+    from ultrastar_pitch.editor.window import SongEditorWindow
+
+    # 1. Magnetic snap zones around the 4 presets (0.5x, 0.75x, 1.0x, 1.25x)
+    for preset in (50, 75, 100, 125):
+        assert SpeedSlider.snap_pct(preset - 4) == preset
+        assert SpeedSlider.snap_pct(preset + 4) == preset
+    # Outside snap zones -> smooth 5% steps across full 0.25x..2.0x range
+    assert SpeedSlider.snap_pct(25) == 25
+    assert SpeedSlider.snap_pct(34) == 35
+    assert SpeedSlider.snap_pct(61) == 60
+    assert SpeedSlider.snap_pct(152) == 150
+    assert SpeedSlider.snap_pct(200) == 200
+    # Fine mode (Shift held) bypasses snap detents for 1% precision
+    assert SpeedSlider.snap_pct(98, fine=True) == 98
+    assert SpeedSlider.snap_pct(103, fine=True) == 103
+
+    win = SongEditorWindow()
+    try:
+        sl = win.transport.sl_speed
+        assert sl.rate() == pytest.approx(1.0)
+        assert win.transport.btn_speed_val.text() == "1×"
+
+        # Setting an extended speed updates button label, window state, and audio engine
+        sl.set_rate(1.60)
+        assert win.transport.btn_speed_val.text() == "1.6×"
+        assert win._playback_speed == pytest.approx(1.6)
+        assert win.audio._fb_speed == pytest.approx(1.6)
+
+        # Clicking the speed readout pill resets to 1.0x
+        win.transport.btn_speed_val.click()
+        assert sl.rate() == pytest.approx(1.0)
+        assert win.transport.btn_speed_val.text() == "1×"
+        assert win._playback_speed == pytest.approx(1.0)
+
+        # Dragging to ~0.75x snaps cleanly; double-clicking resets to 1.0x
+        sl.set_rate(0.35)
+        assert win._playback_speed == pytest.approx(0.35)
+        dbl = QMouseEvent(
+            QMouseEvent.Type.MouseButtonDblClick,
+            QPointF(20.0, 12.0),
+            QPointF(20.0, 12.0),
+            Qt.MouseButton.LeftButton,
+            Qt.MouseButton.LeftButton,
+            Qt.KeyboardModifier.NoModifier,
+        )
+        QApplication.sendEvent(sl, dbl)
+        assert sl.rate() == pytest.approx(1.0)
+    finally:
+        win.close()
