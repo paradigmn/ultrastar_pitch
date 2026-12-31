@@ -12,9 +12,10 @@ from __future__ import annotations
 import json
 import os
 import tempfile
+import time
 from typing import Dict, List, Optional, Sequence, Tuple
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -318,6 +319,129 @@ class CreateFromLyricsDialog(QDialog):
             "use_cache": self.chk_cache.isChecked(),
             "save_vocals": self.chk_save_vocals.isChecked(),
         }
+
+
+class JobProgressDialog(QDialog):
+    """Fixed, window-modal progress popup for long-running AI jobs (pitch, vocal separation, timing)."""
+
+    cancel_requested = Signal()
+
+    def __init__(
+        self,
+        job_title: str,
+        initial_text: str = "Starting…",
+        parent: Optional[QWidget] = None,
+    ):
+        super().__init__(
+            parent,
+            Qt.WindowType.Dialog
+            | Qt.WindowType.CustomizeWindowHint
+            | Qt.WindowType.WindowTitleHint,
+        )
+        self.setWindowTitle(job_title)
+        self.setWindowModality(Qt.WindowModality.WindowModal)
+        self.setSizeGripEnabled(False)
+        self.setFixedWidth(460)
+        self._allow_close = False
+        self._stopping = False
+        self._start_ts = time.monotonic()
+
+        v = QVBoxLayout(self)
+        v.setContentsMargins(18, 16, 18, 16)
+        v.setSpacing(10)
+
+        head = QHBoxLayout()
+        head.setSpacing(8)
+        self.lbl_title = QLabel(job_title)
+        self.lbl_title.setStyleSheet("font-size: 13px; font-weight: 700;")
+        self.lbl_elapsed = QLabel("0:00")
+        self.lbl_elapsed.setProperty("role", "muted")
+        head.addWidget(self.lbl_title)
+        head.addStretch(1)
+        head.addWidget(self.lbl_elapsed)
+        v.addLayout(head)
+
+        self.lbl_stage = QLabel(initial_text)
+        self.lbl_stage.setWordWrap(True)
+        v.addWidget(self.lbl_stage)
+
+        self.bar = QProgressBar()
+        self.bar.setFixedHeight(22)
+        self.bar.setRange(0, 0)  # animated busy marquee until first numeric percentage arrives
+        self.bar.setTextVisible(True)
+        v.addWidget(self.bar)
+
+        hint = QLabel("You can stop at any time — no files are overwritten until you save.")
+        hint.setWordWrap(True)
+        hint.setProperty("role", "muted")
+        v.addWidget(hint)
+
+        footer = QHBoxLayout()
+        footer.addStretch(1)
+        self.btn_stop = QPushButton("Stop")
+        self.btn_stop.setMinimumWidth(96)
+        self.btn_stop.clicked.connect(self._on_stop_clicked)
+        footer.addWidget(self.btn_stop)
+        v.addLayout(footer)
+
+        self.adjustSize()
+        self.setFixedSize(460, max(172, self.sizeHint().height()))
+
+        self._elapsed_timer = QTimer(self)
+        self._elapsed_timer.setInterval(500)
+        self._elapsed_timer.timeout.connect(self._update_elapsed)
+        self._elapsed_timer.start()
+
+    def _update_elapsed(self) -> None:
+        sec = max(0, int(time.monotonic() - self._start_ts))
+        mins, rem = divmod(sec, 60)
+        self.lbl_elapsed.setText(f"{mins}:{rem:02d}")
+
+    def update_progress(self, text: str, percent: int) -> None:
+        if self._stopping:
+            return
+        if text:
+            self.lbl_stage.setText(text)
+        pct = max(0, min(100, int(percent)))
+        if pct <= 0:
+            if self.bar.maximum() != 0:
+                self.bar.setRange(0, 0)
+        else:
+            if self.bar.maximum() == 0:
+                self.bar.setRange(0, 100)
+            self.bar.setValue(pct)
+
+    def mark_stopping(self) -> None:
+        self._stopping = True
+        self.btn_stop.setEnabled(False)
+        self.btn_stop.setText("Stopping…")
+        self.lbl_stage.setText("Stopping after current step…")
+
+    def _on_stop_clicked(self) -> None:
+        if self._stopping:
+            return
+        self.mark_stopping()
+        self.cancel_requested.emit()
+
+    def finish_and_close(self) -> None:
+        self._elapsed_timer.stop()
+        self._allow_close = True
+        self.hide()
+        self.close()
+
+    def reject(self) -> None:  # noqa: N802
+        if self._allow_close:
+            super().reject()
+        else:
+            self._on_stop_clicked()
+
+    def closeEvent(self, event) -> None:  # noqa: N802
+        if self._allow_close:
+            self._elapsed_timer.stop()
+            event.accept()
+        else:
+            event.ignore()
+            self._on_stop_clicked()
 
 
 class MissingModelsPromptDialog(QDialog):

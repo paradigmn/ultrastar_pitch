@@ -1670,3 +1670,58 @@ def test_pipeline_worker_low_priority_and_job_releases_models(qapp, tmp_path):
     )
     run_pitch_detection_job(proj, detection_pipeline=_FakePipe())
     assert released == [True]
+
+
+def test_fixed_job_progress_popup_updates_cancels_and_closes(qapp):
+    """Running a pipeline job shows a fixed window-modal progress popup that updates, supports Stop, and closes cleanly."""
+    import threading
+    import time
+
+    from PySide6.QtCore import Qt
+
+    from ultrastar_pitch.editor.window import SongEditorWindow
+
+    win = SongEditorWindow()
+    try:
+        gate = threading.Event()
+        seen_result = []
+
+        def slow_work(progress):
+            progress.plan([progress.step] if False else [])
+            # Emit an explicit stage/percentage via the worker callback
+            win._worker.progress_changed.emit("Separating vocals… (3/10)", 30)
+            while not gate.is_set():
+                progress.check()
+                time.sleep(0.01)
+            return "done"
+
+        win._start_worker(slow_work, "Preparing…", lambda r: seen_result.append(r), "Pitch Detection")
+        dlg = win._job_dialog
+        assert dlg is not None
+        assert dlg.isVisible()
+        assert dlg.windowModality() == Qt.WindowModality.WindowModal
+        assert dlg.windowTitle() == "Pitch Detection"
+
+        # Wait for 30% progress update to reach the popup
+        deadline = time.monotonic() + 5.0
+        while dlg.bar.value() != 30 and time.monotonic() < deadline:
+            qapp.processEvents()
+            time.sleep(0.01)
+        assert dlg.bar.value() == 30
+        assert "Separating vocals" in dlg.lbl_stage.text()
+
+        # Pressing Escape while running triggers cancel instead of closing prematurely
+        dlg.reject()
+        assert not dlg.btn_stop.isEnabled()
+        assert "Stopping" in dlg.btn_stop.text()
+
+        deadline = time.monotonic() + 5.0
+        while win._is_pipeline_running() and time.monotonic() < deadline:
+            qapp.processEvents()
+            time.sleep(0.01)
+        qapp.processEvents()
+        assert win._job_dialog is None
+        assert not dlg.isVisible()
+        assert seen_result == []
+    finally:
+        win.close()

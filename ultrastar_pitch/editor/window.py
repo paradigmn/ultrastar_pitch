@@ -48,6 +48,7 @@ from .batch_dialogs import AcceptNewDialog, BatchFolderDialog
 from .dialogs import (
     CreateFromLyricsDialog,
     GraphicsCardDialog,
+    JobProgressDialog,
     MissingModelsPromptDialog,
     ModelsDialog,
     ShortcutsDialog,
@@ -140,8 +141,9 @@ class SongEditorWindow(QMainWindow):
         self._play_timer.setInterval(16)
         self._play_timer.timeout.connect(self._on_play_tick)
 
-        # Real async AI pipeline worker (QThread)
+        # Real async AI pipeline worker (QThread) + fixed modal progress popup
         self._worker: Optional[PipelineWorker] = None
+        self._job_dialog: Optional[JobProgressDialog] = None
         self._timing_pipeline_factory = None  # optional test injection hook
 
         self.resize(1460, 880)
@@ -1803,10 +1805,15 @@ class SongEditorWindow(QMainWindow):
             self.transport.hide_job("Another analysis job is already running")
             return
         worker = PipelineWorker(work, initial_text=initial_text, parent=self)
+        dlg = JobProgressDialog(job_title, initial_text, parent=self)
+        dlg.cancel_requested.connect(self._cancel_job)
 
         def _cleanup() -> None:
             if self._worker is worker:
                 self._worker = None
+            if self._job_dialog is dlg:
+                self._job_dialog = None
+            dlg.finish_and_close()
             self._set_pipeline_busy(False)
 
         def _on_ok(result) -> None:
@@ -1823,19 +1830,27 @@ class SongEditorWindow(QMainWindow):
             self.transport.hide_job(f"{job_title} canceled")
 
         worker.progress_changed.connect(self.transport.show_job)
+        worker.progress_changed.connect(dlg.update_progress)
         worker.finished_ok.connect(_on_ok)
         worker.failed.connect(_on_fail)
         worker.cancelled.connect(_on_cancel)
 
         self._worker = worker
+        self._job_dialog = dlg
         self._set_pipeline_busy(True)
         self.transport.show_job(initial_text, 0)
+        dlg.show()
+        if self.isVisible():
+            center = self.frameGeometry().center()
+            dlg.move(center.x() - dlg.width() // 2, center.y() - dlg.height() // 2)
         worker.start()
 
     def _cancel_job(self) -> None:
         if self._is_pipeline_running() and self._worker is not None:
             self._worker.cancel()
             self.transport.show_job("Stopping…", self.transport.job_bar.value())
+            if self._job_dialog is not None:
+                self._job_dialog.mark_stopping()
 
     def _lightweight_project_snapshot(self) -> SongProject:
         """Clone editable song data for worker threads without duplicating large waveform/RMVPE arrays."""
@@ -2204,6 +2219,9 @@ class SongEditorWindow(QMainWindow):
         if self._is_pipeline_running() and self._worker is not None:
             self._worker.cancel()
             self._worker.wait(5000)
+        if self._job_dialog is not None:
+            self._job_dialog.finish_and_close()
+            self._job_dialog = None
         if not self._confirm_unsaved_changes():
             event.ignore()
             return
