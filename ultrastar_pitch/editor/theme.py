@@ -206,7 +206,7 @@ QTabBar::tab {{
     color: {COLORS["text_secondary"]};
     border: 1px solid {COLORS["border"]};
     border-bottom: none;
-    padding: 6px 8px;
+    padding: 6px 7px;
     margin-right: 2px;
     border-top-left-radius: 5px;
     border-top-right-radius: 5px;

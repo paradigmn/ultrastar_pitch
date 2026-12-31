@@ -60,19 +60,16 @@ from .theme import COLORS
 
 
 # --------------------------------------------------------------------------- #
-# Left Sidebar: Line / Page Navigator
+# Inspector Tab: Line / Page Navigator
 # --------------------------------------------------------------------------- #
 
-class LineListPanel(QFrame):
+class LineListPanel(QWidget):
     """Yass-inspired line list with search & quick filters (All / Uncertain / Diff / Errors)."""
 
     line_selected = Signal(int)
 
     def __init__(self, parent: Optional[QWidget] = None):
         super().__init__(parent)
-        self.setProperty("role", "panel")
-        self.setMinimumWidth(210)
-        self.setMaximumWidth(340)
 
         self._project: Optional[SongProject] = None
         self._issues: List[HygieneIssue] = []
@@ -437,8 +434,8 @@ class InspectorPanel(QTabWidget):
 
     def __init__(self, parent: Optional[QWidget] = None):
         super().__init__(parent)
-        self.setMinimumWidth(310)
-        self.setMaximumWidth(450)
+        self.setMinimumWidth(348)
+        self.setMaximumWidth(480)
         self.tabBar().setUsesScrollButtons(False)
 
         self._project: Optional[SongProject] = None
@@ -451,6 +448,7 @@ class InspectorPanel(QTabWidget):
         self._vocals_model_available: Optional[bool] = None
 
         self._build_note_tab()
+        self._build_lines_tab()
         self._build_lyrics_tab()
         self._build_ai_tab()
         self._build_hygiene_tab()
@@ -458,6 +456,9 @@ class InspectorPanel(QTabWidget):
 
     def show_note_tab(self) -> None:
         self.setCurrentWidget(self._note_tab)
+
+    def show_lines_tab(self) -> None:
+        self.setCurrentWidget(self.line_panel)
 
     def show_lyrics_tab(self) -> None:
         self.setCurrentWidget(self.lyrics_panel)
@@ -607,7 +608,14 @@ class InspectorPanel(QTabWidget):
         idx_note = self.addTab(tab, "Note")
         self.setTabToolTip(idx_note, "Selected note & active line properties")
 
-    # ---- Tab 2: Yass-style Lyrics ---------------------------------------- #
+    # ---- Tab 2: Lines Navigator ------------------------------------------ #
+
+    def _build_lines_tab(self) -> None:
+        self.line_panel = LineListPanel(self)
+        idx_lines = self.addTab(self.line_panel, "Lines")
+        self.setTabToolTip(idx_lines, "Line navigator with search and All / Uncertain / Δ Pitch / Errors filters")
+
+    # ---- Tab 3: Yass-style Lyrics ---------------------------------------- #
 
     def _build_lyrics_tab(self) -> None:
         self.lyrics_panel = YassLyricsPanel(self)

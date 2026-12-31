@@ -74,7 +74,7 @@ from .models import (
     pitch_to_name,
     save_ultrastar_file,
 )
-from .panels import InspectorPanel, LineListPanel, LyricsStripPanel, TransportBar
+from .panels import InspectorPanel, LyricsStripPanel, TransportBar
 from .piano_roll import ModifyNoteCommand, PianoRollContainer, SnapshotProjectCommand
 from .theme import apply_dark_theme
 from .workers import (
@@ -517,11 +517,8 @@ class SongEditorWindow(QMainWindow):
         rl.addWidget(self.song_badge_lbl)
         v.addWidget(ribbon)
 
-        # Main horizontal splitter: Left Line List | Center (Piano-Roll + Lyrics Strip) | Right Inspector
+        # Main horizontal splitter: Main (Piano-Roll + Lyrics Strip) | Right Inspector (Note | Lines | Lyrics | AI | DRC | Song)
         hsplit = QSplitter(Qt.Orientation.Horizontal)
-
-        self.line_panel = LineListPanel()
-        hsplit.addWidget(self.line_panel)
 
         center_split = QSplitter(Qt.Orientation.Vertical)
         self.roll_container = PianoRollContainer(self.project)
@@ -534,12 +531,12 @@ class SongEditorWindow(QMainWindow):
         hsplit.addWidget(center_split)
 
         self.inspector = InspectorPanel()
+        self.line_panel = self.inspector.line_panel
         hsplit.addWidget(self.inspector)
 
-        hsplit.setStretchFactor(0, 0)
-        hsplit.setStretchFactor(1, 1)
-        hsplit.setStretchFactor(2, 0)
-        hsplit.setSizes([258, 862, 340])
+        hsplit.setStretchFactor(0, 1)
+        hsplit.setStretchFactor(1, 0)
+        hsplit.setSizes([1080, 380])
 
         v.addWidget(hsplit, 1)
 
@@ -577,7 +574,7 @@ class SongEditorWindow(QMainWindow):
         self.roll.spectrum_options_changed.connect(self._sync_spectrum_menu_state)
         self.roll.status_hint.connect(lambda msg: self.transport.hide_job(msg))
 
-        # Left Line Navigator
+        # Line Navigator tab (inside Right Inspector)
         self.line_panel.line_selected.connect(self._jump_to_line)
 
         # Bottom Lyrics Strip
@@ -2015,7 +2012,7 @@ class SongEditorWindow(QMainWindow):
         meta = f"{outcome.models_used}, {outcome.sources_used}".strip(", ")
         n_unc = sum(1 for n in new_notes if n.is_pitch_uncertain)
         unc_suffix = (
-            f" • {n_unc} uncertain pitch(es) (see 'Uncertain' filter)"
+            f" • {n_unc} uncertain pitch(es) (see 'Lines → Uncertain' filter)"
             if n_unc
             else " • all pitches confident"
         )
