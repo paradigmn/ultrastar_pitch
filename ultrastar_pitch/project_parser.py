@@ -30,7 +30,7 @@ import tempfile
 import time
 import wave
 from pathlib import PurePosixPath, PureWindowsPath
-from typing import Callable, Dict, Iterator, List, Optional, Tuple
+from typing import Callable, Dict, Iterator, List, Optional, Sequence, Tuple
 
 import numpy as np
 
