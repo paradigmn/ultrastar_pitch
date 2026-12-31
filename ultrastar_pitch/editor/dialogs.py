@@ -552,6 +552,7 @@ def missing_models_tooltip(missing_keys: Sequence[str]) -> str:
 
 
 EDITOR_PREFS_FILE = "editor_prefs.json"
+MAX_RECENT_FILES = 10
 
 
 def _editor_prefs_path() -> str:
@@ -586,6 +587,54 @@ def save_editor_prefs(prefs: Dict[str, object]) -> None:
                 os.remove(tmp_path)
             except OSError:
                 pass
+
+
+def load_recent_files() -> List[str]:
+    """Return recently opened/saved UltraStar file paths (most recent first)."""
+    raw = load_editor_prefs().get("recent_files", [])
+    if not isinstance(raw, list):
+        return []
+    out: List[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        if not isinstance(item, str) or not item.strip():
+            continue
+        norm = os.path.normcase(os.path.abspath(item))
+        if norm not in seen:
+            seen.add(norm)
+            out.append(os.path.abspath(item))
+        if len(out) >= MAX_RECENT_FILES:
+            break
+    return out
+
+
+def add_recent_file(path: str) -> List[str]:
+    """Prepend `path` to persisted recent files (deduplicated, capped at MAX_RECENT_FILES)."""
+    abs_path = os.path.abspath(os.fspath(path))
+    target_key = os.path.normcase(abs_path)
+    existing = [p for p in load_recent_files() if os.path.normcase(p) != target_key]
+    updated = [abs_path] + existing[: MAX_RECENT_FILES - 1]
+    prefs = load_editor_prefs()
+    prefs["recent_files"] = updated
+    save_editor_prefs(prefs)
+    return updated
+
+
+def remove_recent_file(path: str) -> List[str]:
+    """Remove `path` from persisted recent files."""
+    target_key = os.path.normcase(os.path.abspath(os.fspath(path)))
+    updated = [p for p in load_recent_files() if os.path.normcase(p) != target_key]
+    prefs = load_editor_prefs()
+    prefs["recent_files"] = updated
+    save_editor_prefs(prefs)
+    return updated
+
+
+def clear_recent_files() -> None:
+    """Clear all persisted recent file entries."""
+    prefs = load_editor_prefs()
+    prefs["recent_files"] = []
+    save_editor_prefs(prefs)
 
 
 def missing_optional_models(

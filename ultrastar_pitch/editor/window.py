@@ -53,9 +53,13 @@ from .dialogs import (
     MissingModelsPromptDialog,
     ModelsDialog,
     ShortcutsDialog,
+    add_recent_file,
+    clear_recent_files,
     load_editor_prefs,
+    load_recent_files,
     missing_models_tooltip,
     missing_optional_models,
+    remove_recent_file,
     save_editor_prefs,
 )
 from .lyrics_panel import YassLyricsEdit
@@ -215,6 +219,9 @@ class SongEditorWindow(QMainWindow):
         act_open.setShortcut(QKeySequence.StandardKey.Open)
         act_open.triggered.connect(self._open_file)
         m_file.addAction(act_open)
+
+        self.menu_recent = m_file.addMenu("Open Recent")
+        self._rebuild_recent_menu()
 
         self.act_create_lyrics = QAction("Create from Audio File…", self)
         self.act_create_lyrics.triggered.connect(self._open_lyrics_dialog)
@@ -2454,9 +2461,58 @@ class SongEditorWindow(QMainWindow):
         self.roll.set_project(proj)
         self._refresh_all(select_note_id=proj.notes[0].id if proj.notes else None, ensure_visible=True)
         self._begin_audio_load()
+        self._record_recent_file(proj.file_path or path)
         warn_note = f" • {len(proj.parser_warnings)} parser warning(s)" if proj.parser_warnings else ""
         self.transport.hide_job(f"Loaded: {os.path.basename(path)} ({len(proj.notes)} notes{warn_note})")
         return True
+
+    def _record_recent_file(self, path: Optional[str]) -> None:
+        if not path:
+            return
+        add_recent_file(path)
+        self._rebuild_recent_menu()
+
+    def _rebuild_recent_menu(self) -> None:
+        self.menu_recent.clear()
+        paths = load_recent_files()
+        if not paths:
+            empty = QAction("(No recent files)", self.menu_recent)
+            empty.setEnabled(False)
+            self.menu_recent.addAction(empty)
+            return
+        for idx, p in enumerate(paths, 1):
+            parent = os.path.basename(os.path.dirname(p))
+            name = os.path.basename(p)
+            raw_label = f"{idx}. {parent}/{name}" if parent else f"{idx}. {name}"
+            act = QAction(raw_label.replace("&", "&&"), self.menu_recent)
+            act.setToolTip(p)
+            act.setStatusTip(p)
+            act.triggered.connect(lambda _c=False, fp=p: self._open_recent_file(fp))
+            self.menu_recent.addAction(act)
+        self.menu_recent.addSeparator()
+        act_clear = QAction("Clear Recent Files", self.menu_recent)
+        act_clear.triggered.connect(self._clear_recent_files)
+        self.menu_recent.addAction(act_clear)
+
+    def _open_recent_file(self, path: str) -> None:
+        if self._is_pipeline_running():
+            QMessageBox.information(self, "Analysis Running", "Please stop or wait for the active analysis first.")
+            return
+        if not os.path.isfile(path):
+            remove_recent_file(path)
+            self._rebuild_recent_menu()
+            QMessageBox.warning(
+                self,
+                "File Not Found",
+                f"'{path}' no longer exists and has been removed from Open Recent.",
+            )
+            return
+        self._load_file_path(path, confirm_unsaved=True)
+
+    def _clear_recent_files(self) -> None:
+        clear_recent_files()
+        self._rebuild_recent_menu()
+        self.transport.hide_job("Recent files cleared")
 
     def _load_demo(self) -> None:
         if self._is_pipeline_running():
@@ -2492,6 +2548,7 @@ class SongEditorWindow(QMainWindow):
             self.undo_stack.setClean()
         self._header_dirty = False
         self._refresh_all(select_note_id=self.roll.selected_note_id)
+        self._record_recent_file(self.project.file_path or path)
         fix_note = f" ({fixed_count} DRC fix(es) applied)" if fixed_count else ""
         self.transport.hide_job(f"Saved: {os.path.basename(path)}{fix_note}")
         return True
@@ -2956,6 +3013,8 @@ def launch_editor(
         project = create_empty_project()
 
     win = SongEditorWindow(project=project, detection_pipeline=detection_pipeline)
+    if initial_file and not load_error and project.file_path:
+        win._record_recent_file(project.file_path)
     win.show()
 
     if load_error:

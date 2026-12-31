@@ -12,6 +12,16 @@ from ultrastar_pitch import editor, ultrastar_pitch
 from ultrastar_pitch.version import __version__
 
 
+@pytest.fixture(autouse=True)
+def _isolate_editor_prefs(request, tmp_path, monkeypatch):
+    """Keep editor_prefs.json (recent files, toolbar prefs) isolated from the user's real data dir."""
+    if "qapp" not in request.fixturenames and "demo_window" not in request.fixturenames:
+        return
+    from ultrastar_pitch.editor import dialogs as dlg_mod
+
+    monkeypatch.setattr(dlg_mod, "user_model_dir", lambda: str(tmp_path / "_editor_prefs"))
+
+
 # --------------------------------------------------------------------------- #
 # Headless / minimal CLI install checks (must pass even without [gui] extra)
 # --------------------------------------------------------------------------- #
@@ -2063,4 +2073,59 @@ def test_lyrics_strip_chip_double_click_edits_text_inline_and_undo(qapp):
         assert win.project.note_by_id(1).text == "Hel"
     finally:
         win.project.modified = False
+        win.close()
+
+
+def test_open_recent_menu_tracks_opens_saves_missing_and_clear(qapp, tmp_path, monkeypatch):
+    """File -> Open Recent persists opened/saved songs, opens them, prunes deleted files, and clears."""
+    from PySide6.QtWidgets import QMessageBox
+
+    from ultrastar_pitch.editor.dialogs import load_recent_files
+    from ultrastar_pitch.editor.window import SongEditorWindow
+
+    s1_dir = tmp_path / "Alpha"
+    s2_dir = tmp_path / "Beta"
+    s1_dir.mkdir()
+    s2_dir.mkdir()
+    f1 = s1_dir / "notes.txt"
+    f2 = s2_dir / "song.txt"
+    f1.write_text("#TITLE:First\n#ARTIST:A\n#BPM:200\n#GAP:0\n: 0 4 0 One\nE\n", encoding="utf-8")
+    f2.write_text("#TITLE:Second\n#ARTIST:B\n#BPM:200\n#GAP:0\n: 0 4 2 Two\nE\n", encoding="utf-8")
+
+    win = SongEditorWindow()
+    try:
+        # Initially empty -> single disabled placeholder action
+        acts = win.menu_recent.actions()
+        assert len(acts) == 1 and not acts[0].isEnabled()
+
+        # Opening f1 then f2 records f2 most-recently-used first
+        assert win._load_file_path(str(f1))
+        assert win._load_file_path(str(f2))
+        assert load_recent_files() == [str(f2), str(f1)]
+        labels = [a.text() for a in win.menu_recent.actions() if not a.isSeparator()]
+        assert labels[0].endswith("Beta/song.txt")
+        assert labels[1].endswith("Alpha/notes.txt")
+        assert labels[-1] == "Clear Recent Files"
+
+        # Clicking entry for f1 opens f1 and promotes it to #1
+        act_f1 = next(a for a in win.menu_recent.actions() if a.text().endswith("Alpha/notes.txt"))
+        act_f1.trigger()
+        assert win.project.headers.get("#TITLE") == "First"
+        assert load_recent_files()[0] == str(f1)
+
+        # Deleting f2 and clicking its recent entry warns cleanly and prunes it
+        f2.unlink()
+        warned = []
+        monkeypatch.setattr(QMessageBox, "warning", lambda *_a, **_kw: warned.append(True))
+        act_f2 = next(a for a in win.menu_recent.actions() if a.text().endswith("Beta/song.txt"))
+        act_f2.trigger()
+        assert warned == [True]
+        assert load_recent_files() == [str(f1)]
+
+        # Clear Recent Files empties the menu
+        win._clear_recent_files()
+        assert load_recent_files() == []
+        acts_after = win.menu_recent.actions()
+        assert len(acts_after) == 1 and not acts_after[0].isEnabled()
+    finally:
         win.close()
