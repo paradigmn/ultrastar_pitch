@@ -1900,7 +1900,10 @@ def test_double_click_moves_playhead_and_lines_tab_follows_playback(qapp):
         win.roll.view_start_beat = -2.0
         win.roll.px_per_beat = 14.0
 
-        # 1. Double-click empty canvas at beat 22 (well above note pitch 2 -> empty space) moves red playhead & syncs Line 2
+        # 1. Double-click empty canvas at beat 22 (well above note pitch 2 -> empty space) moves red playhead,
+        # clears any selected note, and syncs Line 2
+        win.roll.select_note(1)
+        assert win.roll.selected_note_id == 1
         target_x = win.roll.beat_to_x(22.0)
         empty_y = win.roll.pitch_to_y(12) + win.roll.px_per_semi * 0.5
         ev = QMouseEvent(
@@ -1912,9 +1915,18 @@ def test_double_click_moves_playhead_and_lines_tab_follows_playback(qapp):
             Qt.KeyboardModifier.NoModifier,
         )
         QApplication.sendEvent(win.roll, ev)
+        assert win.roll.selected_note_id is None
+        assert win.roll.selected_note_ids == set()
         assert win.roll.playhead_ms == pytest.approx(proj.beat_to_ms(22.0), abs=5.0)
         assert win.line_panel.list_widget.currentItem().data(Qt.ItemDataRole.UserRole) == 1
         assert win.roll.active_line_index == 1
+
+        # Pressing Space with no note selected plays continuously from the newly set playhead position
+        win._toggle_play_selection()
+        assert win._playing
+        assert win._play_stop_ms == pytest.approx(proj.total_ms)
+        assert win.audio.position_ms == pytest.approx(win.roll.playhead_ms, abs=150.0)
+        win._stop_playback()
 
         # 2. During playback, Lines tab & bottom lyrics strip automatically follow playback progress across lines
         win._playing = True

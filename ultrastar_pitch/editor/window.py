@@ -1899,12 +1899,18 @@ class SongEditorWindow(QMainWindow):
     def _play_selected_notes(self, midi_mode: Optional[str] = None) -> None:
         sel_ids = self.roll.ordered_selected_note_ids()
         sel_notes = [n for n in self.project.notes if n.id in set(sel_ids)]
+        midi_ov, audio_ov, tag = self._resolve_playback_overrides(midi_mode)
         if not sel_notes:
-            self._play_active_line(midi_mode=midi_mode)
+            self._start_playback(
+                self.roll.playhead_ms,
+                None,
+                midi_override=midi_ov,
+                audio_override=audio_ov,
+            )
+            self.transport.hide_job(f"Playing from {format_clock(self.roll.playhead_ms)}{tag}")
             return
         b0 = min(n.start for n in sel_notes)
         b1 = max(n.end for n in sel_notes)
-        midi_ov, audio_ov, tag = self._resolve_playback_overrides(midi_mode)
         self._start_playback(
             self.project.beat_to_ms(b0),
             self.project.beat_to_ms(b1),
