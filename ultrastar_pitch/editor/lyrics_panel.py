@@ -50,6 +50,100 @@ from .models import (
 from .theme import COLORS
 
 
+SYLLABLE_SEP = "·"
+
+
+def format_line_for_lyrics_edit(line_notes: Sequence[Note]) -> str:
+    """Format a line's UltraStar notes as editable text (space = word, '·' = syllable)."""
+    ordered = sorted(line_notes, key=lambda n: (n.start, n.id))
+    parts: List[str] = []
+    for i, note in enumerate(ordered):
+        raw = note.text
+        stripped = raw.strip()
+        is_melisma = stripped == "~"
+        prev_raw = ordered[i - 1].text if i > 0 else ""
+        if i == 0:
+            parts.append(stripped)
+        elif not is_melisma and (raw.startswith(" ") or prev_raw.endswith(" ")):
+            parts.append(" " + stripped)
+        else:
+            parts.append(SYLLABLE_SEP + stripped)
+    return "".join(parts)
+
+
+def parse_edited_lyrics_line(text: str) -> List[str]:
+    """Parse an edited lyrics line (space = word boundary, '·' = syllable boundary) into note texts."""
+    result: List[str] = []
+    words = text.strip().split()
+    for w_idx, word in enumerate(words):
+        parts = [p for p in word.replace("|", SYLLABLE_SEP).split(SYLLABLE_SEP) if p != ""]
+        if not parts:
+            continue
+        for s_idx, syl in enumerate(parts):
+            if w_idx == 0 and s_idx == 0:
+                result.append(syl)
+            elif s_idx == 0 and syl != "~":
+                result.append(" " + syl)
+            else:
+                result.append(syl)
+    return result
+
+
+def map_edited_lyrics_to_note_updates(
+    project: SongProject, edited_text: str
+) -> Tuple[Dict[int, str], List[str]]:
+    """
+    Map multi-line edited lyrics back onto existing project notes.
+
+    Returns ``(updates, warnings)`` where ``updates`` maps ``note_id -> new_text``
+    for modified notes only. Unchanged lines are skipped verbatim so existing
+    spacing conventions (leading vs trailing spaces) are preserved.
+    """
+    edited_lines = edited_text.splitlines()
+    updates: Dict[int, str] = {}
+    warnings: List[str] = []
+
+    for idx, line in enumerate(project.lines):
+        line_notes = sorted(project.notes_in_line(line.index), key=lambda n: (n.start, n.id))
+        if not line_notes:
+            continue
+        raw_line = edited_lines[idx] if idx < len(edited_lines) else ""
+        orig_formatted = format_line_for_lyrics_edit(line_notes)
+        if raw_line.strip() == orig_formatted.strip():
+            continue
+
+        parsed = parse_edited_lyrics_line(raw_line)
+        n_notes = len(line_notes)
+        if not parsed:
+            warnings.append(f"Line {idx + 1}: empty line ignored (kept {n_notes} note(s))")
+            continue
+
+        if len(parsed) < n_notes:
+            warnings.append(
+                f"Line {idx + 1}: {len(parsed)} syllable(s) for {n_notes} notes (padded with '~')"
+            )
+            mapped = parsed + ["~"] * (n_notes - len(parsed))
+        elif len(parsed) > n_notes:
+            warnings.append(
+                f"Line {idx + 1}: {len(parsed)} syllable(s) for {n_notes} notes (extra merged into last)"
+            )
+            mapped = parsed[: n_notes - 1] + ["".join(parsed[n_notes - 1 :])]
+        else:
+            mapped = parsed
+
+        for note, new_txt in zip(line_notes, mapped):
+            if new_txt != note.text:
+                updates[note.id] = new_txt
+
+    extra_non_empty = [ln for ln in edited_lines[len(project.lines) :] if ln.strip()]
+    if extra_non_empty:
+        warnings.append(
+            f"{len(extra_non_empty)} extra line(s) beyond {len(project.lines)} song lines will be ignored"
+        )
+
+    return updates, warnings
+
+
 @dataclass(frozen=True)
 class NoteSpan:
     """Character span of a single syllable/note inside the Lyrics document."""
@@ -98,6 +192,9 @@ class _LyricsLineNumberArea(QWidget):
         self._editor.paint_line_number_area(event)
 
     def mousePressEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        if self._editor._edit_mode:
+            super().mousePressEvent(event)
+            return
         if event.button() == Qt.MouseButton.LeftButton:
             line_idx = self._editor.line_index_at_y(event.position().y())
             if line_idx is not None:
@@ -107,6 +204,9 @@ class _LyricsLineNumberArea(QWidget):
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        if self._editor._edit_mode:
+            super().mouseMoveEvent(event)
+            return
         if self._drag_anchor_line is not None and (event.buttons() & Qt.MouseButton.LeftButton):
             line_idx = self._editor.line_index_at_y(event.position().y())
             if line_idx is not None:
@@ -128,9 +228,12 @@ class YassLyricsEdit(QPlainTextEdit):
     # (note_ids: list[int], granularity: 'syllable'|'word'|'range'|'line'|'lines')
     selection_activated = Signal(object, str)
     play_selection_requested = Signal()
+    apply_edit_requested = Signal()
+    cancel_edit_requested = Signal()
 
     def __init__(self, parent: Optional[QWidget] = None):
         super().__init__(parent)
+        self._edit_mode: bool = False
         self.setReadOnly(True)
         self.setTextInteractionFlags(
             Qt.TextInteractionFlag.TextSelectableByMouse
@@ -139,19 +242,7 @@ class YassLyricsEdit(QPlainTextEdit):
         self.setLineWrapMode(QPlainTextEdit.LineWrapMode.WidgetWidth)
         self.setFrameShape(QFrame.Shape.NoFrame)
         self.setViewportMargins(self.line_number_area_width(), 0, 0, 0)
-        self.setStyleSheet(
-            f"""
-            QPlainTextEdit {{
-                background-color: {COLORS["bg_base"]};
-                color: {COLORS["text_primary"]};
-                border: 1px solid {COLORS["border"]};
-                border-radius: 5px;
-                padding: 4px 6px;
-                selection-background-color: {COLORS["accent"]};
-                selection-color: #ffffff;
-            }}
-            """
-        )
+        self._apply_view_style()
 
         font = QFont(self.font())
         font.setPointSize(10)
@@ -190,11 +281,75 @@ class YassLyricsEdit(QPlainTextEdit):
     # Public API
     # ----------------------------------------------------------------------- #
 
+    def _apply_view_style(self) -> None:
+        border_col = COLORS["accent"] if self._edit_mode else COLORS["border"]
+        bg_col = "#131822" if self._edit_mode else COLORS["bg_base"]
+        self.setStyleSheet(
+            f"""
+            QPlainTextEdit {{
+                background-color: {bg_col};
+                color: {COLORS["text_primary"]};
+                border: 1px solid {border_col};
+                border-radius: 5px;
+                padding: 4px 6px;
+                selection-background-color: {COLORS["accent"]};
+                selection-color: #ffffff;
+            }}
+            """
+        )
+
+    @property
+    def is_edit_mode(self) -> bool:
+        return self._edit_mode
+
+    def set_edit_mode(self, enabled: bool) -> None:
+        if self._edit_mode == enabled:
+            return
+        self._edit_mode = enabled
+        self.setReadOnly(not enabled)
+        if enabled:
+            self.setTextInteractionFlags(Qt.TextInteractionFlag.TextEditorInteraction)
+            self._line_area.setCursor(Qt.CursorShape.ArrowCursor)
+        else:
+            self.setTextInteractionFlags(
+                Qt.TextInteractionFlag.TextSelectableByMouse
+                | Qt.TextInteractionFlag.TextSelectableByKeyboard
+            )
+            self._line_area.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._apply_view_style()
+
+        if enabled:
+            self._updating = True
+            try:
+                self.setExtraSelections([])
+                lines_txt: List[str] = []
+                if self._project is not None:
+                    for line in self._project.lines:
+                        lines_txt.append(
+                            format_line_for_lyrics_edit(self._project.notes_in_line(line.index))
+                        )
+                self.setPlainText("\n".join(lines_txt))
+                self.document().clearUndoRedoStacks()
+                self._update_line_number_area_width()
+            finally:
+                self._updating = False
+            self.setFocus()
+            self._line_area.update()
+        else:
+            self._content_signature = None
+            if self._project is not None:
+                self.refresh(
+                    self._project,
+                    self._issues,
+                    sorted(self._selected_note_ids),
+                    scroll_to_selection=False,
+                )
+
     def set_show_syllable_sep(self, enabled: bool) -> None:
         if self._show_syllable_sep != enabled:
             self._show_syllable_sep = enabled
             self._content_signature = None
-            if self._project is not None:
+            if self._project is not None and not self._edit_mode:
                 self.refresh(
                     self._project,
                     self._issues,
@@ -218,6 +373,10 @@ class YassLyricsEdit(QPlainTextEdit):
         self._error_note_ids = {
             i.note_id for i in issues if i.severity == "error" and i.note_id is not None
         }
+        self._selected_note_ids = set(selected_note_ids)
+        if self._edit_mode:
+            self._line_area.update()
+            return
 
         sig = self._compute_signature(project)
         rebuilt = False
@@ -226,7 +385,6 @@ class YassLyricsEdit(QPlainTextEdit):
             self._content_signature = sig
             rebuilt = True
 
-        self._selected_note_ids = set(selected_note_ids)
         self._apply_extra_selections()
         self._line_area.update()
 
@@ -236,7 +394,8 @@ class YassLyricsEdit(QPlainTextEdit):
     def set_playhead_note(self, note_id: Optional[int]) -> None:
         if note_id != self._playhead_note_id:
             self._playhead_note_id = note_id
-            self._apply_extra_selections()
+            if not self._edit_mode:
+                self._apply_extra_selections()
 
     def describe_selection(self, selected_note_ids: Sequence[int]) -> str:
         """Build a concise human-readable summary of the active selection (syllable/word/line)."""
@@ -463,11 +622,14 @@ class YassLyricsEdit(QPlainTextEdit):
         doc = self.document()
 
         # 1. Subtle background tint for lines containing selected notes
-        active_lines: Set[int] = {
-            self._span_by_note_id[nid].line_index
-            for nid in self._selected_note_ids
-            if nid in self._span_by_note_id
-        }
+        if self._edit_mode:
+            active_lines = {self.textCursor().blockNumber()}
+        else:
+            active_lines = {
+                self._span_by_note_id[nid].line_index
+                for nid in self._selected_note_ids
+                if nid in self._span_by_note_id
+            }
         for li in sorted(active_lines):
             block = doc.findBlockByNumber(li)
             if block.isValid():
@@ -621,6 +783,9 @@ class YassLyricsEdit(QPlainTextEdit):
     # ----------------------------------------------------------------------- #
 
     def mousePressEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        if self._edit_mode:
+            super().mousePressEvent(event)
+            return
         if event.button() == Qt.MouseButton.LeftButton:
             now = time.monotonic()
             dbl_ms = QApplication.doubleClickInterval() / 1000.0
@@ -659,6 +824,9 @@ class YassLyricsEdit(QPlainTextEdit):
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        if self._edit_mode:
+            super().mouseMoveEvent(event)
+            return
         if self._suppress_until_release:
             return
         if self._mouse_selecting and (event.buttons() & Qt.MouseButton.LeftButton):
@@ -677,6 +845,9 @@ class YassLyricsEdit(QPlainTextEdit):
         super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        if self._edit_mode:
+            super().mouseReleaseEvent(event)
+            return
         if self._suppress_until_release:
             self._suppress_until_release = False
             self._mouse_selecting = False
@@ -696,6 +867,9 @@ class YassLyricsEdit(QPlainTextEdit):
                 self._emit_selection(note_ids, gran)
 
     def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        if self._edit_mode:
+            super().mouseDoubleClickEvent(event)
+            return
         if event.button() == Qt.MouseButton.LeftButton:
             self._last_dblclick_ts = time.monotonic()
             self._last_dblclick_pos = event.position()
@@ -718,12 +892,31 @@ class YassLyricsEdit(QPlainTextEdit):
         super().mouseDoubleClickEvent(event)
 
     def keyPressEvent(self, event: QKeyEvent) -> None:  # noqa: N802
+        if self._edit_mode:
+            key = event.key()
+            mods = event.modifiers()
+            if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter) and (
+                mods & Qt.KeyboardModifier.ControlModifier
+            ):
+                self.apply_edit_requested.emit()
+                return
+            if key == Qt.Key.Key_Escape:
+                self.cancel_edit_requested.emit()
+                return
+            if key == Qt.Key.Key_Period and (mods & Qt.KeyboardModifier.AltModifier):
+                self.insertPlainText(SYLLABLE_SEP)
+                return
+            super().keyPressEvent(event)
+            return
         if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
             self.play_selection_requested.emit()
             return
         super().keyPressEvent(event)
 
     def _on_cursor_or_selection_changed(self) -> None:
+        if self._edit_mode:
+            self._line_area.update()
+            return
         if self._updating or self._mouse_selecting or self._suppress_until_release:
             return
         cur = self.textCursor()
@@ -784,11 +977,14 @@ class YassLyricsEdit(QPlainTextEdit):
             event.rect().bottom(),
         )
 
-        active_lines: Set[int] = {
-            self._span_by_note_id[nid].line_index
-            for nid in self._selected_note_ids
-            if nid in self._span_by_note_id
-        }
+        if self._edit_mode:
+            active_lines = {self.textCursor().blockNumber()}
+        else:
+            active_lines = {
+                self._span_by_note_id[nid].line_index
+                for nid in self._selected_note_ids
+                if nid in self._span_by_note_id
+            }
 
         font = QFont(self.font())
         font.setPointSize(8)
@@ -835,20 +1031,27 @@ class YassLyricsEdit(QPlainTextEdit):
 
 
 class YassLyricsPanel(QWidget):
-    """Complete right-side Lyrics tab combining controls, YassLyricsEdit, and selection footer."""
+    """Complete right-side Lyrics tab combining view/edit controls, YassLyricsEdit, and selection footer."""
 
     # (note_ids: list[int], granularity: str, auto_zoom: bool)
     selection_changed = Signal(object, str, bool)
+    lyrics_edited = Signal(object)  # Dict[int, str] mapping note_id -> new_text
     play_selection_requested = Signal()
+
+    _VIEW_HINT = "Click: syllable  •  Double-click: word  •  Gutter / 3×: line  •  Drag: range"
+    _EDIT_HINT = "Space: new word  •  · (Alt+.): split syllable  •  Ctrl+Enter: apply  •  Esc: cancel"
 
     def __init__(self, parent: Optional[QWidget] = None):
         super().__init__(parent)
+        self._project: Optional[SongProject] = None
+        self._issues: List[HygieneIssue] = []
+        self._last_selected_note_ids: List[int] = []
 
         v = QVBoxLayout(self)
         v.setContentsMargins(10, 8, 10, 8)
         v.setSpacing(7)
 
-        # Top control strip
+        # Top control strip (switches cleanly between View controls and Edit controls)
         top = QHBoxLayout()
         top.setSpacing(5)
 
@@ -867,33 +1070,145 @@ class YassLyricsPanel(QWidget):
             "Automatically fit the Piano-Roll horizontally to the selected syllable, word, or lines"
         )
 
-        self.btn_play_sel = QPushButton("▶ Selection")
+        self.btn_edit = QPushButton("Edit")
+        self.btn_edit.setProperty("role", "pill")
+        self.btn_edit.setToolTip(
+            "Edit lyrics text directly (Space = new word, · = intra-word syllable boundary)"
+        )
+        self.btn_edit.clicked.connect(self.enter_edit_mode)
+
+        self.btn_play_sel = QPushButton("▶ Play")
         self.btn_play_sel.setProperty("role", "pill")
         self.btn_play_sel.setToolTip("Play selected syllables, words, or lines (Enter)")
         self.btn_play_sel.clicked.connect(self.play_selection_requested.emit)
 
+        self.btn_insert_sep = QPushButton(f"Insert {SYLLABLE_SEP}")
+        self.btn_insert_sep.setProperty("role", "pill")
+        self.btn_insert_sep.setToolTip(f"Insert intra-word syllable separator '{SYLLABLE_SEP}' (Alt+.)")
+        self.btn_insert_sep.clicked.connect(self._insert_syllable_sep)
+
+        self.btn_cancel = QPushButton("Cancel")
+        self.btn_cancel.setProperty("role", "pill")
+        self.btn_cancel.setToolTip("Discard unsaved lyrics changes (Esc)")
+        self.btn_cancel.clicked.connect(self.cancel_edit_mode)
+
+        self.btn_apply = QPushButton("Apply")
+        self.btn_apply.setProperty("role", "primary")
+        self.btn_apply.setToolTip("Apply edited lyrics to notes (Ctrl+Enter)")
+        self.btn_apply.clicked.connect(self.apply_edit_mode)
+
+        self._view_controls = (self.btn_sep, self.btn_autozoom, self.btn_edit, self.btn_play_sel)
+        self._edit_controls = (self.btn_insert_sep, self.btn_cancel, self.btn_apply)
+
         top.addWidget(self.btn_sep)
         top.addWidget(self.btn_autozoom)
+        top.addWidget(self.btn_insert_sep)
         top.addStretch(1)
+        top.addWidget(self.btn_edit)
         top.addWidget(self.btn_play_sel)
+        top.addWidget(self.btn_cancel)
+        top.addWidget(self.btn_apply)
         v.addLayout(top)
+
+        for btn in self._edit_controls:
+            btn.setVisible(False)
 
         # Main Yass Lyrics editor
         self.editor = YassLyricsEdit(self)
         self.editor.selection_activated.connect(self._on_editor_selection)
         self.editor.play_selection_requested.connect(self.play_selection_requested.emit)
+        self.editor.apply_edit_requested.connect(self.apply_edit_mode)
+        self.editor.cancel_edit_requested.connect(self.cancel_edit_mode)
+        self.editor.textChanged.connect(self._on_edit_text_changed)
         v.addWidget(self.editor, 1)
 
-        # Selection readout + gesture hint
+        # Selection / Edit status readout + gesture hint
         self.lbl_selection = QLabel("No selection")
         self.lbl_selection.setProperty("role", "badge-info")
         self.lbl_selection.setWordWrap(True)
         v.addWidget(self.lbl_selection)
 
-        hint = QLabel("Click: syllable  •  Double-click: word  •  Gutter / 3×: line  •  Drag: range")
-        hint.setWordWrap(True)
-        hint.setProperty("role", "muted")
-        v.addWidget(hint)
+        self._lbl_hint = QLabel(self._VIEW_HINT)
+        self._lbl_hint.setWordWrap(True)
+        self._lbl_hint.setProperty("role", "muted")
+        v.addWidget(self._lbl_hint)
+
+    @property
+    def is_editing(self) -> bool:
+        return self.editor.is_edit_mode
+
+    def _set_badge_role(self, role: str) -> None:
+        if self.lbl_selection.property("role") != role:
+            self.lbl_selection.setProperty("role", role)
+            self.lbl_selection.style().unpolish(self.lbl_selection)
+            self.lbl_selection.style().polish(self.lbl_selection)
+
+    def _sync_mode_ui(self, editing: bool) -> None:
+        for btn in self._view_controls:
+            btn.setVisible(not editing)
+        for btn in self._edit_controls:
+            btn.setVisible(editing)
+        self._lbl_hint.setText(self._EDIT_HINT if editing else self._VIEW_HINT)
+        if not editing:
+            self._set_badge_role("badge-info")
+            self.lbl_selection.setToolTip("")
+            self.lbl_selection.setText(self.editor.describe_selection(self._last_selected_note_ids))
+
+    def enter_edit_mode(self) -> None:
+        if self.is_editing or self._project is None or not self._project.notes:
+            return
+        self.editor.set_edit_mode(True)
+        self._sync_mode_ui(True)
+        self._update_edit_status()
+
+    def cancel_edit_mode(self) -> None:
+        if not self.is_editing:
+            return
+        self.editor.set_edit_mode(False)
+        self._sync_mode_ui(False)
+
+    def apply_edit_mode(self) -> None:
+        if not self.is_editing:
+            return
+        updates: Dict[int, str] = {}
+        if self._project is not None:
+            updates, _warnings = map_edited_lyrics_to_note_updates(
+                self._project, self.editor.toPlainText()
+            )
+        self.editor.set_edit_mode(False)
+        self._sync_mode_ui(False)
+        if updates:
+            self.lyrics_edited.emit(updates)
+
+    def _insert_syllable_sep(self) -> None:
+        if not self.is_editing:
+            return
+        self.editor.insertPlainText(SYLLABLE_SEP)
+        self.editor.setFocus()
+
+    def _on_edit_text_changed(self) -> None:
+        if self.is_editing and not self.editor._updating:
+            self._update_edit_status()
+
+    def _update_edit_status(self) -> None:
+        if not self.is_editing or self._project is None:
+            return
+        updates, warnings = map_edited_lyrics_to_note_updates(
+            self._project, self.editor.toPlainText()
+        )
+        if warnings:
+            self._set_badge_role("badge-warn")
+            extra = f" (+{len(warnings) - 1} more)" if len(warnings) > 1 else ""
+            self.lbl_selection.setText(f"⚠ {warnings[0]}{extra}")
+            self.lbl_selection.setToolTip("\n".join(warnings))
+        elif updates:
+            self._set_badge_role("badge-ok")
+            self.lbl_selection.setText(f"Ready: {len(updates)} syllable(s) changed")
+            self.lbl_selection.setToolTip("")
+        else:
+            self._set_badge_role("badge-info")
+            self.lbl_selection.setText("Editing lyrics — no changes yet")
+            self.lbl_selection.setToolTip("")
 
     def refresh(
         self,
@@ -903,14 +1218,27 @@ class YassLyricsPanel(QWidget):
         *,
         scroll_to_selection: bool = False,
     ) -> None:
+        project_changed = self._project is not None and project is not self._project
+        self._project = project
+        self._issues = issues
+        self._last_selected_note_ids = list(selected_note_ids)
+
+        if self.is_editing and project_changed:
+            self.cancel_edit_mode()
+
         self.editor.refresh(
             project,
             issues,
             selected_note_ids,
             scroll_to_selection=scroll_to_selection,
         )
-        self.lbl_selection.setText(self.editor.describe_selection(selected_note_ids))
+        self.btn_edit.setEnabled(bool(project.notes))
         self.btn_play_sel.setEnabled(bool(selected_note_ids))
+        if self.is_editing:
+            self._update_edit_status()
+        else:
+            self._set_badge_role("badge-info")
+            self.lbl_selection.setText(self.editor.describe_selection(selected_note_ids))
 
     def set_playhead_note(self, note_id: Optional[int]) -> None:
         self.editor.set_playhead_note(note_id)
@@ -919,6 +1247,7 @@ class YassLyricsPanel(QWidget):
         self.editor.set_show_syllable_sep(enabled)
 
     def _on_editor_selection(self, note_ids: List[int], granularity: str) -> None:
+        self._last_selected_note_ids = list(note_ids)
         self.lbl_selection.setText(self.editor.describe_selection(note_ids))
         self.btn_play_sel.setEnabled(bool(note_ids))
         self.selection_changed.emit(note_ids, granularity, self.btn_autozoom.isChecked())

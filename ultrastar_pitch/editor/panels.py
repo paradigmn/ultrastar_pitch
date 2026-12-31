@@ -524,6 +524,7 @@ class InspectorPanel(QTabWidget):
     graphics_card_requested = Signal()
     options_changed = Signal()
     lyrics_selection_changed = Signal(object, str, bool)    # note_ids, granularity, auto_zoom
+    lyrics_edited = Signal(object)                          # Dict[int, str] of note_id -> new_text
     play_selection_requested = Signal()
 
     def __init__(self, parent: Optional[QWidget] = None):
@@ -715,6 +716,7 @@ class InspectorPanel(QTabWidget):
         self.lyrics_panel = YassLyricsPanel(self)
         self.lyrics_panel.selection_changed.connect(self.lyrics_selection_changed.emit)
         self.lyrics_panel.play_selection_requested.connect(self.play_selection_requested.emit)
+        self.lyrics_panel.lyrics_edited.connect(self.lyrics_edited.emit)
         self.addTab(self.lyrics_panel, "Lyrics")
 
     # ---- Tab 3: Unified AI Workflow (Pitch, Timing, Retime, Batch, Models) #

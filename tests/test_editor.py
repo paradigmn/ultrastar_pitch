@@ -2143,3 +2143,105 @@ def test_open_recent_menu_tracks_opens_saves_missing_and_clear(qapp, tmp_path, m
         assert len(acts_after) == 1 and not acts_after[0].isEnabled()
     finally:
         win.close()
+
+
+def test_lyrics_tab_edit_mode_roundtrip_apply_undo_and_cancel(qapp):
+    """Lyrics tab Edit mode allows lossless syllable editing, handles syllable-count diffs, and supports Undo/Cancel."""
+    from ultrastar_pitch.editor.lyrics_panel import (
+        format_line_for_lyrics_edit,
+        map_edited_lyrics_to_note_updates,
+        parse_edited_lyrics_line,
+    )
+    from ultrastar_pitch.editor.models import Note, SongLine, SongProject
+    from ultrastar_pitch.editor.window import SongEditorWindow
+
+    proj = SongProject(
+        headers={"#TITLE": "LyricEdit", "#ARTIST": "Author", "#BPM": "200", "#GAP": "0"},
+        bpm=200.0,
+        gap_ms=0.0,
+        notes=[
+            Note(id=1, kind=":", start=0, duration=3, pitch=0, text="In", line_index=0),
+            Note(id=2, kind=":", start=4, duration=3, pitch=2, text=" the", line_index=0),
+            Note(id=3, kind=":", start=8, duration=3, pitch=4, text=" qui", line_index=0),
+            Note(id=4, kind=":", start=12, duration=3, pitch=4, text="et", line_index=0),
+            Note(id=5, kind=":", start=20, duration=3, pitch=5, text="Mid-", line_index=1),
+            Note(id=6, kind=":", start=24, duration=3, pitch=7, text="night", line_index=1),
+            Note(id=7, kind=":", start=28, duration=3, pitch=7, text="~", line_index=1),
+        ],
+        lines=[SongLine(index=0, break_beat=None), SongLine(index=1, break_beat=16)],
+    )
+
+    # 1. Pure lossless round-trip on multi-syllable, hyphenated, and melisma notes
+    line0_txt = format_line_for_lyrics_edit(proj.notes_in_line(0))
+    line1_txt = format_line_for_lyrics_edit(proj.notes_in_line(1))
+    assert line0_txt == "In the qui·et"
+    assert line1_txt == "Mid-·night·~"
+    assert parse_edited_lyrics_line(line0_txt) == ["In", " the", " qui", "et"]
+    assert parse_edited_lyrics_line(line1_txt) == ["Mid-", "night", "~"]
+    no_changes, warns = map_edited_lyrics_to_note_updates(proj, f"{line0_txt}\n{line1_txt}")
+    assert no_changes == {} and warns == []
+
+    # 2. Interactive Edit -> Modify -> Apply -> Ctrl+Z Undo -> Cancel in SongEditorWindow
+    from PySide6.QtCore import Qt
+    from PySide6.QtGui import QKeyEvent
+    from PySide6.QtWidgets import QApplication
+
+    win = SongEditorWindow(proj)
+    try:
+        lp = win.inspector.lyrics_panel
+        win.inspector.setCurrentWidget(lp)
+        win.show()
+        qapp.processEvents()
+        assert not lp.is_editing and lp.editor.isReadOnly()
+
+        lp.enter_edit_mode()
+        qapp.processEvents()
+        assert lp.is_editing and not lp.editor.isReadOnly()
+        assert lp.btn_apply.isVisible() and lp.btn_cancel.isVisible()
+        assert lp.btn_insert_sep.isVisible() and not lp.btn_edit.isVisible()
+        assert lp.editor.toPlainText() == "In the qui·et\nMid-·night·~"
+
+        # Typing global shortcut keys ('g', Space) in Edit mode must NOT alter note kind or start playback
+        lp.editor.setFocus()
+        qapp.processEvents()
+        g_ev = QKeyEvent(QKeyEvent.Type.KeyPress, Qt.Key.Key_G, Qt.KeyboardModifier.NoModifier, "g")
+        QApplication.sendEvent(lp.editor, g_ev)
+        assert win.project.note_by_id(1).kind == ":"
+
+        # Syllable count mismatch warning: fewer syllables -> padded with '~', extra -> merged into last
+        lp.editor.setPlainText("In the night\nOne two three four")
+        assert "padded with '~'" in lp.lbl_selection.text()
+        mismatch_updates, mismatch_warns = map_edited_lyrics_to_note_updates(
+            win.project, lp.editor.toPlainText()
+        )
+        assert len(mismatch_warns) == 2
+        assert mismatch_updates[4] == "~"
+        assert mismatch_updates[7] == " three four"
+
+        # Edit both lines with matching syllable counts & apply via Ctrl+Enter
+        lp.editor.setPlainText("On a si·lent\nStar-·light·glow")
+        assert "syllable(s) changed" in lp.lbl_selection.text()
+        ctrl_enter = QKeyEvent(
+            QKeyEvent.Type.KeyPress, Qt.Key.Key_Return, Qt.KeyboardModifier.ControlModifier
+        )
+        QApplication.sendEvent(lp.editor, ctrl_enter)
+
+        assert not lp.is_editing and lp.editor.isReadOnly()
+        assert [n.text for n in win.project.notes_in_line(0)] == ["On", " a", " si", "lent"]
+        assert [n.text for n in win.project.notes_in_line(1)] == ["Star-", "light", "glow"]
+
+        # Single Ctrl+Z reverts the entire lyrics edit batch cleanly
+        win.undo_stack.undo()
+        assert [n.text for n in win.project.notes_in_line(0)] == ["In", " the", " qui", "et"]
+        assert [n.text for n in win.project.notes_in_line(1)] == ["Mid-", "night", "~"]
+
+        # Escape discards unsaved edits
+        lp.enter_edit_mode()
+        lp.editor.setPlainText("DISCARDED\nTEXT")
+        esc = QKeyEvent(QKeyEvent.Type.KeyPress, Qt.Key.Key_Escape, Qt.KeyboardModifier.NoModifier)
+        QApplication.sendEvent(lp.editor, esc)
+        assert not lp.is_editing
+        assert [n.text for n in win.project.notes_in_line(0)] == ["In", " the", " qui", "et"]
+    finally:
+        win.project.modified = False
+        win.close()

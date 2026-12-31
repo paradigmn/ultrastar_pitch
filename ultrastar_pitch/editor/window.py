@@ -621,6 +621,7 @@ class SongEditorWindow(QMainWindow):
         self.inspector.graphics_card_requested.connect(self._open_gpu_dialog)
         self.inspector.options_changed.connect(self._update_detect_tooltip)
         self.inspector.lyrics_selection_changed.connect(self._on_lyrics_selection)
+        self.inspector.lyrics_edited.connect(self._commit_lyrics_edit)
         self.inspector.play_selection_requested.connect(self._play_selected_notes)
         self._update_detect_tooltip()
 
@@ -845,6 +846,21 @@ class SongEditorWindow(QMainWindow):
         new_state = (note.start, note.duration, note.pitch, note.kind, new_text)
         self._commit_note_edit(note.id, old_state, new_state, "Edit syllable text")
         self.transport.hide_job(f"Updated syllable text: '{new_text}' (Ctrl+Z to undo)")
+
+    def _commit_lyrics_edit(self, updates: dict) -> None:
+        if not updates:
+            return
+        old_notes = copy.deepcopy(self.project.notes)
+        new_notes = copy.deepcopy(self.project.notes)
+        changed = 0
+        for n in new_notes:
+            if n.id in updates and updates[n.id] != n.text:
+                n.text = str(updates[n.id])
+                changed += 1
+        if changed == 0:
+            return
+        self._commit_notes_batch_edit(old_notes, new_notes, "Edit lyrics")
+        self.transport.hide_job(f"Updated lyrics on {changed} note(s) (Ctrl+Z to undo)")
 
     def _commit_notes_batch_edit(
         self, old_notes: List[Note], new_notes: List[Note], description: str
@@ -2724,6 +2740,8 @@ class SongEditorWindow(QMainWindow):
             if fw is not None and obj is not fw:
                 return False
             if isinstance(fw, YassLyricsEdit):
+                if not fw.isReadOnly():
+                    return False
                 # In the read-only Lyrics view, let arrows/Shift+arrows/Ctrl+A/C/Enter navigate
                 # & select text while keeping Space/B/P/N (with Shift/Ctrl MIDI modifiers) & G/F/R/1/2/3 active!
                 key = event.key()
