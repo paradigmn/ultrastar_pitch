@@ -10,6 +10,7 @@ import argparse
 import copy
 import math
 import os
+import shutil
 import sys
 import threading
 from typing import List, Optional, Sequence, Tuple
@@ -72,6 +73,7 @@ from .models import (
     load_ultrastar_file,
     parse_version_tuple,
     pitch_to_name,
+    project_song_dir,
     save_ultrastar_file,
 )
 from .panels import InspectorPanel, LyricsStripPanel, TransportBar
@@ -600,6 +602,7 @@ class SongEditorWindow(QMainWindow):
         self.inspector.issue_clicked.connect(self._jump_to_issue)
         self.inspector.autofix_requested.connect(self._run_autofix)
         self.inspector.header_changed.connect(self._on_header_changed)
+        self.inspector.browse_media_requested.connect(self._browse_header_media)
         self.inspector.bpm_gap_changed.connect(self._on_bpm_gap_changed)
         self.inspector.detect_pitches_requested.connect(self._run_pitch_detection)
         self.inspector.create_from_lyrics_requested.connect(self._open_lyrics_dialog)
@@ -1148,6 +1151,80 @@ class SongEditorWindow(QMainWindow):
         self.project.modified = True
         self._refresh_all(select_note_id=self.roll.selected_note_id)
 
+    def _browse_header_media(self, key: str) -> None:
+        """Pick an image/video file for #COVER, #BACKGROUND, or #VIDEO and store a relative UltraStar path."""
+        song_dir = project_song_dir(self.project)
+        if not song_dir:
+            QMessageBox.information(
+                self,
+                "Save Song First",
+                f"Please save the UltraStar song file first (Ctrl+S) so {key} can be stored relative to the song folder.",
+            )
+            return
+        if key == "#VIDEO":
+            title = "Select Song Video (#VIDEO)"
+            flt = "Video files (*.mp4 *.webm *.mkv *.avi *.mov *.m4v);;All files (*)"
+        elif key == "#BACKGROUND":
+            title = "Select Background Image (#BACKGROUND)"
+            flt = "Images (*.png *.jpg *.jpeg *.webp *.bmp);;All files (*)"
+        else:
+            title = "Select Cover Image (#COVER)"
+            flt = "Images (*.jpg *.jpeg *.png *.webp *.bmp);;All files (*)"
+        chosen, _ = QFileDialog.getOpenFileName(self, title, song_dir, flt)
+        if chosen:
+            self._assign_header_media_file(key, chosen)
+
+    def _assign_header_media_file(self, key: str, chosen_path: str, *, allow_overwrite_prompt: bool = True) -> bool:
+        """Link or copy `chosen_path` into the song folder and update `key` (#COVER/#BACKGROUND/#VIDEO)."""
+        song_dir = project_song_dir(self.project)
+        if not song_dir or not os.path.isfile(chosen_path):
+            return False
+        real_dir = os.path.realpath(song_dir)
+        real_src = os.path.realpath(chosen_path)
+
+        copied = False
+        try:
+            in_song_dir = os.path.commonpath([real_dir, real_src]) == real_dir
+        except ValueError:
+            in_song_dir = False
+
+        if in_song_dir:
+            rel_name = os.path.relpath(real_src, real_dir).replace("\\", "/")
+        else:
+            ext = os.path.splitext(chosen_path)[1].lower()
+            if key == "#COVER":
+                default_name = f"cover{ext}" if ext else "cover.jpg"
+            elif key == "#BACKGROUND":
+                default_name = f"background{ext}" if ext else "background.png"
+            else:
+                default_name = os.path.basename(chosen_path)
+            dest = os.path.join(song_dir, default_name)
+            if os.path.exists(dest) and os.path.realpath(dest) != real_src:
+                alt_name = os.path.basename(chosen_path)
+                if allow_overwrite_prompt:
+                    ans = QMessageBox.question(
+                        self,
+                        "Overwrite Existing File?",
+                        f"'{default_name}' already exists in the song folder.\n\n"
+                        f"Replace it with '{alt_name}'?",
+                        QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                        QMessageBox.StandardButton.No,
+                    )
+                    if ans != QMessageBox.StandardButton.Yes:
+                        return False
+            try:
+                shutil.copy2(chosen_path, dest)
+            except OSError as err:
+                QMessageBox.warning(self, "Could Not Copy File", f"Could not copy '{chosen_path}':\n{err}")
+                return False
+            rel_name = default_name
+            copied = True
+
+        self._on_header_changed(key, rel_name)
+        verb = "Copied to song folder and set" if copied else "Set"
+        self.transport.hide_job(f"{verb} {key} to '{rel_name}'")
+        return True
+
     def _refresh_voice_switcher(self) -> None:
         if not self.project.is_duet:
             self._voice_host.setVisible(False)
@@ -1618,8 +1695,21 @@ class SongEditorWindow(QMainWindow):
         elif line_index is not None:
             self._jump_to_line(line_index)
         else:
-            # Header issue -> switch to Song & Pipeline tab
-            self.inspector.show_song_tab()
+            # Header issue -> switch to Song tab and focus the affected header if possible
+            matching_key: Optional[str] = None
+            sel_item = self.inspector.issue_list.currentItem()
+            if sel_item is not None:
+                idx = sel_item.data(Qt.ItemDataRole.UserRole)
+                if idx is not None and 0 <= idx < len(self._issues):
+                    msg = self._issues[idx].message
+                    for hdr in ("#COVER", "#BACKGROUND", "#VIDEO", "#VERSION", "#YEAR", "#LANGUAGE", "#GENRE"):
+                        if hdr in msg:
+                            matching_key = hdr
+                            break
+            if matching_key is not None:
+                self.inspector.focus_header_field(matching_key)
+            else:
+                self.inspector.show_song_tab()
 
     # ----------------------------------------------------------------------- #
     # Real-Time Audio Playback (Yass Space / Shift / Ctrl / B / P / N)

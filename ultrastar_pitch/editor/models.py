@@ -406,11 +406,42 @@ def _matches_float(raw: str, value: float) -> bool:
 # Real note_hygiene (DRC) integration
 # --------------------------------------------------------------------------- #
 
+def project_song_dir(project: SongProject) -> Optional[str]:
+    """Return the song directory on disk (from file_path or linked audio), or None if unsaved/virtual."""
+    if project.file_path:
+        d = os.path.dirname(os.path.abspath(project.file_path))
+        if os.path.isdir(d):
+            return d
+    if project.analysis.audio_mix_path:
+        d = os.path.dirname(os.path.abspath(project.analysis.audio_mix_path))
+        if os.path.isdir(d):
+            return d
+    return None
+
+
+def resolve_header_media_path(project: SongProject, key: str) -> Optional[str]:
+    """Resolve an UltraStar media header (#COVER, #BACKGROUND, #VIDEO) inside the song folder, or None."""
+    val = project.headers.get(key, "").strip()
+    if not val:
+        return None
+    proj_dir = project_song_dir(project)
+    if not proj_dir:
+        return None
+    probe = ProjectParser()
+    probe.proj_dir = proj_dir
+    probe.meta = dict(project.headers)
+    try:
+        resolved = probe._find_audio_file(key, val)
+        return resolved if os.path.isfile(resolved) else None
+    except ProjectParserError:
+        return None
+
+
 def _header_file_checker(project: SongProject):
     """Build a ProjectParser-compatible file existence checker for header assets (#COVER, #VIDEO, ...)."""
-    if not project.file_path:
+    proj_dir = project_song_dir(project)
+    if not proj_dir:
         return None
-    proj_dir = os.path.dirname(os.path.abspath(project.file_path))
     probe = ProjectParser()
     probe.proj_dir = proj_dir
     probe.meta = dict(project.headers)

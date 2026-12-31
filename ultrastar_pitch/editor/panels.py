@@ -55,6 +55,7 @@ from .models import (
     format_prob_pct,
     format_time,
     pitch_to_name,
+    resolve_header_media_path,
 )
 from .theme import COLORS
 
@@ -421,6 +422,7 @@ class InspectorPanel(QTabWidget):
     issue_clicked = Signal(object, object)                  # Optional[int] line_idx, Optional[int] note_id
     autofix_requested = Signal()
     header_changed = Signal(str, str)                       # key, value
+    browse_media_requested = Signal(str)                    # header key: '#COVER' | '#BACKGROUND' | '#VIDEO'
     bpm_gap_changed = Signal(float, float)
     detect_pitches_requested = Signal()
     create_from_lyrics_requested = Signal()
@@ -870,11 +872,91 @@ class InspectorPanel(QTabWidget):
         self.sp_gap.editingFinished.connect(self._on_bpm_gap_edited)
         hform.addRow("#GAP:", self.sp_gap)
         v.addWidget(hdr_grp)
+
+        # Media & Artwork (#COVER, #BACKGROUND, #VIDEO) with Browse / Clear and live previews
+        media_grp = QGroupBox("Media && Artwork")
+        mv = QVBoxLayout(media_grp)
+        mv.setSpacing(8)
+        self._media_status_lbls: Dict[str, QLabel] = {}
+        self._media_previews: Dict[str, Tuple[QLabel, int, int]] = {}
+        self._media_browse_btns: Dict[str, QPushButton] = {}
+        self._media_clear_btns: Dict[str, QPushButton] = {}
+
+        for key, label, placeholder, preview_size in (
+            ("#COVER", "Cover Image (#COVER)", "e.g. cover.jpg", (44, 44)),
+            ("#BACKGROUND", "Background Image (#BACKGROUND)", "e.g. background.png", (64, 36)),
+            ("#VIDEO", "Video (#VIDEO)", "e.g. video.mp4", None),
+        ):
+            hdr_row = QHBoxLayout()
+            hdr_row.setSpacing(6)
+            lbl = QLabel(label)
+            st = QLabel("Not set")
+            st.setProperty("role", "muted")
+            hdr_row.addWidget(lbl)
+            hdr_row.addStretch(1)
+            hdr_row.addWidget(st)
+            mv.addLayout(hdr_row)
+            self._media_status_lbls[key] = st
+
+            ctrl_row = QHBoxLayout()
+            ctrl_row.setSpacing(5)
+            if preview_size is not None:
+                pw, ph = preview_size
+                prev = QLabel("–")
+                prev.setFixedSize(pw, ph)
+                prev.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                prev.setStyleSheet(
+                    f"background-color: {COLORS['bg_base']}; border: 1px solid {COLORS['border']}; "
+                    f"border-radius: 4px; color: {COLORS['text_muted']}; font-size: 10px;"
+                )
+                ctrl_row.addWidget(prev)
+                self._media_previews[key] = (prev, pw, ph)
+
+            ed = QLineEdit()
+            ed.setPlaceholderText(placeholder)
+            ed.editingFinished.connect(lambda k=key, e=ed: self._on_header_edited(k, e.text()))
+            self._header_edits[key] = ed
+
+            btn_browse = QPushButton("Browse…")
+            btn_browse.setProperty("role", "pill")
+            btn_browse.setToolTip(
+                f"Pick a file for {key} (files outside the song folder are copied into the song folder)"
+            )
+            btn_browse.clicked.connect(lambda _checked=False, k=key: self.browse_media_requested.emit(k))
+            self._media_browse_btns[key] = btn_browse
+
+            btn_clear = QPushButton("×")
+            btn_clear.setFixedWidth(26)
+            btn_clear.setToolTip(f"Remove {key} header")
+            btn_clear.clicked.connect(lambda _checked=False, k=key: self._on_header_edited(k, ""))
+            self._media_clear_btns[key] = btn_clear
+
+            ctrl_row.addWidget(ed, 1)
+            ctrl_row.addWidget(btn_browse)
+            ctrl_row.addWidget(btn_clear)
+            mv.addLayout(ctrl_row)
+
+        media_hint = QLabel(
+            "Files outside the song folder are copied into the song folder using relative UltraStar paths "
+            "(e.g. cover.jpg, background.png)."
+        )
+        media_hint.setWordWrap(True)
+        media_hint.setProperty("role", "muted")
+        mv.addWidget(media_hint)
+        v.addWidget(media_grp)
         v.addStretch(1)
 
         scroll.setWidget(inner)
         self._song_tab = scroll
         self.addTab(scroll, "Song")
+
+    def focus_header_field(self, key: str) -> None:
+        """Switch to the Song tab and focus the given UltraStar header edit field if present."""
+        self.show_song_tab()
+        ed = self._header_edits.get(key.upper())
+        if ed is not None:
+            ed.setFocus()
+            ed.selectAll()
 
     def refresh_model_status(
         self,
@@ -1218,6 +1300,42 @@ class InspectorPanel(QTabWidget):
         self._ed_audio.setCursorPosition(0)
         self.sp_bpm.setValue(project.bpm)
         self.sp_gap.setValue(project.gap_ms)
+
+        has_song = not project.is_empty
+        for key in ("#COVER", "#BACKGROUND", "#VIDEO"):
+            val = project.headers.get(key, "").strip()
+            self._media_browse_btns[key].setEnabled(has_song)
+            self._media_clear_btns[key].setEnabled(bool(val))
+            st = self._media_status_lbls[key]
+            resolved = resolve_header_media_path(project, key) if val else None
+            if not val:
+                st.setText("Not set")
+                st.setProperty("role", "muted")
+            elif resolved:
+                st.setText("✓ Found")
+                st.setProperty("role", "badge-ok")
+            else:
+                st.setText("⚠ File not found")
+                st.setProperty("role", "badge-warn")
+            st.style().unpolish(st)
+            st.style().polish(st)
+
+            if key in self._media_previews:
+                prev, pw, ph = self._media_previews[key]
+                pm = QPixmap(resolved) if resolved else QPixmap()
+                if not pm.isNull():
+                    prev.setPixmap(
+                        pm.scaled(
+                            pw - 2,
+                            ph - 2,
+                            Qt.AspectRatioMode.KeepAspectRatio,
+                            Qt.TransformationMode.SmoothTransformation,
+                        )
+                    )
+                    prev.setText("")
+                else:
+                    prev.setPixmap(QPixmap())
+                    prev.setText("⚠" if val else "–")
 
     # ---- Signal handlers ------------------------------------------------- #
 

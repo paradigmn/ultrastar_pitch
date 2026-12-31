@@ -1796,3 +1796,74 @@ def test_double_click_splits_note_at_cursor_and_undo(qapp):
         assert win.roll._inline_editor.isVisible()
     finally:
         win.close()
+
+
+def test_song_tab_cover_and_background_media_and_drc_clear(qapp, tmp_path):
+    """Song tab exposes #COVER, #BACKGROUND, #VIDEO with copy-to-song-folder and live DRC validation."""
+    from PySide6.QtGui import QColor, QImage
+
+    from ultrastar_pitch.editor.models import load_ultrastar_file
+    from ultrastar_pitch.editor.window import SongEditorWindow
+
+    song_dir = tmp_path / "song"
+    song_dir.mkdir()
+    txt = song_dir / "notes.txt"
+    txt.write_text(
+        "#VERSION:1.1.0\n"
+        "#TITLE:Art Song\n"
+        "#ARTIST:Painter\n"
+        "#LANGUAGE:English\n"
+        "#GENRE:Pop\n"
+        "#YEAR:2024\n"
+        "#MP3:song.ogg\n"
+        "#COVER:cover.jpg\n"
+        "#BACKGROUND:background.png\n"
+        "#VIDEO:video.webm\n"
+        "#BPM:200\n"
+        "#GAP:0\n"
+        ": 0 4 0 La\n"
+        "E\n",
+        encoding="utf-8",
+    )
+
+    # External image outside song_dir + in-folder cover image
+    ext_dir = tmp_path / "pictures"
+    ext_dir.mkdir()
+    img = QImage(32, 32, QImage.Format.Format_RGB32)
+    img.fill(QColor("#38bdf8"))
+    ext_bg = ext_dir / "wallpaper.png"
+    assert img.save(str(ext_bg))
+    local_cov = song_dir / "my_cover.png"
+    assert img.save(str(local_cov))
+
+    win = SongEditorWindow(load_ultrastar_file(str(txt)))
+    try:
+        # Initially all 3 media files are missing in DRC & Song tab
+        missing_msgs = [i.message for i in win._issues if i.kind == "file_missing"]
+        assert any("#COVER" in m for m in missing_msgs)
+        assert any("#BACKGROUND" in m for m in missing_msgs)
+        assert any("#VIDEO" in m for m in missing_msgs)
+        assert "not found" in win.inspector._media_status_lbls["#BACKGROUND"].text().lower()
+
+        # 1. Pick external PNG for #BACKGROUND -> copied as background.png, clears #BACKGROUND DRC warning
+        assert win._assign_header_media_file("#BACKGROUND", str(ext_bg), allow_overwrite_prompt=False)
+        assert (song_dir / "background.png").is_file()
+        assert win.project.headers["#BACKGROUND"] == "background.png"
+        assert "Found" in win.inspector._media_status_lbls["#BACKGROUND"].text()
+        assert not win.inspector._media_previews["#BACKGROUND"][0].pixmap().isNull()
+        assert not any("#BACKGROUND" in i.message for i in win._issues)
+
+        # 2. Pick in-folder PNG for #COVER -> referenced directly relative to song_dir without copying
+        assert win._assign_header_media_file("#COVER", str(local_cov), allow_overwrite_prompt=False)
+        assert win.project.headers["#COVER"] == "my_cover.png"
+        assert "Found" in win.inspector._media_status_lbls["#COVER"].text()
+        assert not any("#COVER" in i.message for i in win._issues)
+
+        # 3. Clear #VIDEO via clear button -> removes header & clears DRC warning
+        win.inspector._media_clear_btns["#VIDEO"].click()
+        assert "#VIDEO" not in win.project.headers
+        assert win.inspector._media_status_lbls["#VIDEO"].text() == "Not set"
+        assert not any("#VIDEO" in i.message for i in win._issues)
+    finally:
+        win.project.modified = False
+        win.close()
