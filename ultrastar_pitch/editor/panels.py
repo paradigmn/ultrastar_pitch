@@ -329,15 +329,19 @@ class LyricsStripPanel(QFrame):
         )
         line = project.lines[active_line] if 0 <= active_line < len(project.lines) else None
         notes = project.notes_in_line(active_line)
-        b0, _ = project.line_beat_range(active_line)
-        t_str = format_time(project.beat_to_ms(b0))
-        sel_suffix = f"  •  {len(sel_set)} selected" if len(sel_set) > 1 else ""
-        voice_suffix = f"  •  P{line.voice}" if (project.is_duet and line is not None) else ""
-        self.line_title.setText(
-            f"LINE {active_line + 1}{voice_suffix}  •  {t_str}  •  {len(notes)} syllables{sel_suffix}"
-        )
+        if project.is_empty:
+            self.line_title.setText("NO SONG LOADED")
+            self.line_badge.setVisible(False)
+        else:
+            b0, _ = project.line_beat_range(active_line)
+            t_str = format_time(project.beat_to_ms(b0))
+            sel_suffix = f"  •  {len(sel_set)} selected" if len(sel_set) > 1 else ""
+            voice_suffix = f"  •  P{line.voice}" if (project.is_duet and line is not None) else ""
+            self.line_title.setText(
+                f"LINE {active_line + 1}{voice_suffix}  •  {t_str}  •  {len(notes)} syllables{sel_suffix}"
+            )
 
-        if line is not None and line.is_uncertain and line.risk is not None:
+        if not project.is_empty and line is not None and line.is_uncertain and line.risk is not None:
             self.line_badge.setText(f"⚠ Uncertain ({int(line.risk * 100)}%)")
             self.line_badge.setProperty("role", "badge-warn")
             self.line_badge.style().unpolish(self.line_badge)
@@ -383,9 +387,19 @@ class LyricsStripPanel(QFrame):
                 html_parts.append(esc)
 
         self._chips_layout.addStretch(1)
-        self.preview_lbl.setText("".join(html_parts))
+        if project.is_empty:
+            self.preview_lbl.setText(
+                f"<span style='color:{COLORS['text_muted']};'>"
+                "Open an UltraStar .txt file or create one from lyrics to view &amp; edit syllables here."
+                "</span>"
+            )
+        else:
+            self.preview_lbl.setText("".join(html_parts))
 
+        has_song = not project.is_empty
         has_sel = selected_note_id is not None
+        self.btn_insert.setEnabled(has_song)
+        self.btn_anchor.setEnabled(has_song)
         self.btn_delete.setEnabled(has_sel)
         self.btn_split.setEnabled(has_sel)
         self.btn_merge.setEnabled(has_sel)
@@ -1070,6 +1084,22 @@ class InspectorPanel(QTabWidget):
 
     def _refresh_line_section(self, project: SongProject, line_idx: int) -> None:
         if not (0 <= line_idx < len(project.lines)):
+            self.lbl_line_conf.setText("–")
+            self.lbl_line_conf.setProperty("role", "muted")
+            self.lbl_line_conf.style().unpolish(self.lbl_line_conf)
+            self.lbl_line_conf.style().polish(self.lbl_line_conf)
+            self.lbl_line_note.setText("No song loaded" if project.is_empty else "–")
+            self.sp_break.setEnabled(False)
+            self.sp_break.setValue(0)
+            self.ed_anchor.setText("")
+            self.ed_anchor.setPlaceholderText("e.g. 0:16.8")
+            self.lbl_note_anchor.setText("–")
+            self.lbl_ai_line.setText("Active line: –")
+            self.lbl_audio_tracks.setText(
+                "No song loaded (open an UltraStar .txt file or use Create from Lyrics…)"
+                if project.is_empty
+                else "No local audio file linked (#MP3 / #AUDIO)"
+            )
             return
         line = project.lines[line_idx]
         if line.risk is None:
@@ -1127,6 +1157,7 @@ class InspectorPanel(QTabWidget):
             self.lbl_audio_tracks.setText("No local audio file linked (#MP3 / #AUDIO)")
 
     def _refresh_hygiene_section(self, issues: List[HygieneIssue]) -> None:
+        is_empty = self._project is not None and self._project.is_empty
         errs = [i for i in issues if i.severity == "error"]
         styles = [i for i in issues if i.severity == "style"]
         fixable = [i for i in issues if i.fixable]
@@ -1139,9 +1170,17 @@ class InspectorPanel(QTabWidget):
         )
         hygiene_idx = self.indexOf(self._hygiene_tab)
         if hygiene_idx >= 0:
-            self.setTabText(hygiene_idx, f"DRC ({len(issues)})" if issues else "DRC ✓")
+            if is_empty:
+                self.setTabText(hygiene_idx, "DRC")
+            else:
+                self.setTabText(hygiene_idx, f"DRC ({len(issues)})" if issues else "DRC ✓")
 
         self.issue_list.clear()
+        if is_empty:
+            hint = QListWidgetItem("Open a song to run DRC structure and style checks.")
+            hint.setForeground(QColor(COLORS["text_muted"]))
+            self.issue_list.addItem(hint)
+            return
         if not issues:
             ok = QListWidgetItem("✓ No structure or style issues found.")
             ok.setForeground(QColor("#86efac"))
@@ -1466,7 +1505,7 @@ class TransportBar(QFrame):
         self.job_box.setVisible(False)
         h.addWidget(self.job_box)
 
-        self.status_lbl = QLabel("Ready  •  Demo song loaded")
+        self.status_lbl = QLabel("Ready  •  No song loaded")
         self.status_lbl.setProperty("role", "muted")
         h.addWidget(self.status_lbl)
 

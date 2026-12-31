@@ -786,8 +786,11 @@ class PianoRollWidget(QWidget):
         if self.show_harmonics:
             self._draw_selected_harmonic_guides(p, canvas_rect)
 
-        # 5. Playhead vertical line
-        self._draw_playhead_line(p, canvas_rect)
+        # 5. Playhead vertical line (or clean empty-state prompt when no song is loaded)
+        if self.project.is_empty:
+            self._draw_empty_state(p, canvas_rect)
+        else:
+            self._draw_playhead_line(p, canvas_rect)
 
         # 6. Drag HUD tooltip
         if self._drag_mode in ("move", "move_group", "resize_l", "resize_r") and self._drag_hud_text:
@@ -1106,6 +1109,52 @@ class PianoRollWidget(QWidget):
             p.setBrush(fill)
             p.setPen(QPen(border, 1.2, Qt.PenStyle.DashLine))
             p.drawRoundedRect(g_rect, 4.0, 4.0)
+
+    def _draw_empty_state(self, p: QPainter, rect: QRectF) -> None:
+        """Draw a clean, non-intrusive welcome prompt centered on the empty Piano Roll."""
+        card_w = min(500.0, max(280.0, rect.width() - 48.0))
+        card_h = 128.0
+        cx = rect.center().x()
+        cy = rect.center().y()
+        card = QRectF(cx - card_w * 0.5, cy - card_h * 0.5, card_w, card_h)
+
+        p.save()
+        p.setBrush(QColor(22, 26, 34, 232))
+        p.setPen(QPen(QColor(COLORS["border_strong"]), 1.2))
+        p.drawRoundedRect(card, 10.0, 10.0)
+
+        title_font = QFont(self.font())
+        title_font.setPointSize(13)
+        title_font.setWeight(QFont.Weight.DemiBold)
+        p.setFont(title_font)
+        p.setPen(QColor(COLORS["text_primary"]))
+        p.drawText(
+            QRectF(card.left() + 18.0, card.top() + 16.0, card.width() - 36.0, 26.0),
+            Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter,
+            "No Song Loaded",
+        )
+
+        body_font = QFont(self.font())
+        body_font.setPointSize(9)
+        p.setFont(body_font)
+        p.setPen(QColor(COLORS["text_secondary"]))
+        p.drawText(
+            QRectF(card.left() + 18.0, card.top() + 46.0, card.width() - 36.0, 44.0),
+            Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop | Qt.TextFlag.TextWordWrap,
+            "Open an UltraStar .txt file (Ctrl+O), drag & drop a .txt or audio file here,\n"
+            "or create a timed song via File → Create from Lyrics…",
+        )
+
+        hint_font = QFont(self.font())
+        hint_font.setPointSize(8)
+        p.setFont(hint_font)
+        p.setPen(QColor(COLORS["text_muted"]))
+        p.drawText(
+            QRectF(card.left() + 18.0, card.bottom() - 28.0, card.width() - 36.0, 20.0),
+            Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter,
+            "Tip: Try the built-in example anytime via File → Load Demo Song",
+        )
+        p.restore()
 
     def _note_colors(self, kind: str) -> Tuple[QColor, QColor]:
         mapping = {
@@ -1633,14 +1682,15 @@ class PianoRollWidget(QWidget):
                     p.drawText(pin, Qt.AlignmentFlag.AlignCenter, f"@{format_clock(line.anchor_ms)}")
 
         # Playhead triangular handle
-        px = self.ms_to_x(self.playhead_ms)
-        if ruler.left() - 8 <= px <= ruler.right() + 8:
-            tri = QPainterPath()
-            tri.moveTo(px - 6, self.RULER_HEIGHT - 12)
-            tri.lineTo(px + 6, self.RULER_HEIGHT - 12)
-            tri.lineTo(px, self.RULER_HEIGHT)
-            tri.closeSubpath()
-            p.fillPath(tri, QColor(COLORS["playhead"]))
+        if not self.project.is_empty:
+            px = self.ms_to_x(self.playhead_ms)
+            if ruler.left() - 8 <= px <= ruler.right() + 8:
+                tri = QPainterPath()
+                tri.moveTo(px - 6, self.RULER_HEIGHT - 12)
+                tri.lineTo(px + 6, self.RULER_HEIGHT - 12)
+                tri.lineTo(px, self.RULER_HEIGHT)
+                tri.closeSubpath()
+                p.fillPath(tri, QColor(COLORS["playhead"]))
 
         p.restore()
 

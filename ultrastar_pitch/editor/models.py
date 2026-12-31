@@ -238,6 +238,11 @@ class SongProject:
         return (ms - self.gap_ms) / self.ms_per_beat
 
     @property
+    def is_empty(self) -> bool:
+        """True for the blank startup workspace before any song or notes are loaded."""
+        return not self.notes and self.file_path is None and not self.headers
+
+    @property
     def total_beats(self) -> int:
         if not self.notes:
             return 128
@@ -245,10 +250,14 @@ class SongProject:
 
     @property
     def total_ms(self) -> float:
+        if self.is_empty:
+            return 0.0
         return max(self.analysis.duration_ms, self.beat_to_ms(self.total_beats))
 
     @property
     def title_display(self) -> str:
+        if self.is_empty:
+            return "No Song Loaded"
         artist = self.headers.get("#ARTIST", "").strip() or "Unknown"
         title = self.headers.get("#TITLE", "").strip() or "Untitled"
         return f"{artist} – {title}"
@@ -417,6 +426,8 @@ def _header_file_checker(project: SongProject):
 
 def check_hygiene(project: SongProject) -> List[HygieneIssue]:
     """Run ultrastar_pitch's real note_hygiene DRC (structure + style rules) on the editable project."""
+    if project.is_empty:
+        return []
     lines, body_start, line_map, _ = project.export_ultrastar_lines_with_map()
     raw_issues = note_hygiene.check_lines(lines, body_start, project.ms_per_beat, style=True)
 
@@ -823,6 +834,26 @@ def _synthesize_analysis(
         waveform_vocals=wave_vocals,
         rmvpe_pitch=rmvpe if synthesize_ai else [],
         onsets=onsets,
+    )
+
+
+def create_empty_project() -> SongProject:
+    """Create a blank workspace shown when launching the editor without a song file."""
+    return SongProject(
+        file_path=None,
+        headers={},
+        header_order=[],
+        bpm=120.0,
+        gap_ms=0.0,
+        version=(1, 1, 0),
+        encoding="utf-8",
+        notes=[],
+        lines=[],
+        voices=[1],
+        active_voice=None,
+        has_end_marker=True,
+        analysis=AnalysisData(duration_ms=0.0),
+        modified=False,
     )
 
 

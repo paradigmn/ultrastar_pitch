@@ -1585,3 +1585,36 @@ def test_toolbar_missing_models_notice_and_hide_pref(qapp, tmp_path, monkeypatch
         assert not win._act_missing_models.isVisible()
     finally:
         win.close()
+
+
+def test_empty_startup_workspace_and_load_demo_from_file_menu(qapp):
+    """Editor starts with a clean empty workspace; Demo Song can be loaded on demand from File menu."""
+    from ultrastar_pitch.editor.window import SongEditorWindow
+
+    win = SongEditorWindow()
+    try:
+        assert win.project.is_empty
+        assert win.project.notes == []
+        assert win.project.lines == []
+        assert win._issues == []
+        assert win.song_title_lbl.text() == "No song loaded"
+        assert win.inspector.tabText(win.inspector.indexOf(win.inspector._hygiene_tab)) == "DRC"
+        assert not win.lyrics_strip.btn_insert.isEnabled()
+        assert not win._bg_buttons["waveform"].isEnabled()
+        assert not win._overlay_buttons["show_rmvpe"].isEnabled()
+        assert not win._save_file()
+
+        # File -> Load Demo Song populates the workspace on demand
+        from PySide6.QtWidgets import QMenu
+
+        file_menu = next(m for m in win.menuBar().findChildren(QMenu) if m.title() == "File")
+        demo_act = next(a for a in file_menu.actions() if a.text() == "Load Demo Song")
+        demo_act.trigger()
+
+        assert not win.project.is_empty
+        assert len(win.project.notes) > 20
+        assert "Demo" in win.song_title_lbl.text()
+        assert win.lyrics_strip.btn_insert.isEnabled()
+        assert win._overlay_buttons["show_rmvpe"].isChecked()
+    finally:
+        win.close()

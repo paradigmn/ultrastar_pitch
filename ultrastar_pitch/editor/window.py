@@ -63,6 +63,7 @@ from .models import (
     apply_hygiene_fixes,
     check_hygiene,
     create_demo_song,
+    create_empty_project,
     format_clock,
     format_prob_pct,
     load_ultrastar_file,
@@ -108,7 +109,7 @@ class SongEditorWindow(QMainWindow):
     def __init__(self, project: Optional[SongProject] = None, detection_pipeline=None):
         super().__init__()
         self.detection_pipeline = detection_pipeline
-        self.project: SongProject = project or create_demo_song()
+        self.project: SongProject = project if project is not None else create_empty_project()
         self.undo_stack = QUndoStack(self)
         self._header_dirty = False
         self._issues = check_hygiene(self.project)
@@ -157,13 +158,17 @@ class SongEditorWindow(QMainWindow):
         # Select an interesting initial note in line 2 (index 2: uncertain line + RMVPE mismatch!)
         # and frame lines 1..2 cleanly in multi-line view
         initial_note = self.project.notes[0].id if self.project.notes else None
-        if self.project.file_path is None:
+        if self.project.file_path is None and not self.project.is_empty:
             for n in self.project.notes:
                 if n.text.strip() == "time":
                     initial_note = n.id
                     break
         self._refresh_all(select_note_id=initial_note, ensure_visible=False)
-        if self.project.file_path is None:
+        if self.project.is_empty:
+            self.roll.set_playhead_ms(0.0)
+            self._update_clock(0.0)
+            self.transport.hide_job("Ready  •  Open an UltraStar .txt file or drop one here")
+        elif self.project.file_path is None:
             self._sync_overlays(auto_enable=("show_rmvpe", "show_onsets", "show_original_ghosts"))
             self.roll.px_per_beat = 11.5
             self.roll.center_on_line(2, fit_zoom=False)
@@ -207,7 +212,7 @@ class SongEditorWindow(QMainWindow):
         self.act_create_lyrics.triggered.connect(self._open_lyrics_dialog)
         m_file.addAction(self.act_create_lyrics)
 
-        act_demo = QAction("Restore Demo Song", self)
+        act_demo = QAction("Load Demo Song", self)
         act_demo.triggered.connect(self._load_demo)
         m_file.addAction(act_demo)
 
@@ -635,18 +640,25 @@ class SongEditorWindow(QMainWindow):
             self.roll.select_note(select_note_id, ensure_visible=ensure_visible)
 
         mod = " •" if self.project.modified else ""
-        self.setWindowTitle(f"{self.project.title_display}{mod} – ultrastar_pitch {__version__}")
-        self.song_title_lbl.setText(f"{self.project.title_display}{mod}")
-        fmt_tag = (
-            f"v{'.'.join(str(x) for x in self.project.version)}"
-            if self.project.version is not None
-            else "legacy"
-        )
-        duet_tag = f"  •  Duet ({'/'.join(f'P{v}' for v in self.project.voices)})" if self.project.is_duet else ""
-        self.song_meta_lbl.setText(
-            f"BPM {self.project.bpm:g}  •  GAP {self.project.gap_ms:g} ms  •  "
-            f"{len(self.project.lines)} lines  •  {len(self.project.notes)} notes  •  {fmt_tag}{duet_tag}"
-        )
+        if self.project.is_empty:
+            self.setWindowTitle(f"ultrastar_pitch {__version__} – Song Editor")
+            self.song_title_lbl.setText("No song loaded")
+            self.song_meta_lbl.setText(
+                "File → Open UltraStar File… (Ctrl+O)  •  File → Create from Lyrics…  •  or drag & drop a file"
+            )
+        else:
+            self.setWindowTitle(f"{self.project.title_display}{mod} – ultrastar_pitch {__version__}")
+            self.song_title_lbl.setText(f"{self.project.title_display}{mod}")
+            fmt_tag = (
+                f"v{'.'.join(str(x) for x in self.project.version)}"
+                if self.project.version is not None
+                else "legacy"
+            )
+            duet_tag = f"  •  Duet ({'/'.join(f'P{v}' for v in self.project.voices)})" if self.project.is_duet else ""
+            self.song_meta_lbl.setText(
+                f"BPM {self.project.bpm:g}  •  GAP {self.project.gap_ms:g} ms  •  "
+                f"{len(self.project.lines)} lines  •  {len(self.project.notes)} notes  •  {fmt_tag}{duet_tag}"
+            )
         self._refresh_voice_switcher()
 
         sel_ids = self.roll.ordered_selected_note_ids()
@@ -2226,8 +2238,12 @@ class SongEditorWindow(QMainWindow):
         target_id = next((n.id for n in self.project.notes if n.text.strip() == "time"), None)
         self._refresh_all(select_note_id=target_id, ensure_visible=True)
         self._sync_overlays(auto_enable=("show_rmvpe", "show_onsets", "show_original_ghosts"))
+        self.roll.px_per_beat = 11.5
+        self.roll.center_on_line(2, fit_zoom=False)
+        self.roll.set_playhead_ms(self.project.beat_to_ms(124))
+        self._update_clock(self.roll.playhead_ms)
         self._begin_audio_load()
-        self.transport.hide_job("Demo song restored")
+        self.transport.hide_job("Demo song loaded")
 
     def _save_to_path(self, path: str) -> bool:
         apply_fixes = self.inspector.chk_fix_all.isChecked()
@@ -2247,11 +2263,17 @@ class SongEditorWindow(QMainWindow):
         return True
 
     def _save_file(self) -> bool:
+        if self.project.is_empty:
+            self.transport.hide_job("No song loaded to save")
+            return False
         if self.project.file_path:
             return self._save_to_path(self.project.file_path)
         return self._save_file_as()
 
     def _save_file_as(self) -> bool:
+        if self.project.is_empty:
+            self.transport.hide_job("No song loaded to save")
+            return False
         if self.project.file_path:
             suggested = self.project.file_path
         elif self.project.analysis.audio_mix_path:
@@ -2685,9 +2707,11 @@ def launch_editor(
             project = load_ultrastar_file(initial_file)
         except Exception as err:
             load_error = str(err)
-            project = create_demo_song()
-    else:
+            project = create_empty_project()
+    elif screenshot_dir:
         project = create_demo_song()
+    else:
+        project = create_empty_project()
 
     win = SongEditorWindow(project=project, detection_pipeline=detection_pipeline)
     win.show()
@@ -2696,7 +2720,7 @@ def launch_editor(
         QMessageBox.warning(
             win,
             "Could Not Open Note File",
-            f"Could not read '{initial_file}':\n{load_error}\n\nOpened the demo workspace instead.",
+            f"Could not read '{initial_file}':\n{load_error}\n\nOpened an empty workspace instead.",
         )
 
     if screenshot_dir:
