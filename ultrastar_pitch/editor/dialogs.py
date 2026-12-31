@@ -391,12 +391,12 @@ class MissingModelsPromptDialog(QDialog):
         sideload.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         v.addWidget(sideload)
 
-        self.chk_dont_show = QCheckBox("Don't show this reminder on startup again")
+        self.chk_dont_show = QCheckBox("Hide notice in toolbar")
         v.addWidget(self.chk_dont_show)
 
         footer = QHBoxLayout()
         footer.addStretch(1)
-        self.btn_later = QPushButton("Later")
+        self.btn_later = QPushButton("Close")
         self.btn_later.clicked.connect(self.reject)
         self.btn_manage = QPushButton("Manage Models…")
         self.btn_manage.setProperty("role", "primary")
@@ -410,6 +410,21 @@ class MissingModelsPromptDialog(QDialog):
     def _on_manage_clicked(self) -> None:
         self.open_models_requested = True
         self.accept()
+
+
+def missing_models_tooltip(missing_keys: Sequence[str]) -> str:
+    """Build a concise multi-line tooltip summarizing missing optional models & unlocked features."""
+    lines = ["Optional offline AI models not installed yet (click for details / sideloading):"]
+    for key in missing_keys:
+        info = MissingModelsPromptDialog._MODEL_FEATURES.get(key)
+        if not info:
+            continue
+        title, bullets = info
+        size_mb = sum(f.size for f in model_download.MODELS[key]) / 1e6
+        lines.append(f"\n• {title} (~{size_mb:.0f} MB):")
+        for bullet in bullets:
+            lines.append(f"   – {bullet}")
+    return "\n".join(lines)
 
 
 EDITOR_PREFS_FILE = "editor_prefs.json"

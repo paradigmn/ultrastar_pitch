@@ -51,6 +51,7 @@ from .dialogs import (
     ModelsDialog,
     ShortcutsDialog,
     load_editor_prefs,
+    missing_models_tooltip,
     missing_optional_models,
     save_editor_prefs,
 )
@@ -449,6 +450,13 @@ class SongEditorWindow(QMainWindow):
         spacer = QWidget()
         spacer.setSizePolicy(spacer.sizePolicy().horizontalPolicy().Expanding, spacer.sizePolicy().verticalPolicy())
         tb.addWidget(spacer)
+
+        # Non-intrusive red-highlighted notice when optional offline AI models are missing
+        self.btn_missing_models = QPushButton("")
+        self.btn_missing_models.setProperty("role", "alert-pill")
+        self.btn_missing_models.clicked.connect(self._open_missing_models_info)
+        self._act_missing_models = tb.addWidget(self.btn_missing_models)
+        self._act_missing_models.setVisible(False)
 
         # Single unified entry point to the AI workflow tab (all Pitch/Timing/Batch/Model actions & options)
         self.btn_ai_tab = QPushButton("AI Timing + Pitch")
@@ -1734,6 +1742,27 @@ class SongEditorWindow(QMainWindow):
             use_rmvpe=bool(getattr(pipe, "use_rmvpe", True)) if pipe is not None else True,
         )
         self._update_detect_tooltip()
+        self._sync_missing_models_notice()
+
+    def _missing_models_for_pipeline(self) -> List[str]:
+        pipe = self.detection_pipeline
+        return missing_optional_models(
+            rmvpe_model=getattr(pipe, "rmvpe_model", None) if pipe is not None else None,
+            vocal_model=getattr(pipe, "vocal_model", None) if pipe is not None else None,
+            use_rmvpe=bool(getattr(pipe, "use_rmvpe", True)) if pipe is not None else True,
+        )
+
+    def _sync_missing_models_notice(self) -> None:
+        missing = self._missing_models_for_pipeline()
+        hidden = bool(load_editor_prefs().get("hide_missing_models_notice"))
+        show = bool(missing) and not hidden
+        if show:
+            n = len(missing)
+            self.btn_missing_models.setText(
+                f"⚠ {n} optional model{'s' if n != 1 else ''} missing"
+            )
+            self.btn_missing_models.setToolTip(missing_models_tooltip(missing))
+        self._act_missing_models.setVisible(show)
 
     def _update_detect_tooltip(self) -> None:
         pp = "On" if self.inspector.chk_postproc.isChecked() else "Off"
@@ -2329,27 +2358,21 @@ class SongEditorWindow(QMainWindow):
         dlg.exec()
         self._refresh_model_status()
 
-    def maybe_show_missing_models_prompt(self, *, force: bool = False) -> bool:
-        """Show a startup dialog when optional models are missing unless dismissed permanently."""
-        prefs = load_editor_prefs()
-        if not force and prefs.get("hide_missing_models_prompt"):
-            return False
-        pipe = self.detection_pipeline
-        missing = missing_optional_models(
-            rmvpe_model=getattr(pipe, "rmvpe_model", None) if pipe is not None else None,
-            vocal_model=getattr(pipe, "vocal_model", None) if pipe is not None else None,
-            use_rmvpe=bool(getattr(pipe, "use_rmvpe", True)) if pipe is not None else True,
-        )
+    def _open_missing_models_info(self) -> None:
+        """Open the optional-models breakdown dialog on demand from the red toolbar notice."""
+        missing = self._missing_models_for_pipeline()
         if not missing:
-            return False
+            self._sync_missing_models_notice()
+            return
         dlg = MissingModelsPromptDialog(missing, parent=self)
         dlg.exec()
         if dlg.chk_dont_show.isChecked():
-            prefs["hide_missing_models_prompt"] = True
+            prefs = load_editor_prefs()
+            prefs["hide_missing_models_notice"] = True
             save_editor_prefs(prefs)
+            self._sync_missing_models_notice()
         if dlg.open_models_requested:
             self._open_models_dialog()
-        return True
 
     def _open_gpu_dialog(self) -> None:
         vocal_m = getattr(self.detection_pipeline, "vocal_model", None) if self.detection_pipeline else None
@@ -2678,8 +2701,6 @@ def launch_editor(
 
     if screenshot_dir:
         QTimer.singleShot(120, lambda: (_save_screenshots(win, screenshot_dir), app.quit()))
-    else:
-        QTimer.singleShot(150, win.maybe_show_missing_models_prompt)
 
     return int(app.exec())
 

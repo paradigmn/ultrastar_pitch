@@ -148,6 +148,23 @@ QPushButton[role="pill"] {{
     font-size: 11px;
 }}
 
+QPushButton[role="alert-pill"] {{
+    background-color: #7f1d1d;
+    border: 1px solid #ef4444;
+    border-radius: 11px;
+    color: #fef2f2;
+    padding: 3px 10px;
+    font-size: 11px;
+    font-weight: 600;
+}}
+QPushButton[role="alert-pill"]:hover {{
+    background-color: #991b1b;
+    border-color: #f87171;
+}}
+QPushButton[role="alert-pill"]:pressed {{
+    background-color: #6b1616;
+}}
+
 QPushButton[role="chip"] {{
     background-color: {COLORS["bg_surface"]};
     border: 1px solid {COLORS["border_strong"]};

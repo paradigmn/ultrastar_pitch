@@ -1515,10 +1515,8 @@ def test_model_dependent_checkboxes_disabled_when_models_missing(qapp, tmp_path,
         win.close()
 
 
-def test_startup_missing_models_prompt_and_dont_show_again(qapp, tmp_path, monkeypatch):
-    """Startup popup lists only missing optional models, opens Manage Models on request, and persists opt-out."""
-    from types import SimpleNamespace
-
+def test_toolbar_missing_models_notice_and_hide_pref(qapp, tmp_path, monkeypatch):
+    """Missing optional models show a red toolbar notice (no startup popup) that opens details & hides when installed or dismissed."""
     from ultrastar_pitch.editor import dialogs as dlg_mod
     from ultrastar_pitch.editor import window as win_mod
 
@@ -1540,7 +1538,14 @@ def test_startup_missing_models_prompt_and_dont_show_again(qapp, tmp_path, monke
 
     win = win_mod.SongEditorWindow()
     try:
-        # 1. Clicking "Manage Models…" opens ModelsDialog
+        # 1. Red toolbar notice is visible with exact count and feature tooltip
+        assert win._act_missing_models.isVisible()
+        assert "2 optional models missing" in win.btn_missing_models.text()
+        assert "RMVPE" in win.btn_missing_models.toolTip()
+        assert "SC-Former" in win.btn_missing_models.toolTip()
+        assert "Lyrics Alignment" not in win.btn_missing_models.toolTip()
+
+        # 2. Clicking the notice opens MissingModelsPromptDialog and routes "Manage Models…" to _open_models_dialog
         shown_keys = []
         opened_models = []
 
@@ -1552,29 +1557,31 @@ def test_startup_missing_models_prompt_and_dont_show_again(qapp, tmp_path, monke
         monkeypatch.setattr(dlg_mod.MissingModelsPromptDialog, "exec", fake_exec_manage)
         monkeypatch.setattr(win, "_open_models_dialog", lambda: opened_models.append(True))
 
-        assert win.maybe_show_missing_models_prompt() is True
+        win.btn_missing_models.click()
         assert shown_keys == [["rmvpe", "vocals"]]
         assert opened_models == [True]
 
-        # 2. Checking "Don't show again" persists preference and suppresses subsequent calls
-        def fake_exec_dismiss_forever(dlg_self):
+        # 3. Checking "Hide notice in toolbar" persists preference and hides the toolbar notice
+        def fake_exec_hide(dlg_self):
             dlg_self.chk_dont_show.setChecked(True)
             return 0
 
-        monkeypatch.setattr(dlg_mod.MissingModelsPromptDialog, "exec", fake_exec_dismiss_forever)
-        assert win.maybe_show_missing_models_prompt() is True
+        monkeypatch.setattr(dlg_mod.MissingModelsPromptDialog, "exec", fake_exec_hide)
+        win.btn_missing_models.click()
         assert (prefs_dir / dlg_mod.EDITOR_PREFS_FILE).is_file()
-        assert dlg_mod.load_editor_prefs().get("hide_missing_models_prompt") is True
-        assert win.maybe_show_missing_models_prompt() is False
+        assert dlg_mod.load_editor_prefs().get("hide_missing_models_notice") is True
+        assert not win._act_missing_models.isVisible()
 
-        # 3. When all 3 optional models are installed, even force=True shows nothing
+        # 4. When all 3 optional models are installed, notice stays hidden even without hide preference
+        dlg_mod.save_editor_prefs({})
         fake_rmv = tmp_path / "rmvpe.onnx"
         fake_voc = tmp_path / "scformer.onnx"
         fake_rmv.write_bytes(b"r")
         fake_voc.write_bytes(b"v")
         state["rmvpe"] = str(fake_rmv)
         state["vocals"] = str(fake_voc)
+        win._on_models_or_gpu_changed()
         assert dlg_mod.missing_optional_models() == []
-        assert win.maybe_show_missing_models_prompt(force=True) is False
+        assert not win._act_missing_models.isVisible()
     finally:
         win.close()
