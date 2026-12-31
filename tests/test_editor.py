@@ -2405,3 +2405,159 @@ def test_usdx_preview_mode_navigation_flagging_and_duet(qapp, tmp_path):
     finally:
         dwin.project.modified = False
         dwin.close()
+
+
+def test_yin_pitch_detector_and_octave_invariant_usdx_scoring():
+    """FFT-YIN tracks vocal frequencies accurately and UsdxScoringSession scores 0..10,000 authentically."""
+    import numpy as np
+
+    from ultrastar_pitch.editor.mic_pitch import (
+        MIC_SR,
+        MicrophonePitchEngine,
+        UsdxScoringSession,
+        evaluate_note_hit,
+        line_rating_for_accuracy,
+        yin_detect_pitch,
+    )
+    from ultrastar_pitch.editor.models import Note, SongLine, SongProject
+
+    # 1. FFT-YIN pitch estimation across vocal range + noise/silence rejection
+    t = np.arange(1024, dtype=np.float32) / MIC_SR
+    a4_wave = (0.45 * np.sin(2 * np.pi * 440.0 * t) + 0.2 * np.sin(2 * np.pi * 880.0 * t)).astype(np.float32)
+    c3_wave = (0.45 * np.sin(2 * np.pi * 130.81 * t) + 0.2 * np.sin(2 * np.pi * 261.63 * t)).astype(np.float32)
+
+    p_a4, rms_a4, conf_a4 = yin_detect_pitch(a4_wave)
+    assert p_a4 is not None and abs(p_a4 - 9.0) < 0.1 and rms_a4 > 0.2 and conf_a4 > 0.9
+    p_c3, _, _ = yin_detect_pitch(c3_wave)
+    assert p_c3 is not None and abs(p_c3 - (-12.0)) < 0.1
+
+    p_sil, rms_sil, _ = yin_detect_pitch(np.zeros(1024, dtype=np.float32))
+    assert p_sil is None and rms_sil == 0.0
+
+    rng = np.random.default_rng(42)
+    noise = (0.2 * rng.standard_normal(1024)).astype(np.float32)
+    p_noise, rms_noise, _ = yin_detect_pitch(noise)
+    assert p_noise is None and rms_noise > 0.1
+
+    # 2. MicrophonePitchEngine offline ring buffer + smoothing
+    eng = MicrophonePitchEngine(rms_gate=0.02)
+    eng.process_samples(a4_wave)
+    pitch, voiced, rms, vu, _conf = eng.snapshot()
+    assert voiced and pitch is not None and abs(pitch - 9.0) < 0.1 and rms > 0.2 and vu > 0.5
+
+    # 3. Octave-invariant & difficulty-dependent USDX hit matching
+    n_c4 = Note(id=1, kind=":", start=0, duration=4, pitch=0, text="Do", line_index=0)
+    n_rap = Note(id=2, kind="R", start=4, duration=4, pitch=0, text="Yo", line_index=0)
+    n_free = Note(id=3, kind="F", start=8, duration=4, pitch=0, text="Oh", line_index=0)
+    assert evaluate_note_hit(-12.0, n_c4, "hard")[0] is True  # C3 hits C4 (octave-invariant)
+    assert evaluate_note_hit(1.5, n_c4, "easy")[0] is True
+    assert evaluate_note_hit(1.5, n_c4, "medium")[0] is False
+    assert evaluate_note_hit(0.8, n_c4, "medium")[0] is True
+    assert evaluate_note_hit(0.8, n_c4, "hard")[0] is False
+    assert evaluate_note_hit(None, n_rap, "hard", mic_voiced=True)[0] is True
+    assert evaluate_note_hit(None, n_rap, "hard", mic_voiced=False)[0] is False
+    assert evaluate_note_hit(0.0, n_free, "easy", mic_voiced=True)[0] is False
+
+    # 4. Full 2-line USDX 10,000-point song scoring + line bonus + reset_line
+    proj = SongProject(
+        bpm=200.0,
+        gap_ms=0.0,
+        notes=[
+            Note(id=1, kind=":", start=0, duration=4, pitch=0, text="One", line_index=0),
+            Note(id=2, kind="*", start=4, duration=4, pitch=4, text=" two", line_index=0),
+            Note(id=3, kind="F", start=8, duration=4, pitch=7, text=" ah", line_index=0),
+            Note(id=4, kind="R", start=16, duration=4, pitch=0, text="Go", line_index=1),
+            Note(id=5, kind="G", start=20, duration=4, pitch=0, text=" now", line_index=1),
+        ],
+        lines=[SongLine(index=0, break_beat=None), SongLine(index=1, break_beat=14)],
+    )
+    sess = UsdxScoringSession(proj, difficulty="medium")
+    for b in range(0, 4):
+        sess.record_sample(b + 0.5, -12.0, True, is_playing=True)  # C3 hits C4
+    for b in range(4, 8):
+        sess.record_sample(b + 0.5, 4.0, True, is_playing=True)    # Golden E4
+    for b in range(16, 24):
+        sess.record_sample(b + 0.5, None, True, is_playing=True)   # Rap + Golden Rap voiced
+
+    snap = sess.snapshot()
+    assert snap.total_score == 10_000
+    assert snap.golden_score > 0 and snap.line_bonus == 1_000
+    assert snap.accuracy_pct == 100.0
+    assert line_rating_for_accuracy(sess.line_accuracy(0)) == "Perfect!"
+
+    # Resetting line 0 clears only line 0 while preserving line 1
+    sess.reset_line(0)
+    assert sess.line_accuracy(0) is None
+    assert sess.line_accuracy(1) == 1.0
+    assert sess.snapshot().total_score < 10_000
+    sess.reset()
+    assert sess.snapshot().total_score == 0
+
+
+def test_usdx_live_sing_widget_pipeline_latency_and_prefs(qapp):
+    """UsdxPreviewWidget polls mic pitch, applies latency offset, persists prefs, and stops mic on exit."""
+    import numpy as np
+
+    from ultrastar_pitch.editor.dialogs import load_editor_prefs
+    from ultrastar_pitch.editor.mic_pitch import MIC_SR
+    from ultrastar_pitch.editor.models import Note, SongLine, SongProject
+    from ultrastar_pitch.editor.window import SongEditorWindow
+
+    # BPM=150 -> 100 ms per beat so latency_ms=100 shifts evaluation by exactly 1 beat
+    proj = SongProject(
+        headers={"#TITLE": "SingTest", "#ARTIST": "Tester", "#BPM": "150", "#GAP": "0"},
+        bpm=150.0,
+        gap_ms=0.0,
+        notes=[
+            Note(id=1, kind=":", start=0, duration=4, pitch=9, text="La", line_index=0),   # A4 (440 Hz)
+            Note(id=2, kind="*", start=4, duration=4, pitch=9, text=" la", line_index=0),
+            Note(id=3, kind=":", start=12, duration=4, pitch=9, text="End", line_index=1),
+        ],
+        lines=[SongLine(index=0, break_beat=None), SongLine(index=1, break_beat=10)],
+    )
+    win = SongEditorWindow(proj)
+    try:
+        win.show()
+        win.set_usdx_preview_mode(True)
+        up = win.usdx_preview
+        up.sp_latency.setValue(100)
+        up.sp_gate.setValue(3)
+        idx_easy = up.cb_difficulty.findData("easy")
+        up.cb_difficulty.setCurrentIndex(idx_easy)
+        prefs = load_editor_prefs()
+        assert prefs["usdx_latency_ms"] == 100
+        assert prefs["usdx_mic_gate_pct"] == 3
+        assert prefs["usdx_difficulty"] == "easy"
+
+        # Enable offline live scoring and feed a real 440 Hz (A4) sine wave into mic_engine
+        up.enable_offline_mic_mode()
+        assert up.is_mic_active
+        t = np.arange(1024, dtype=np.float32) / MIC_SR
+        a4_wave = (0.4 * np.sin(2 * np.pi * 440.0 * t)).astype(np.float32)
+        up.mic_engine.process_samples(a4_wave)
+
+        up.set_playing(True)
+        # Playhead at beats 1.5..8.5 with latency=100 ms (=1 beat) evaluates beats 0.5..7.5 (all of line 0!)
+        for b in range(1, 9):
+            up.set_playhead_ms(proj.beat_to_ms(b + 0.5))
+            up.tick_mic()
+
+        snap = up.scorer.snapshot()
+        assert snap.total_score > 0
+        assert snap.hit_beats == 8
+        assert "A4" in up.lbl_sung_pitch.text()
+        assert up.lbl_accuracy.text() == "100%"
+        assert len(up.scorer.trace_for_line(0)) >= 4
+
+        # Restarting the current line resets line 0's hits/trace cleanly
+        up.set_playhead_ms(proj.beat_to_ms(2.0))
+        up.restart_current_line()
+        assert up.scorer.line_accuracy(0) is None
+        assert len(up.scorer.trace_for_line(0)) == 0
+
+        # Exiting USDX Preview stops the microphone automatically
+        win.set_usdx_preview_mode(False)
+        assert not up.is_mic_active
+    finally:
+        win.project.modified = False
+        win.close()

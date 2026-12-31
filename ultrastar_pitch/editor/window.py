@@ -654,6 +654,7 @@ class SongEditorWindow(QMainWindow):
         # USDX Preview stage
         self.usdx_preview.exit_requested.connect(lambda: self.set_usdx_preview_mode(False))
         self.usdx_preview.seek_requested.connect(self._on_usdx_seek)
+        self.usdx_preview.mic_status_message.connect(self.transport.hide_job)
 
         # Bottom Transport
         self.transport.play_toggle_requested.connect(self._toggle_play)
@@ -1430,6 +1431,7 @@ class SongEditorWindow(QMainWindow):
                 self._sync_usdx_toggle_state(False)
                 self.transport.hide_job("Load a song with notes to use USDX Preview")
                 return
+            self.usdx_preview.refresh_mic_devices()
             self.usdx_preview.set_project(self.project)
             self.usdx_preview.set_playhead_ms(self.roll.playhead_ms)
             self.usdx_preview.set_playing(self._playing)
@@ -1445,6 +1447,7 @@ class SongEditorWindow(QMainWindow):
             self._sync_usdx_toggle_state(False)
             return
 
+        self.usdx_preview.stop_mic()
         flagged = sorted(self.usdx_preview.flagged_lines)
         self._main_stack.setCurrentWidget(self._editor_pane)
         self.roll.setFocus()
@@ -2543,6 +2546,7 @@ class SongEditorWindow(QMainWindow):
             event.ignore()
             return
         self._stop_playback()
+        self.usdx_preview.stop_mic()
         self.audio.close()
         if self._app_filter_installed:
             app = QApplication.instance()

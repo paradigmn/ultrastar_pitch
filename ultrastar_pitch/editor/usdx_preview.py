@@ -21,7 +21,7 @@ import os
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
-from PySide6.QtCore import QPointF, QRectF, Qt, Signal
+from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QBrush,
     QColor,
@@ -36,14 +36,28 @@ from PySide6.QtGui import (
     QRadialGradient,
 )
 from PySide6.QtWidgets import (
+    QComboBox,
     QHBoxLayout,
     QLabel,
     QPushButton,
+    QSpinBox,
     QVBoxLayout,
     QWidget,
 )
 
-from .models import Note, SongProject, format_clock, project_song_dir
+from .dialogs import load_editor_prefs, save_editor_prefs
+from .mic_pitch import (
+    DEFAULT_RMS_GATE,
+    DIFFICULTY_LABELS,
+    MicrophonePitchEngine,
+    SungTracePoint,
+    UsdxScoreSnapshot,
+    UsdxScoringSession,
+    line_rating_for_accuracy,
+    list_capture_devices,
+    rms_to_meter_level,
+)
+from .models import Note, SongProject, format_clock, pitch_to_name, project_song_dir
 from .theme import COLORS
 
 
@@ -283,6 +297,64 @@ def resolve_project_image_path(project: SongProject, header_key: str) -> Optiona
 
 
 # --------------------------------------------------------------------------- #
+# Compact Live Microphone VU Meter (with noise-gate marker)
+# --------------------------------------------------------------------------- #
+
+class _MicLevelMeter(QWidget):
+    """Slim live microphone input meter showing VU level and noise-gate threshold."""
+
+    def __init__(self, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self.setFixedSize(76, 16)
+        self._level: float = 0.0
+        self._gate_level: float = rms_to_meter_level(DEFAULT_RMS_GATE)
+        self._active: bool = False
+        self.setToolTip("Live microphone level (white tick = noise gate threshold)")
+
+    def set_state(self, level: float, gate_level: float, active: bool) -> None:
+        lvl = max(0.0, min(1.0, float(level)))
+        glvl = max(0.0, min(1.0, float(gate_level)))
+        if (
+            abs(lvl - self._level) > 0.004
+            or abs(glvl - self._gate_level) > 0.004
+            or active != self._active
+        ):
+            self._level = lvl
+            self._gate_level = glvl
+            self._active = active
+            self.update()
+
+    def paintEvent(self, _event) -> None:  # noqa: N802
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        r = QRectF(0.5, 2.0, float(self.width()) - 1.0, float(self.height()) - 4.0)
+        p.setPen(QPen(QColor(COLORS["border_strong"] if self._active else COLORS["border"]), 1.0))
+        p.setBrush(QColor("#10141c"))
+        p.drawRoundedRect(r, 4.0, 4.0)
+
+        inner = r.adjusted(1.5, 1.5, -1.5, -1.5)
+        if self._active and self._level > 0.01:
+            fw = inner.width() * self._level
+            fill_r = QRectF(inner.left(), inner.top(), fw, inner.height())
+            if self._level >= 0.92:
+                col = QColor(COLORS["error"])
+            elif self._level >= 0.74:
+                col = QColor(COLORS["warning"])
+            elif self._level >= self._gate_level:
+                col = QColor(COLORS["success"])
+            else:
+                col = QColor("#64748b")
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(col)
+            p.drawRoundedRect(fill_r, 2.5, 2.5)
+
+        # Noise-gate tick mark
+        gx = inner.left() + inner.width() * self._gate_level
+        p.setPen(QPen(QColor(255, 255, 255, 210 if self._active else 90), 1.5))
+        p.drawLine(QPointF(gx, r.top() + 1.0), QPointF(gx, r.bottom() - 1.0))
+
+
+# --------------------------------------------------------------------------- #
 # Custom 60 fps USDX Stage Canvas
 # --------------------------------------------------------------------------- #
 
@@ -310,9 +382,22 @@ class _UsdxStageCanvas(QWidget):
         self._bg_pixmap: Optional[QPixmap] = None
         self._scrubbing: bool = False
 
-        # Stage-2 extension hooks (unused in Stage 1, ready for live mic pitch & USDX score)
-        self._live_pitch_trace: List[Tuple[float, Optional[float]]] = []
-        self._live_score: Optional[int] = None
+        # Stage 2 live microphone pitch & USDX scoring state
+        self._mic_active: bool = False
+        self._scorer: Optional[UsdxScoringSession] = None
+        self._score_snap: Optional[UsdxScoreSnapshot] = None
+
+    def set_live_state(
+        self,
+        scorer: Optional[UsdxScoringSession],
+        snap: Optional[UsdxScoreSnapshot],
+        *,
+        mic_active: bool,
+    ) -> None:
+        self._scorer = scorer
+        self._score_snap = snap
+        self._mic_active = mic_active
+        self.update()
 
     def set_project(self, project: SongProject) -> None:
         self._project = project
@@ -605,9 +690,11 @@ class _UsdxStageCanvas(QWidget):
                     duet_slot is not None,
                 )
 
-        # Flagged-line visual indicator on top-right corner of staff card
+        # Top-right corner badges: Flagged indicator + live USDX line rating pill
+        right_cursor = staff_rect.right() - 10.0
         if ref_win is not None and ref_win.line_index in self._flagged_lines:
-            flag_rect = QRectF(staff_rect.right() - 108.0, staff_rect.top() + 8.0, 98.0, 22.0)
+            flag_w = 96.0
+            flag_rect = QRectF(right_cursor - flag_w, staff_rect.top() + 8.0, flag_w, 22.0)
             p.setPen(QPen(QColor(COLORS["warning"]), 1.0))
             p.setBrush(QColor(245, 158, 11, 56))
             p.drawRoundedRect(flag_rect, 11.0, 11.0)
@@ -617,21 +704,64 @@ class _UsdxStageCanvas(QWidget):
             p.setFont(ff)
             p.setPen(QColor("#fde68a"))
             p.drawText(flag_rect, Qt.AlignmentFlag.AlignCenter, "⚑ Flagged")
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            right_cursor = flag_rect.left() - 8.0
+
+        mic_live = bool(self._mic_active and self._scorer is not None and duet_slot in (None, 0))
+        if mic_live and ref_win is not None and self._scorer is not None:
+            in_progress = beat < ref_win.last_end_beat
+            l_acc = self._scorer.line_accuracy(ref_win.line_index, live_attempted=in_progress)
+            rating = line_rating_for_accuracy(l_acc)
+            if l_acc is not None and rating is not None:
+                badge_txt = f"{rating} {int(round(l_acc * 100))}%"
+                rf = QFont(self.font())
+                rf.setPointSize(9)
+                rf.setWeight(QFont.Weight.Bold)
+                p.setFont(rf)
+                bw = QFontMetricsF(rf).horizontalAdvance(badge_txt) + 20.0
+                r_rect = QRectF(right_cursor - bw, staff_rect.top() + 8.0, bw, 22.0)
+                if l_acc >= 0.75:
+                    edge_c = QColor(COLORS["success"])
+                    fill_c = QColor(34, 197, 94, 52)
+                    txt_c = QColor("#bbf7d0")
+                elif l_acc >= 0.50:
+                    edge_c = QColor(COLORS["accent"])
+                    fill_c = QColor(76, 141, 255, 52)
+                    txt_c = QColor("#dbeafe")
+                else:
+                    edge_c = QColor(COLORS["playhead"])
+                    fill_c = QColor(244, 63, 94, 52)
+                    txt_c = QColor("#fecdd3")
+                p.setPen(QPen(edge_c, 1.0))
+                p.setBrush(fill_c)
+                p.drawRoundedRect(r_rect, 11.0, 11.0)
+                p.setPen(txt_c)
+                p.drawText(r_rect, Qt.AlignmentFlag.AlignCenter, badge_txt)
+                p.setBrush(Qt.BrushStyle.NoBrush)
 
         # Draw USDX note bars for the active line
         if ref_win is not None:
-            self._paint_note_bars(p, inner, ref_win, beat, base_color, fill_dark)
+            self._paint_note_bars(p, inner, ref_win, beat, base_color, fill_dark, mic_live=mic_live)
         elif song_finished:
             done_font = QFont(self.font())
             done_font.setPointSize(16 if not compact else 12)
             done_font.setWeight(QFont.Weight.Bold)
             p.setFont(done_font)
             p.setPen(QColor("#e2e8f0"))
-            p.drawText(
-                inner,
-                Qt.AlignmentFlag.AlignCenter,
-                "Song Complete  •  Press Home to replay or Esc to return to Editor",
-            )
+            if mic_live and self._score_snap is not None and self._score_snap.attempted_beats > 0:
+                acc_str = (
+                    f"{self._score_snap.accuracy_pct:.0f}% accuracy"
+                    if self._score_snap.accuracy_pct is not None
+                    else ""
+                )
+                done_msg = (
+                    f"Song Complete  •  Score: {self._score_snap.total_score:,} / 10,000"
+                    + (f" ({acc_str})" if acc_str else "")
+                    + "  •  Home to replay"
+                )
+            else:
+                done_msg = "Song Complete  •  Press Home to replay or Esc to return to Editor"
+            p.drawText(inner, Qt.AlignmentFlag.AlignCenter, done_msg)
         else:
             # Instrumental break between '- <hide> <show>' markers
             inst_font = QFont(self.font())
@@ -707,6 +837,8 @@ class _UsdxStageCanvas(QWidget):
         beat: float,
         base_color: QColor,
         fill_dark: QColor,
+        *,
+        mic_live: bool = False,
     ) -> None:
         span_beats = max(1.0, win.last_end_beat - win.first_beat)
         # Small horizontal inset so the first and last bars never hug the border
@@ -722,7 +854,7 @@ class _UsdxStageCanvas(QWidget):
         bar_h = max(10.0, min(24.0, lane_h * 0.82))
         mid_y = inner.center().y()
 
-        def pitch_to_y(pitch: int) -> float:
+        def pitch_to_y(pitch: float) -> float:
             frac = (win.max_pitch - pitch) / float(pitch_span)
             return inner.top() + frac * inner.height()
 
@@ -730,7 +862,7 @@ class _UsdxStageCanvas(QWidget):
             x0 = beat_to_x(float(note.start))
             x1 = beat_to_x(float(note.end))
             bw = max(6.0, x1 - x0)
-            cy = mid_y if note.kind in ("R", "G") else pitch_to_y(note.pitch)
+            cy = mid_y if note.kind in ("R", "G") else pitch_to_y(float(note.pitch))
             bar_rect = QRectF(x0, cy - bar_h * 0.5, bw, bar_h)
             radius = min(bar_h * 0.45, bw * 0.45, 9.0)
 
@@ -785,10 +917,47 @@ class _UsdxStageCanvas(QWidget):
                     sx += step
                 p.restore()
 
-            # Swept playback fill (0..1)
+            # Swept playback fill (Preview mode) vs Earned Hit fill (Live Mic mode)
             dur = max(1e-3, float(note.duration))
             fill_frac = max(0.0, min(1.0, (beat - float(note.start)) / dur))
-            if fill_frac > 0.0:
+            sparkle_frac = fill_frac
+
+            if mic_live and self._scorer is not None and note.kind != "F":
+                hit_beats = self._scorer.hit_beats_for_note(note.id)
+                sparkle_frac = len(hit_beats) / max(1.0, float(note.duration))
+                p.save()
+                p.setClipPath(bar_path)
+                # Subtle translucent dim progress showing elapsed playback time
+                if fill_frac > 0.0:
+                    prog_r = QRectF(
+                        bar_rect.left(), bar_rect.top(), bar_rect.width() * fill_frac, bar_rect.height()
+                    )
+                    p.fillRect(prog_r, QColor(255, 255, 255, 22))
+                # Vivid glowing fill strictly on beats the singer hit
+                if hit_beats:
+                    sorted_hits = sorted(hit_beats)
+                    spans: List[Tuple[int, int]] = []
+                    s0 = prev = sorted_hits[0]
+                    for hb in sorted_hits[1:]:
+                        if hb == prev + 1:
+                            prev = hb
+                        else:
+                            spans.append((s0, prev + 1))
+                            s0 = prev = hb
+                    spans.append((s0, prev + 1))
+
+                    grad = QLinearGradient(bar_rect.left(), bar_rect.top(), bar_rect.left(), bar_rect.bottom())
+                    grad.setColorAt(0.0, top_fill)
+                    grad.setColorAt(1.0, bot_fill)
+                    for sb, eb in spans:
+                        hx0 = beat_to_x(max(float(note.start), float(sb)))
+                        hx1 = beat_to_x(min(float(note.end), float(eb)))
+                        hr = QRectF(hx0, bar_rect.top(), max(2.0, hx1 - hx0), bar_rect.height())
+                        p.fillRect(hr, grad)
+                        sheen = QRectF(hr.left(), hr.top() + 1.0, hr.width(), hr.height() * 0.36)
+                        p.fillRect(sheen, QColor(255, 255, 255, 78))
+                p.restore()
+            elif fill_frac > 0.0:
                 p.save()
                 p.setClipPath(bar_path)
                 fill_rect = QRectF(bar_rect.left(), bar_rect.top(), bar_rect.width() * fill_frac, bar_rect.height())
@@ -809,7 +978,7 @@ class _UsdxStageCanvas(QWidget):
                 p.restore()
 
             # Crisp outer pill outline (dashed for Freestyle, solid for everything else)
-            pen = QPen(edge, 1.8 if fill_frac > 0.0 else 1.4)
+            pen = QPen(edge, 1.8 if (fill_frac > 0.0 and not mic_live) or sparkle_frac > 0.0 else 1.4)
             if note.kind == "F":
                 pen.setStyle(Qt.PenStyle.DashLine)
             p.setPen(pen)
@@ -818,7 +987,11 @@ class _UsdxStageCanvas(QWidget):
 
             # Golden sparkles on '*' and 'G' bars
             if note.kind in ("*", "G") and bw >= 16.0:
-                self._paint_golden_sparkles(p, bar_rect, fill_frac, beat)
+                self._paint_golden_sparkles(p, bar_rect, sparkle_frac, beat)
+
+        # Stage 2: Live sung pitch ribbon & voice cursor dot
+        if mic_live and self._scorer is not None:
+            self._paint_live_pitch_overlay(p, inner, win, beat, plot_l, plot_w, beat_to_x, pitch_to_y)
 
         # Moving USDX beat sweep cursor across the active line
         if win.first_beat - 0.5 <= beat <= win.last_end_beat + 0.5:
@@ -827,6 +1000,75 @@ class _UsdxStageCanvas(QWidget):
             p.drawLine(QPointF(cx, inner.top() - 4.0), QPointF(cx, inner.bottom() + 4.0))
             p.setPen(QPen(QColor(255, 255, 255, 225), 2.0))
             p.drawLine(QPointF(cx, inner.top() - 4.0), QPointF(cx, inner.bottom() + 4.0))
+
+    def _paint_live_pitch_overlay(
+        self,
+        p: QPainter,
+        inner: QRectF,
+        win: UsdxLineWindow,
+        beat: float,
+        plot_l: float,
+        plot_w: float,
+        beat_to_x,
+        pitch_to_y,
+    ) -> None:
+        assert self._scorer is not None
+        p.save()
+        p.setClipRect(inner.adjusted(-6.0, -6.0, 6.0, 6.0))
+
+        # 1. Recorded sung pitch ribbon for the active line
+        pts = self._scorer.trace_for_line(win.line_index)
+        if len(pts) >= 2:
+            for i in range(1, len(pts)):
+                a, b = pts[i - 1], pts[i]
+                if (
+                    b.beat - a.beat > 0.75
+                    or a.note_id != b.note_id
+                    or abs(b.folded_pitch - a.folded_pitch) > 3.0
+                ):
+                    continue
+                x0 = max(plot_l, min(plot_l + plot_w, beat_to_x(a.beat)))
+                x1 = max(plot_l, min(plot_l + plot_w, beat_to_x(b.beat)))
+                y0 = max(inner.top(), min(inner.bottom(), pitch_to_y(a.folded_pitch)))
+                y1 = max(inner.top(), min(inner.bottom(), pitch_to_y(b.folded_pitch)))
+                if b.is_hit:
+                    glow = QColor(52, 211, 153, 95)
+                    core = QColor("#6ee7b7")
+                else:
+                    glow = QColor(251, 113, 133, 85)
+                    core = QColor("#fda4af")
+                p.setPen(QPen(glow, 7.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+                p.drawLine(QPointF(x0, y0), QPointF(x1, y1))
+                p.setPen(QPen(core, 2.6, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+                p.drawLine(QPointF(x0, y0), QPointF(x1, y1))
+
+        # 2. Pulsing live voice cursor dot (works while singing AND while paused for pitch warm-up!)
+        snap = self._score_snap
+        if snap is not None and snap.current_folded_pitch is not None:
+            if win.first_beat - 0.5 <= beat <= win.last_end_beat + 0.5:
+                vx = max(plot_l, min(plot_l + plot_w, beat_to_x(beat)))
+            else:
+                vx = plot_l + 6.0
+            vy = max(inner.top() + 3.0, min(inner.bottom() - 3.0, pitch_to_y(snap.current_folded_pitch)))
+
+            if snap.current_is_hit:
+                dot_col = QColor("#34d399")
+                halo_col = QColor(52, 211, 153, 115)
+            elif snap.current_note_id is not None:
+                dot_col = QColor("#fb7185")
+                halo_col = QColor(251, 113, 133, 105)
+            else:
+                dot_col = QColor("#38bdf8")
+                halo_col = QColor(56, 189, 248, 95)
+
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(halo_col)
+            p.drawEllipse(QPointF(vx, vy), 10.5, 10.5)
+            p.setPen(QPen(QColor("#ffffff"), 1.6))
+            p.setBrush(dot_col)
+            p.drawEllipse(QPointF(vx, vy), 5.5, 5.5)
+
+        p.restore()
 
     @staticmethod
     def _paint_golden_sparkles(p: QPainter, bar_rect: QRectF, fill_frac: float, beat: float) -> None:
@@ -1038,24 +1280,46 @@ class _UsdxStageCanvas(QWidget):
 # --------------------------------------------------------------------------- #
 
 class UsdxPreviewWidget(QWidget):
-    """Complete USDX Preview Mode pane hosted inside SongEditorWindow's main stack."""
+    """Complete USDX Preview & Live Test-Sing pane hosted inside SongEditorWindow's main stack."""
 
     exit_requested = Signal()
     seek_requested = Signal(float)  # target_ms
     flagged_lines_changed = Signal(object)  # Set[int]
+    mic_status_message = Signal(str)
 
     def __init__(self, parent: Optional[QWidget] = None):
         super().__init__(parent)
         self._project: Optional[SongProject] = None
         self._playhead_ms: float = 0.0
+        self._playing: bool = False
         self._flagged_lines: Set[int] = set()
         self._cover_path: Optional[str] = None
+        self._mic_devices: List[Tuple[str, Optional[object]]] = [("System Default Microphone", None)]
+        self._mic_devices_loaded: bool = False
+
+        prefs = load_editor_prefs()
+        saved_diff = str(prefs.get("usdx_difficulty", "medium"))
+        if saved_diff not in DIFFICULTY_LABELS:
+            saved_diff = "medium"
+        saved_latency = int(prefs.get("usdx_latency_ms", 0))
+        saved_latency = max(-250, min(250, saved_latency))
+        saved_gate_pct = int(prefs.get("usdx_mic_gate_pct", max(1, round(DEFAULT_RMS_GATE * 100))))
+        saved_gate_pct = max(1, min(25, saved_gate_pct))
+        self._preferred_mic_name: str = str(prefs.get("usdx_mic_device", ""))
+
+        self.mic_engine = MicrophonePitchEngine(rms_gate=saved_gate_pct / 100.0)
+        self.scorer: Optional[UsdxScoringSession] = None
+        self._mic_active: bool = False
+
+        self._mic_timer = QTimer(self)
+        self._mic_timer.setInterval(16)  # ~60 fps live pitch & VU polling
+        self._mic_timer.timeout.connect(self.tick_mic)
 
         v = QVBoxLayout(self)
         v.setContentsMargins(0, 0, 0, 0)
         v.setSpacing(0)
 
-        # Top HUD strip (scoped QSS so child buttons/badges retain theme styling)
+        # Row 1: Top HUD strip (scoped QSS so child buttons/badges retain theme styling)
         hud = QWidget()
         hud.setObjectName("usdxHud")
         hud.setStyleSheet(
@@ -1132,6 +1396,111 @@ class UsdxPreviewWidget(QWidget):
 
         v.addWidget(hud)
 
+        # Row 2: Live Microphone, Calibration & USDX Score Strip (Stage 2)
+        mic_bar = QWidget()
+        mic_bar.setObjectName("usdxMicBar")
+        mic_bar.setStyleSheet(
+            f"#usdxMicBar {{ background-color: #161a23; border-bottom: 1px solid {COLORS['border']}; }}"
+        )
+        ml = QHBoxLayout(mic_bar)
+        ml.setContentsMargins(12, 5, 12, 5)
+        ml.setSpacing(7)
+
+        self.btn_mic = QPushButton("🎤 Mic: Off")
+        self.btn_mic.setCheckable(True)
+        self.btn_mic.setChecked(False)
+        self.btn_mic.setProperty("role", "pill")
+        self.btn_mic.setToolTip("Enable live microphone pitch tracking & USDX 0–10,000 scoring")
+        self.btn_mic.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.btn_mic.clicked.connect(self._on_mic_toggled)
+        ml.addWidget(self.btn_mic)
+
+        self.cb_mic_device = QComboBox()
+        self.cb_mic_device.setMaximumWidth(215)
+        self.cb_mic_device.setMinimumWidth(145)
+        self.cb_mic_device.addItem("System Default Microphone", None)
+        self.cb_mic_device.setToolTip("Select microphone input device")
+        self.cb_mic_device.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.cb_mic_device.currentIndexChanged.connect(self._on_mic_device_changed)
+        ml.addWidget(self.cb_mic_device)
+
+        self.mic_meter = _MicLevelMeter(self)
+        ml.addWidget(self.mic_meter)
+
+        lbl_gate = QLabel("Gate:")
+        lbl_gate.setProperty("role", "muted")
+        ml.addWidget(lbl_gate)
+        self.sp_gate = QSpinBox()
+        self.sp_gate.setRange(1, 25)
+        self.sp_gate.setValue(saved_gate_pct)
+        self.sp_gate.setSuffix("%")
+        self.sp_gate.setFixedWidth(58)
+        self.sp_gate.setToolTip("Microphone noise-gate threshold (ignore room noise below this level)")
+        self.sp_gate.valueChanged.connect(self._on_gate_changed)
+        ml.addWidget(self.sp_gate)
+
+        lbl_diff = QLabel("Diff:")
+        lbl_diff.setProperty("role", "muted")
+        ml.addWidget(lbl_diff)
+        self.cb_difficulty = QComboBox()
+        for key, label in DIFFICULTY_LABELS.items():
+            self.cb_difficulty.addItem(label, key)
+        idx_diff = self.cb_difficulty.findData(saved_diff)
+        if idx_diff >= 0:
+            self.cb_difficulty.setCurrentIndex(idx_diff)
+        self.cb_difficulty.setFixedWidth(138)
+        self.cb_difficulty.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.cb_difficulty.setToolTip("USDX pitch matching tolerance (octave-invariant)")
+        self.cb_difficulty.currentIndexChanged.connect(self._on_difficulty_changed)
+        ml.addWidget(self.cb_difficulty)
+
+        lbl_lat = QLabel("Latency:")
+        lbl_lat.setProperty("role", "muted")
+        ml.addWidget(lbl_lat)
+        self.sp_latency = QSpinBox()
+        self.sp_latency.setRange(-250, 250)
+        self.sp_latency.setSingleStep(10)
+        self.sp_latency.setValue(saved_latency)
+        self.sp_latency.setSuffix(" ms")
+        self.sp_latency.setFixedWidth(78)
+        self.sp_latency.setToolTip(
+            "Audio/microphone round-trip latency offset (increase if your singing registers slightly late)"
+        )
+        self.sp_latency.valueChanged.connect(self._on_latency_changed)
+        ml.addWidget(self.sp_latency)
+
+        ml.addStretch(1)
+
+        self.lbl_sung_pitch = QLabel("♪ —")
+        self.lbl_sung_pitch.setFixedWidth(58)
+        self.lbl_sung_pitch.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.lbl_sung_pitch.setProperty("role", "badge-info")
+        self.lbl_sung_pitch.setToolTip("Live detected singing pitch")
+        ml.addWidget(self.lbl_sung_pitch)
+
+        self.lbl_score = QLabel("Score: 00000")
+        self.lbl_score.setStyleSheet(
+            "font-weight: 700; font-size: 13px; color: #fde047; padding: 2px 6px;"
+        )
+        self.lbl_score.setToolTip("USDX live singing score (0 – 10,000)")
+        ml.addWidget(self.lbl_score)
+
+        self.lbl_accuracy = QLabel("—")
+        self.lbl_accuracy.setProperty("role", "muted")
+        self.lbl_accuracy.setFixedWidth(48)
+        self.lbl_accuracy.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self.lbl_accuracy.setToolTip("Hit accuracy across sung beats so far")
+        ml.addWidget(self.lbl_accuracy)
+
+        self.btn_reset_score = QPushButton("↺ Score")
+        self.btn_reset_score.setProperty("role", "pill")
+        self.btn_reset_score.setToolTip("Reset live singing score and traces")
+        self.btn_reset_score.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.btn_reset_score.clicked.connect(self.reset_score)
+        ml.addWidget(self.btn_reset_score)
+
+        v.addWidget(mic_bar)
+
         # Main USDX 60 fps canvas
         self.canvas = _UsdxStageCanvas(self)
         self.canvas.seek_requested.connect(self.seek_requested.emit)
@@ -1144,6 +1513,158 @@ class UsdxPreviewWidget(QWidget):
     @property
     def flagged_lines(self) -> Set[int]:
         return set(self._flagged_lines)
+
+    @property
+    def is_mic_active(self) -> bool:
+        return self._mic_active
+
+    @property
+    def difficulty(self) -> str:
+        return str(self.cb_difficulty.currentData() or "medium")
+
+    @property
+    def latency_ms(self) -> int:
+        return int(self.sp_latency.value())
+
+    def refresh_mic_devices(self, *, force: bool = False) -> None:
+        if self._mic_devices_loaded and not force:
+            return
+        self._mic_devices_loaded = True
+        cur_name = self.cb_mic_device.currentText() if self.cb_mic_device.count() > 0 else self._preferred_mic_name
+        target_name = self._preferred_mic_name or cur_name
+        self._mic_devices = list_capture_devices()
+        self.cb_mic_device.blockSignals(True)
+        self.cb_mic_device.clear()
+        selected_idx = 0
+        for idx, (name, dev_id) in enumerate(self._mic_devices):
+            self.cb_mic_device.addItem(name, dev_id)
+            if target_name and name == target_name:
+                selected_idx = idx
+        self.cb_mic_device.setCurrentIndex(selected_idx)
+        self.cb_mic_device.blockSignals(False)
+
+    def start_mic(self) -> bool:
+        self.refresh_mic_devices()
+        idx = max(0, self.cb_mic_device.currentIndex())
+        name, dev_id = self._mic_devices[idx] if idx < len(self._mic_devices) else ("System Default Microphone", None)
+        self.mic_engine.set_rms_gate(self.sp_gate.value() / 100.0)
+        ok = self.mic_engine.start(device_id=dev_id, device_name=name)
+        if not ok:
+            self._set_mic_ui_active(False)
+            err = self.mic_engine.error_message or "unknown capture error"
+            self.mic_status_message.emit(f"Could not open microphone '{name}': {err}")
+            return False
+        self._activate_live_scoring_state()
+        self.mic_status_message.emit(f"Live microphone active: {name} ({DIFFICULTY_LABELS[self.difficulty]})")
+        return True
+
+    def enable_offline_mic_mode(self) -> None:
+        """Activate live scoring & canvas visualization without opening hardware capture (for tests/offline)."""
+        self._activate_live_scoring_state()
+
+    def _activate_live_scoring_state(self) -> None:
+        self._mic_active = True
+        if self._project is not None and self.scorer is None:
+            self._rebuild_scorer()
+        self._set_mic_ui_active(True)
+        self._mic_timer.start()
+        self.tick_mic()
+
+    def stop_mic(self) -> None:
+        was_active = self._mic_active
+        self._mic_timer.stop()
+        self.mic_engine.stop()
+        self._mic_active = False
+        self._set_mic_ui_active(False)
+        self.mic_meter.set_state(0.0, rms_to_meter_level(self.mic_engine.rms_gate), False)
+        self.lbl_sung_pitch.setText("♪ —")
+        self.canvas.set_live_state(self.scorer, None, mic_active=False)
+        if was_active:
+            self.mic_status_message.emit("Live microphone stopped")
+
+    def toggle_mic(self) -> None:
+        if self._mic_active:
+            self.stop_mic()
+        else:
+            self.start_mic()
+
+    def reset_score(self) -> None:
+        if self.scorer is not None:
+            self.scorer.reset()
+        self._update_score_labels(None)
+        self.canvas.set_live_state(
+            self.scorer,
+            self.scorer.snapshot() if self.scorer is not None else None,
+            mic_active=self._mic_active,
+        )
+
+    def _set_mic_ui_active(self, active: bool) -> None:
+        self.btn_mic.blockSignals(True)
+        self.btn_mic.setChecked(active)
+        self.btn_mic.setText("🎤 Mic: Live" if active else "🎤 Mic: Off")
+        self.btn_mic.blockSignals(False)
+        self.lbl_mode.setText("USDX LIVE SING" if active else "USDX PREVIEW")
+
+    def _rebuild_scorer(self) -> None:
+        if self._project is None or self._project.is_empty:
+            self.scorer = None
+            self._update_score_labels(None)
+            return
+        voices = self.canvas.active_voices_to_render()
+        score_voice = voices[0] if (self._project.is_duet and voices) else None
+        self.scorer = UsdxScoringSession(
+            self._project,
+            voice=score_voice,
+            difficulty=self.difficulty,
+        )
+        self._update_score_labels(self.scorer.snapshot())
+
+    def _update_score_labels(self, snap: Optional[UsdxScoreSnapshot]) -> None:
+        if snap is None:
+            self.lbl_score.setText("Score: 00000")
+            self.lbl_score.setToolTip("USDX live singing score (0 – 10,000)")
+            self.lbl_accuracy.setText("—")
+            return
+        self.lbl_score.setText(f"Score: {snap.total_score:05d}")
+        self.lbl_score.setToolTip(
+            f"Base: {snap.base_score}  •  Golden: {snap.golden_score}  •  Line Bonus: {snap.line_bonus}"
+        )
+        if snap.accuracy_pct is not None:
+            self.lbl_accuracy.setText(f"{int(round(snap.accuracy_pct))}%")
+        else:
+            self.lbl_accuracy.setText("—")
+
+    def tick_mic(self) -> Optional[UsdxScoreSnapshot]:
+        """Poll microphone snapshot once, update live score & meter, and repaint the stage."""
+        if not self._mic_active or self._project is None or self._project.is_empty:
+            return None
+        if self.scorer is None:
+            self._rebuild_scorer()
+        if self.scorer is None:
+            return None
+
+        raw_pitch, voiced, _rms, vu_level, _conf = self.mic_engine.snapshot()
+        self.mic_meter.set_state(vu_level, rms_to_meter_level(self.mic_engine.rms_gate), True)
+
+        effective_ms = max(0.0, self._playhead_ms - float(self.latency_ms))
+        effective_beat = self._project.ms_to_beat(effective_ms)
+        snap = self.scorer.record_sample(
+            effective_beat,
+            raw_pitch,
+            voiced,
+            is_playing=self._playing,
+        )
+
+        if raw_pitch is not None:
+            self.lbl_sung_pitch.setText(f"♪ {pitch_to_name(int(round(raw_pitch)))}")
+        elif voiced:
+            self.lbl_sung_pitch.setText("♪ Rap")
+        else:
+            self.lbl_sung_pitch.setText("♪ —")
+
+        self._update_score_labels(snap)
+        self.canvas.set_live_state(self.scorer, snap, mic_active=True)
+        return snap
 
     def clear_flags(self) -> None:
         if self._flagged_lines:
@@ -1159,6 +1680,12 @@ class UsdxPreviewWidget(QWidget):
             self._flagged_lines.clear()
             self.canvas.set_flagged_lines(self._flagged_lines)
         self.canvas.set_project(project)
+        self._rebuild_scorer()
+        self.canvas.set_live_state(
+            self.scorer,
+            self.scorer.snapshot() if (self._mic_active and self.scorer is not None) else None,
+            mic_active=self._mic_active,
+        )
         self._refresh_cover()
         self._refresh_hud()
 
@@ -1168,6 +1695,7 @@ class UsdxPreviewWidget(QWidget):
         self._refresh_hud()
 
     def set_playing(self, playing: bool) -> None:
+        self._playing = playing
         self.canvas.set_playing(playing)
 
     def current_line_index(self) -> Optional[int]:
@@ -1176,6 +1704,8 @@ class UsdxPreviewWidget(QWidget):
         return ref.line_index if ref is not None else None
 
     def jump_to_start(self) -> None:
+        if self._mic_active:
+            self.reset_score()
         self.seek_requested.emit(0.0)
 
     def restart_current_line(self) -> None:
@@ -1185,12 +1715,57 @@ class UsdxPreviewWidget(QWidget):
         ref = cur or nxt
         if ref is None:
             return
+        if self._mic_active and self.scorer is not None:
+            self.scorer.reset_line(ref.line_index)
+            self._update_score_labels(self.scorer.snapshot())
         # Jump slightly ahead of the line's first note (0.8 s lead-in or break_beat) for natural singing entry
         lead_beats = 800.0 / max(1e-3, self._project.ms_per_beat)
         target_beat = max(0.0, ref.first_beat - lead_beats)
         if ref.order_index > 0 and ref.show_beat > -1e8:
             target_beat = max(ref.show_beat, target_beat)
         self.seek_requested.emit(max(0.0, self._project.beat_to_ms(target_beat)))
+
+    # ----------------------------------------------------------------------- #
+    # Mic / Scoring control callbacks
+    # ----------------------------------------------------------------------- #
+
+    def _save_mic_prefs(self) -> None:
+        prefs = load_editor_prefs()
+        prefs["usdx_difficulty"] = self.difficulty
+        prefs["usdx_latency_ms"] = self.latency_ms
+        prefs["usdx_mic_gate_pct"] = int(self.sp_gate.value())
+        if self.cb_mic_device.count() > 0:
+            prefs["usdx_mic_device"] = self.cb_mic_device.currentText()
+        save_editor_prefs(prefs)
+
+    def _on_mic_toggled(self, checked: bool) -> None:
+        if checked:
+            self.start_mic()
+        else:
+            self.stop_mic()
+
+    def _on_mic_device_changed(self, _index: int) -> None:
+        self._preferred_mic_name = self.cb_mic_device.currentText()
+        self._save_mic_prefs()
+        if self._mic_active and self.mic_engine.is_running:
+            self.start_mic()
+
+    def _on_gate_changed(self, pct: int) -> None:
+        self.mic_engine.set_rms_gate(pct / 100.0)
+        self.mic_meter.set_state(
+            self.mic_engine.snapshot()[3] if self._mic_active else 0.0,
+            rms_to_meter_level(self.mic_engine.rms_gate),
+            self._mic_active,
+        )
+        self._save_mic_prefs()
+
+    def _on_difficulty_changed(self, _index: int) -> None:
+        if self.scorer is not None:
+            self.scorer.set_difficulty(self.difficulty)
+        self._save_mic_prefs()
+
+    def _on_latency_changed(self, _val: int) -> None:
+        self._save_mic_prefs()
 
     def step_line(self, delta: int) -> None:
         if self._project is None:
