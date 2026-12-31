@@ -82,6 +82,7 @@ from .workers import (
     PitchDetectionOutcome,
     TimingJobOutcome,
     apply_analysis_to_project,
+    compute_note_rmvpe_medians,
     create_default_detection_pipeline,
     run_cached_retime_job,
     run_pitch_detection_job,
@@ -251,15 +252,18 @@ class SongEditorWindow(QMainWindow):
         act_insert.triggered.connect(self._insert_note)
         act_delete = QAction("Delete Selected Note(s) (Del)", self)
         act_delete.triggered.connect(self._delete_selected_notes)
-        act_split = QAction("Split Note (S)", self)
+        act_split = QAction("Split Note (S / Double-click)", self)
         act_split.triggered.connect(self._split_selected_note)
         act_merge = QAction("Merge with Next Note (M)", self)
         act_merge.triggered.connect(self._merge_selected_note)
+        act_edit_text = QAction("Edit Syllable Text (F2)", self)
+        act_edit_text.triggered.connect(lambda: self.roll.edit_selected_note_text())
         m_edit.addAction(act_insert)
         m_edit.addAction(act_delete)
         m_edit.addSeparator()
         m_edit.addAction(act_split)
         m_edit.addAction(act_merge)
+        m_edit.addAction(act_edit_text)
 
         # View
         m_view = mb.addMenu("View")
@@ -567,6 +571,7 @@ class SongEditorWindow(QMainWindow):
         )
         self.roll.note_edit_committed.connect(self._commit_note_edit)
         self.roll.notes_batch_edit_committed.connect(self._commit_notes_batch_edit)
+        self.roll.note_split_requested.connect(self._split_note_at)
         self.roll.linebreak_moved.connect(self._commit_linebreak_move)
         self.roll.candidate_pitch_selected.connect(self._apply_candidate_pitch)
         self.roll.spectrum_options_changed.connect(self._sync_spectrum_menu_state)
@@ -952,7 +957,10 @@ class SongEditorWindow(QMainWindow):
     def _split_selected_note(self) -> None:
         if self.roll.selected_note_id is None:
             return
-        note = self.project.note_by_id(self.roll.selected_note_id)
+        self._split_note_at(self.roll.selected_note_id, None)
+
+    def _split_note_at(self, note_id: int, split_beat: Optional[int] = None) -> None:
+        note = self.project.note_by_id(note_id)
         if note is None or note.duration < 2:
             self.transport.hide_job("Note is too short to split (min. 2 beats)")
             return
@@ -961,7 +969,10 @@ class SongEditorWindow(QMainWindow):
 
         new_notes = copy.deepcopy(self.project.notes)
         target = next(n for n in new_notes if n.id == note.id)
-        left_dur = target.duration // 2
+        if split_beat is not None:
+            left_dur = max(1, min(target.duration - 1, int(split_beat) - target.start))
+        else:
+            left_dur = target.duration // 2
         right_dur = target.duration - left_dur
         right_note = Note(
             id=self.project.next_note_id(),
@@ -969,24 +980,43 @@ class SongEditorWindow(QMainWindow):
             start=target.start + left_dur,
             duration=right_dur,
             pitch=target.pitch,
-            text=" ~",
+            text="~",
             line_index=target.line_index,
             voice=target.voice,
             original_pitch=target.original_pitch,
             rmvpe_pitch=target.rmvpe_pitch,
         )
         target.duration = left_dur
+        if self.project.analysis.rmvpe_pitch:
+            meds = compute_note_rmvpe_medians(
+                [target, right_note],
+                self.project,
+                self.project.analysis.rmvpe_pitch,
+                hop_ms=self.project.analysis.hop_ms,
+            )
+            if meds.get(target.id) is not None:
+                target.rmvpe_pitch = meds[target.id]
+            if meds.get(right_note.id) is not None:
+                right_note.rmvpe_pitch = meds[right_note.id]
         idx = new_notes.index(target)
         new_notes.insert(idx + 1, right_note)
+
+        right_id = right_note.id
+
+        def _after_split() -> None:
+            sel = right_id if self.project.note_by_id(right_id) is not None else note.id
+            self._refresh_all(select_note_id=sel)
 
         self.undo_stack.push(
             SnapshotProjectCommand(
                 self.project, old_notes, old_lines, new_notes, old_lines,
-                on_applied=lambda: self._refresh_all(select_note_id=note.id),
+                on_applied=_after_split,
                 description="Split note",
             )
         )
-        self.transport.hide_job(f"Split note '{note.text.strip()}' (+ melisma '~')")
+        self.transport.hide_job(
+            f"Split note '{note.text.strip()}' at beat {target.end} ({left_dur} + {right_dur} beats, + '~')"
+        )
 
     def _merge_selected_note(self) -> None:
         if self.roll.selected_note_id is None:
@@ -2668,6 +2698,9 @@ class SongEditorWindow(QMainWindow):
             return True
         if key == Qt.Key.Key_M and mods == Qt.KeyboardModifier.NoModifier:
             self._merge_selected_note()
+            return True
+        if key == Qt.Key.Key_F2 and mods == Qt.KeyboardModifier.NoModifier:
+            self.roll.edit_selected_note_text()
             return True
 
         return False

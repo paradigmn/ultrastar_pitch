@@ -182,6 +182,7 @@ class PianoRollWidget(QWidget):
     viewport_changed = Signal()         # emitted whenever scroll/zoom changes
     note_edit_committed = Signal(int, tuple, tuple, str)  # note_id, old_state, new_state, desc
     notes_batch_edit_committed = Signal(object, object, str)  # old_notes, new_notes, desc
+    note_split_requested = Signal(int, int)  # (note_id, split_beat)
     linebreak_moved = Signal(int, int, int)  # line_index, old_beat, new_beat
     candidate_pitch_selected = Signal(int, int)  # (note_id, candidate_pitch)
     spectrum_options_changed = Signal()  # emitted when 64ms/harmonics toggles change
@@ -2084,6 +2085,8 @@ class PianoRollWidget(QWidget):
         self.update()
 
     def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        if event.button() != Qt.MouseButton.LeftButton:
+            return
         pos = event.position()
         # Double-clicking the top-left PITCH corner resets the vertical axis to song-static
         if pos.x() < self.KEY_WIDTH and pos.y() < self.RULER_HEIGHT:
@@ -2091,9 +2094,32 @@ class PianoRollWidget(QWidget):
             self.spectrum_options_changed.emit()
             self.status_hint.emit("Vertical axis reset to song pitch range")
             return
-        note, _ = self._hit_test_note(pos)
+        note, _, h_num = self._hit_test_note_ex(pos)
+        if note is not None and h_num == 1:
+            self._drag_mode = None
+            self._drag_note_id = None
+            self._drag_origin_state = None
+            self._drag_hud_text = ""
+            if event.modifiers() & Qt.KeyboardModifier.AltModifier:
+                self.select_note(note.id)
+                self._open_inline_editor(note)
+                return
+            if note.duration < 2:
+                self.select_note(note.id)
+                self.status_hint.emit(
+                    "Note is too short to split (min. 2 beats) – press F2 or Alt+Double-click to edit text"
+                )
+                return
+            raw_beat = int(round(self.x_to_beat(pos.x())))
+            split_beat = max(note.start + 1, min(note.end - 1, raw_beat))
+            self.note_split_requested.emit(note.id, split_beat)
+
+    def edit_selected_note_text(self) -> None:
+        """Open the inline syllable editor on the currently selected note (F2 shortcut)."""
+        if self.selected_note_id is None:
+            return
+        note = self.project.note_by_id(self.selected_note_id)
         if note is not None:
-            self.select_note(note.id)
             self._open_inline_editor(note)
 
     def wheelEvent(self, event: QWheelEvent) -> None:  # noqa: N802

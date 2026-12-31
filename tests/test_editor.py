@@ -1725,3 +1725,74 @@ def test_fixed_job_progress_popup_updates_cancels_and_closes(qapp):
         assert seen_result == []
     finally:
         win.close()
+
+
+def test_double_click_splits_note_at_cursor_and_undo(qapp):
+    """Double-clicking a long note splits it at the clicked beat (undoable); Alt+Double-click edits text inline."""
+    from PySide6.QtCore import QPointF, Qt
+    from PySide6.QtGui import QMouseEvent
+    from PySide6.QtWidgets import QApplication
+
+    from ultrastar_pitch.editor.models import Note, SongLine, SongProject
+    from ultrastar_pitch.editor.window import SongEditorWindow
+
+    proj = SongProject(
+        headers={"#TITLE": "SplitTest", "#ARTIST": "Tester", "#BPM": "200", "#GAP": "0"},
+        bpm=200.0,
+        gap_ms=0.0,
+        notes=[
+            Note(id=1, kind=":", start=0, duration=10, pitch=4, text="Hold", line_index=0),
+            Note(id=2, kind=":", start=12, duration=1, pitch=6, text=" Hi", line_index=0),
+        ],
+        lines=[SongLine(index=0)],
+    )
+    win = SongEditorWindow(proj)
+    try:
+        win.show()
+        qapp.processEvents()
+        win.roll.view_start_beat = -2.0
+        win.roll.px_per_beat = 20.0
+
+        def _dblclick_at(beat: float, pitch: int, mods=Qt.KeyboardModifier.NoModifier) -> None:
+            pt = QPointF(win.roll.beat_to_x(beat), win.roll.pitch_to_y(pitch) + win.roll.px_per_semi * 0.5)
+            ev = QMouseEvent(
+                QMouseEvent.Type.MouseButtonDblClick,
+                pt,
+                pt,
+                Qt.MouseButton.LeftButton,
+                Qt.MouseButton.LeftButton,
+                mods,
+            )
+            QApplication.sendEvent(win.roll, ev)
+
+        # 1. Double-click the 10-beat note at beat 3 -> splits into (0..3) + (3..10 '~')
+        _dblclick_at(3.0, 4)
+        assert len(win.project.notes) == 3
+        n_left, n_right = win.project.notes[0], win.project.notes[1]
+        assert (n_left.start, n_left.duration, n_left.text) == (0, 3, "Hold")
+        assert (n_right.start, n_right.duration, n_right.text, n_right.pitch) == (3, 7, "~", 4)
+        assert win.roll.selected_note_id == n_right.id
+
+        # Undo restores the exact original 10-beat note
+        win.undo_stack.undo()
+        assert len(win.project.notes) == 2
+        assert (win.project.notes[0].start, win.project.notes[0].duration) == (0, 10)
+        assert win.roll.selected_note_id == 1
+
+        # 2. Double-click very close to left edge (beat 0.1) clamps to beat 1 (no 0-beat notes!)
+        _dblclick_at(0.1, 4)
+        assert len(win.project.notes) == 3
+        assert (win.project.notes[0].duration, win.project.notes[1].duration) == (1, 9)
+        win.undo_stack.undo()
+
+        # 3. Double-click on a 1-beat note does NOT split
+        _dblclick_at(12.5, 6)
+        assert len(win.project.notes) == 2
+
+        # 4. Alt+Double-click opens inline syllable text editor instead of splitting
+        _dblclick_at(5.0, 4, mods=Qt.KeyboardModifier.AltModifier)
+        assert len(win.project.notes) == 2
+        assert win.roll._inline_editor is not None
+        assert win.roll._inline_editor.isVisible()
+    finally:
+        win.close()
