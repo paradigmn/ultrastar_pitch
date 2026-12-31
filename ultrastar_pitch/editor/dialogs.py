@@ -1198,6 +1198,7 @@ class ShortcutsDialog(QDialog):
             ("S / M", "Split note in half / Merge with next note"),
             ("1 / 2 / 3", "Apply Top-1 / Top-2 / Top-3 pitch candidate"),
             ("W", "Cycle background (Off → Waveform → Spectrum → Vocal Spectrum)"),
+            ("F5", "Toggle USDX Preview Mode (Space: Play, ←/→: Line, R: Restart, M: Flag, Esc: Exit)"),
             ("H", "Toggle note multiples on overtones (2–5×)"),
             ("C", "Toggle Top-3 pitch candidates on the Piano-Roll"),
             ("Ctrl + Wheel", "Horizontal zoom (+Shift: vertical zoom; double-click PITCH: reset)"),

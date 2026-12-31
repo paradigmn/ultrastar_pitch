@@ -32,6 +32,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QSpinBox,
     QSplitter,
+    QStackedWidget,
     QTextEdit,
     QToolBar,
     QVBoxLayout,
@@ -83,6 +84,7 @@ from .models import (
 from .panels import InspectorPanel, LyricsStripPanel, TransportBar
 from .piano_roll import ModifyNoteCommand, PianoRollContainer, SnapshotProjectCommand
 from .theme import apply_dark_theme
+from .usdx_preview import UsdxPreviewWidget
 from .workers import (
     PipelineWorker,
     PitchDetectionOutcome,
@@ -277,6 +279,12 @@ class SongEditorWindow(QMainWindow):
 
         # View
         m_view = mb.addMenu("View")
+
+        self.act_usdx_preview = QAction("USDX Preview Mode (F5)", self, checkable=True)
+        self.act_usdx_preview.setChecked(False)
+        self.act_usdx_preview.triggered.connect(self.set_usdx_preview_mode)
+        m_view.addAction(self.act_usdx_preview)
+        m_view.addSeparator()
 
         bg_group = QActionGroup(self)
         bg_group.setExclusive(True)
@@ -481,10 +489,21 @@ class SongEditorWindow(QMainWindow):
         self._act_missing_models = tb.addWidget(self.btn_missing_models)
         self._act_missing_models.setVisible(False)
 
+        # USDX Preview mode toggle (Stage 1: authentic USDX playback/sing-along preview)
+        self.btn_usdx_preview = QPushButton("USDX Preview")
+        self.btn_usdx_preview.setCheckable(True)
+        self.btn_usdx_preview.setChecked(False)
+        self.btn_usdx_preview.setProperty("role", "pill")
+        self.btn_usdx_preview.setToolTip(
+            "Switch to UltraStar Deluxe (USDX) Preview Mode to test-sing and verify line breaks & lyrics (F5)"
+        )
+        self.btn_usdx_preview.clicked.connect(self.set_usdx_preview_mode)
+        tb.addWidget(self.btn_usdx_preview)
+
         # Single unified entry point to the AI workflow tab (all Pitch/Timing/Batch/Model actions & options)
         self.btn_ai_tab = QPushButton("AI Timing + Pitch")
         self.btn_ai_tab.setProperty("role", "primary")
-        self.btn_ai_tab.clicked.connect(lambda: self.inspector.show_ai_tab())
+        self.btn_ai_tab.clicked.connect(self._open_ai_tab)
         tb.addWidget(self.btn_ai_tab)
 
         # Prevent toolbar buttons from stealing keyboard focus (so Space always plays instead of re-clicking Open...)
@@ -548,7 +567,14 @@ class SongEditorWindow(QMainWindow):
         hsplit.setStretchFactor(1, 0)
         hsplit.setSizes([1080, 380])
 
-        v.addWidget(hsplit, 1)
+        self._editor_pane = hsplit
+        self.usdx_preview = UsdxPreviewWidget(self)
+        self._main_stack = QStackedWidget()
+        self._main_stack.addWidget(self._editor_pane)
+        self._main_stack.addWidget(self.usdx_preview)
+        self._main_stack.setCurrentWidget(self._editor_pane)
+
+        v.addWidget(self._main_stack, 1)
 
         # Bottom Transport & Status Bar
         self.transport = TransportBar()
@@ -625,6 +651,10 @@ class SongEditorWindow(QMainWindow):
         self.inspector.play_selection_requested.connect(self._play_selected_notes)
         self._update_detect_tooltip()
 
+        # USDX Preview stage
+        self.usdx_preview.exit_requested.connect(lambda: self.set_usdx_preview_mode(False))
+        self.usdx_preview.seek_requested.connect(self._on_usdx_seek)
+
         # Bottom Transport
         self.transport.play_toggle_requested.connect(self._toggle_play)
         self.transport.stop_requested.connect(self._stop_playback)
@@ -697,6 +727,13 @@ class SongEditorWindow(QMainWindow):
         self._sync_audio_availability()
         self._sync_overlays()
         self.audio.sync_project(self.project)
+        has_notes = bool(self.project.notes)
+        self.btn_usdx_preview.setEnabled(has_notes)
+        self.act_usdx_preview.setEnabled(has_notes)
+        if not has_notes and self.is_usdx_preview_active:
+            self.set_usdx_preview_mode(False)
+        self.usdx_preview.set_project(self.project)
+        self.usdx_preview.set_playhead_ms(self.roll.playhead_ms)
         self.roll.update()
         self.roll_container.minimap.update()
 
@@ -788,6 +825,7 @@ class SongEditorWindow(QMainWindow):
     def _update_clock(self, ms: float) -> None:
         beat = self.project.ms_to_beat(ms)
         self.transport.set_clock(ms, self.project.total_ms, beat)
+        self.usdx_preview.set_playhead_ms(ms)
         if not self._playing:
             self._last_play_line = None
             self.inspector.set_playhead_note(None)
@@ -1374,6 +1412,68 @@ class SongEditorWindow(QMainWindow):
         self._refresh_all(select_note_id=self.roll.selected_note_id)
 
     # ----------------------------------------------------------------------- #
+    # USDX Preview Mode (Stage 1)
+    # ----------------------------------------------------------------------- #
+
+    @property
+    def is_usdx_preview_active(self) -> bool:
+        return self._main_stack.currentWidget() is self.usdx_preview
+
+    def _open_ai_tab(self) -> None:
+        if self.is_usdx_preview_active:
+            self.set_usdx_preview_mode(False)
+        self.inspector.show_ai_tab()
+
+    def set_usdx_preview_mode(self, enabled: bool) -> None:
+        if enabled:
+            if self.project.is_empty or not self.project.notes:
+                self._sync_usdx_toggle_state(False)
+                self.transport.hide_job("Load a song with notes to use USDX Preview")
+                return
+            self.usdx_preview.set_project(self.project)
+            self.usdx_preview.set_playhead_ms(self.roll.playhead_ms)
+            self.usdx_preview.set_playing(self._playing)
+            self._main_stack.setCurrentWidget(self.usdx_preview)
+            self.usdx_preview.canvas.setFocus()
+            self._sync_usdx_toggle_state(True)
+            self.transport.hide_job(
+                "USDX Preview Mode (Space: Play/Pause, ←/→: Line, R: Restart Line, M: Flag, Esc: Editor)"
+            )
+            return
+
+        if not self.is_usdx_preview_active:
+            self._sync_usdx_toggle_state(False)
+            return
+
+        flagged = sorted(self.usdx_preview.flagged_lines)
+        self._main_stack.setCurrentWidget(self._editor_pane)
+        self.roll.setFocus()
+        self._sync_usdx_toggle_state(False)
+        cur_beat = self.project.ms_to_beat(self.roll.playhead_ms)
+        self._sync_line_for_beat(cur_beat, update_strip=True)
+        self.roll.set_playhead_ms(self.roll.playhead_ms, auto_follow=True)
+        if flagged:
+            labels = ", ".join(f"L{li + 1}" for li in flagged)
+            self.transport.hide_job(f"Returned to Editor  •  Flagged in USDX Preview: {labels}")
+        else:
+            self.transport.hide_job("Returned to Piano-Roll Editor")
+
+    def _sync_usdx_toggle_state(self, active: bool) -> None:
+        for ctrl in (self.btn_usdx_preview, self.act_usdx_preview):
+            ctrl.blockSignals(True)
+            ctrl.setChecked(active)
+            ctrl.blockSignals(False)
+
+    def _on_usdx_seek(self, target_ms: float) -> None:
+        ms = max(0.0, min(self.project.total_ms, target_ms))
+        self.roll.set_playhead_ms(ms, auto_follow=False)
+        self.audio.seek(ms)
+        if self._playing and self._play_stop_ms is not None and ms >= self._play_stop_ms:
+            self._play_stop_ms = None
+        self._sync_line_for_beat(self.project.ms_to_beat(ms), update_strip=False)
+        self._update_clock(ms)
+
+    # ----------------------------------------------------------------------- #
     # Navigation, View Modes & Overlays
     # ----------------------------------------------------------------------- #
 
@@ -1845,6 +1945,7 @@ class SongEditorWindow(QMainWindow):
         self._playing = True
         self._last_play_beat = None
         self.transport.set_playing(True)
+        self.usdx_preview.set_playing(True)
         self._update_clock(start_ms)
         self._play_timer.start()
 
@@ -1859,6 +1960,7 @@ class SongEditorWindow(QMainWindow):
         self.audio.set_audio_source(self.transport._audio_source)
         self.audio.set_midi_enabled(self._midi_enabled)
         self.transport.set_playing(False)
+        self.usdx_preview.set_playing(False)
         self.inspector.set_playhead_note(None)
         self.roll.set_playing_midi_pitch(None)
 
@@ -1876,6 +1978,9 @@ class SongEditorWindow(QMainWindow):
             self._play_selected_notes(midi_mode=midi_mode)
 
     def _rewind_active_line(self) -> None:
+        if self.is_usdx_preview_active:
+            self.usdx_preview.restart_current_line()
+            return
         b0, _ = self.project.line_beat_range(self.roll.active_line_index)
         ms = self.project.beat_to_ms(b0)
         self.audio.seek(ms)
@@ -2786,9 +2891,64 @@ class SongEditorWindow(QMainWindow):
             return "midi"
         return None
 
+    def _handle_usdx_preview_key(self, event: QKeyEvent) -> bool:
+        key = event.key()
+        mods = event.modifiers()
+        play_only_mods = mods & ~(Qt.KeyboardModifier.ShiftModifier | Qt.KeyboardModifier.ControlModifier)
+
+        if key in (Qt.Key.Key_Escape, Qt.Key.Key_F5) and mods == Qt.KeyboardModifier.NoModifier:
+            self.set_usdx_preview_mode(False)
+            return True
+        if key == Qt.Key.Key_Space and play_only_mods == Qt.KeyboardModifier.NoModifier:
+            midi_mode = self._playback_midi_mode(mods)
+            if midi_mode is not None:
+                midi_ov, audio_ov, _tag = self._resolve_playback_overrides(midi_mode)
+                self._start_playback(
+                    self.roll.playhead_ms,
+                    None,
+                    midi_override=midi_ov,
+                    audio_override=audio_ov,
+                )
+            else:
+                self._toggle_play()
+            return True
+        if key in (Qt.Key.Key_Left, Qt.Key.Key_Up) and mods == Qt.KeyboardModifier.NoModifier:
+            self.usdx_preview.step_line(-1)
+            return True
+        if key in (Qt.Key.Key_Right, Qt.Key.Key_Down) and mods == Qt.KeyboardModifier.NoModifier:
+            self.usdx_preview.step_line(1)
+            return True
+        if key == Qt.Key.Key_Home and mods == Qt.KeyboardModifier.NoModifier:
+            self.usdx_preview.jump_to_start()
+            return True
+        if key == Qt.Key.Key_R and mods == Qt.KeyboardModifier.NoModifier:
+            self.usdx_preview.restart_current_line()
+            return True
+        if key == Qt.Key.Key_M and mods == Qt.KeyboardModifier.NoModifier:
+            res = self.usdx_preview.toggle_flag_current_line()
+            if res is not None:
+                li, flagged = res
+                self.transport.hide_job(
+                    f"Flagged Line {li + 1} for editing" if flagged else f"Unflagged Line {li + 1}"
+                )
+            return True
+        if key == Qt.Key.Key_I and mods == Qt.KeyboardModifier.NoModifier:
+            self._set_midi_enabled(not self._midi_enabled)
+            return True
+        if key == Qt.Key.Key_K and mods == Qt.KeyboardModifier.NoModifier:
+            self._set_metronome_enabled(not self._metronome_enabled)
+            return True
+        return False
+
     def _handle_editor_key(self, event: QKeyEvent) -> bool:
         key = event.key()
         mods = event.modifiers()
+        if key == Qt.Key.Key_F5 and mods == Qt.KeyboardModifier.NoModifier:
+            self.set_usdx_preview_mode(not self.is_usdx_preview_active)
+            return True
+        if self.is_usdx_preview_active:
+            return self._handle_usdx_preview_key(event)
+
         play_only_mods = mods & ~(Qt.KeyboardModifier.ShiftModifier | Qt.KeyboardModifier.ControlModifier)
 
         if key == Qt.Key.Key_Space and play_only_mods == Qt.KeyboardModifier.NoModifier:

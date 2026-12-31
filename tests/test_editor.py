@@ -2245,3 +2245,163 @@ def test_lyrics_tab_edit_mode_roundtrip_apply_undo_and_cancel(qapp):
     finally:
         win.project.modified = False
         win.close()
+
+
+def test_usdx_preview_windows_lyrics_and_melisma():
+    """USDX line-window timing honors '-' and '- <hide> <show>' breaks and suppresses '~' in lyrics."""
+    from ultrastar_pitch.editor.models import Note, SongLine, SongProject
+    from ultrastar_pitch.editor.usdx_preview import (
+        build_usdx_lyric_tokens,
+        compute_usdx_line_windows,
+        format_plain_lyric_line,
+        resolve_usdx_line_at_beat,
+    )
+
+    proj = SongProject(
+        bpm=200.0,
+        gap_ms=2000.0,
+        notes=[
+            Note(id=1, kind=":", start=0, duration=4, pitch=0, text="O-", line_index=0),
+            Note(id=2, kind=":", start=4, duration=4, pitch=2, text="ver", line_index=0),
+            Note(id=3, kind="*", start=8, duration=4, pitch=4, text=" roof", line_index=0),
+            Note(id=4, kind="*", start=12, duration=4, pitch=5, text="~", line_index=0),
+            Note(id=5, kind=":", start=24, duration=4, pitch=7, text="Sec", line_index=1),
+            Note(id=6, kind="F", start=28, duration=4, pitch=5, text="ond", line_index=1),
+            Note(id=7, kind="R", start=50, duration=6, pitch=0, text="Third", line_index=2),
+        ],
+        lines=[
+            SongLine(index=0, break_beat=None),
+            SongLine(index=1, break_beat=20),
+            SongLine(index=2, break_beat=36, break_beat2=44),  # '- 36 44' instrumental pause
+        ],
+    )
+
+    wins = compute_usdx_line_windows(proj)
+    assert len(wins) == 3
+    assert wins[0].hide_beat == 20.0
+    assert wins[1].show_beat == 20.0 and wins[1].hide_beat == 36.0
+    assert wins[2].show_beat == 44.0
+
+    # During #GAP intro (beat < 0), line 0 is already visible with line 1 upcoming
+    cur, nxt, gap = resolve_usdx_line_at_beat(wins, -5.0)
+    assert cur is wins[0] and nxt is wins[1] and not gap
+
+    # Exact switch on break_beat=20
+    cur, nxt, gap = resolve_usdx_line_at_beat(wins, 20.0)
+    assert cur is wins[1] and nxt is wins[2] and not gap
+
+    # Inside '- 36 44' pause -> active line cleared, line 2 upcoming
+    cur, nxt, gap = resolve_usdx_line_at_beat(wins, 40.0)
+    assert cur is None and nxt is wins[2] and gap
+
+    # Melisma '~' is hidden in lyric text and extends preceding token 'roof' through beat 16
+    toks = build_usdx_lyric_tokens(wins[0].notes)
+    assert [t.text for t in toks] == ["O-", "ver", "roof"]
+    assert toks[2].start_beat == 8.0 and toks[2].end_beat == 16.0
+    assert format_plain_lyric_line(wins[0].notes) == "O-ver roof"
+    assert wins[0].max_pitch - wins[0].min_pitch >= 10
+
+
+def test_usdx_preview_mode_navigation_flagging_and_duet(qapp, tmp_path):
+    """USDX Preview integrates into SongEditorWindow with shortcuts, line flagging, artwork, and duet staves."""
+    from PySide6.QtCore import Qt
+    from PySide6.QtGui import QColor, QImage, QKeyEvent
+    from PySide6.QtWidgets import QApplication
+
+    from ultrastar_pitch.editor.models import Note, SongLine, SongProject, create_demo_song
+    from ultrastar_pitch.editor.window import SongEditorWindow
+
+    # 1. Empty workspace disables USDX Preview cleanly
+    empty_win = SongEditorWindow()
+    try:
+        assert not empty_win.btn_usdx_preview.isEnabled()
+        empty_win.set_usdx_preview_mode(True)
+        assert not empty_win.is_usdx_preview_active
+    finally:
+        empty_win.close()
+
+    # 2. Full demo song: F5 enters USDX Preview, line navigation/flagging/Esc work, editor keys stay safe
+    demo = create_demo_song()
+    # Attach a real #BACKGROUND & #COVER image in tmp_path to exercise artwork loading
+    img = QImage(32, 32, QImage.Format.Format_RGB32)
+    img.fill(QColor("#1e3a8a"))
+    bg_path = tmp_path / "bg.png"
+    cov_path = tmp_path / "cover.png"
+    img.save(str(bg_path))
+    img.save(str(cov_path))
+    demo.file_path = str(tmp_path / "notes.txt")
+    demo.headers["#BACKGROUND"] = "bg.png"
+    demo.headers["#COVER"] = "cover.png"
+
+    win = SongEditorWindow(demo)
+    try:
+        win.show()
+        qapp.processEvents()
+        assert win.btn_usdx_preview.isEnabled()
+        assert not win.is_usdx_preview_active
+        initial_note_count = len(win.project.notes)
+
+        # F5 opens USDX Preview
+        f5 = QKeyEvent(QKeyEvent.Type.KeyPress, Qt.Key.Key_F5, Qt.KeyboardModifier.NoModifier)
+        QApplication.sendEvent(win.roll, f5)
+        qapp.processEvents()
+        assert win.is_usdx_preview_active
+        assert win.btn_usdx_preview.isChecked()
+        assert win.usdx_preview.canvas._bg_pixmap is not None
+        assert not win.usdx_preview.lbl_cover.isHidden()
+
+        # Editor mutation keys (Delete, G) must NOT alter notes while in USDX Preview
+        n0_kind = win.project.notes[0].kind
+        del_ev = QKeyEvent(QKeyEvent.Type.KeyPress, Qt.Key.Key_Delete, Qt.KeyboardModifier.NoModifier)
+        QApplication.sendEvent(win.usdx_preview.canvas, del_ev)
+        assert len(win.project.notes) == initial_note_count
+        assert win.project.notes[0].kind == n0_kind
+
+        # Home jumps to 0 ms (Line 1), Right jumps to Line 2, M flags Line 2
+        home_ev = QKeyEvent(QKeyEvent.Type.KeyPress, Qt.Key.Key_Home, Qt.KeyboardModifier.NoModifier)
+        QApplication.sendEvent(win.usdx_preview.canvas, home_ev)
+        assert win.roll.playhead_ms == 0.0
+        assert win.usdx_preview.current_line_index() == 0
+
+        right_ev = QKeyEvent(QKeyEvent.Type.KeyPress, Qt.Key.Key_Right, Qt.KeyboardModifier.NoModifier)
+        QApplication.sendEvent(win.usdx_preview.canvas, right_ev)
+        assert win.usdx_preview.current_line_index() == 1
+
+        m_ev = QKeyEvent(QKeyEvent.Type.KeyPress, Qt.Key.Key_M, Qt.KeyboardModifier.NoModifier)
+        QApplication.sendEvent(win.usdx_preview.canvas, m_ev)
+        assert win.usdx_preview.flagged_lines == {1}
+        assert "Flagged" in win.usdx_preview.btn_flag.text()
+
+        # Esc exits USDX Preview cleanly and reports flagged lines in status bar
+        esc_ev = QKeyEvent(QKeyEvent.Type.KeyPress, Qt.Key.Key_Escape, Qt.KeyboardModifier.NoModifier)
+        QApplication.sendEvent(win.usdx_preview.canvas, esc_ev)
+        assert not win.is_usdx_preview_active
+        assert not win.btn_usdx_preview.isChecked()
+        assert "L2" in win.transport.status_lbl.text()
+    finally:
+        win.project.modified = False
+        win.close()
+
+    # 3. Duet project renders both P1 and P2 staves simultaneously (and 1 when focused)
+    duet = SongProject(
+        headers={"#TITLE": "Duet", "#ARTIST": "Duo", "#BPM": "200", "#GAP": "0", "#P1": "Alice", "#P2": "Bob"},
+        bpm=200.0,
+        gap_ms=0.0,
+        voices=[1, 2],
+        notes=[
+            Note(id=1, kind=":", start=0, duration=4, pitch=0, text="Hi", line_index=0, voice=1),
+            Note(id=2, kind="*", start=4, duration=4, pitch=4, text=" there", line_index=0, voice=1),
+            Note(id=3, kind=":", start=0, duration=4, pitch=7, text="Hey", line_index=1, voice=2),
+            Note(id=4, kind="R", start=4, duration=4, pitch=5, text=" you", line_index=1, voice=2),
+        ],
+        lines=[SongLine(index=0, voice=1), SongLine(index=1, voice=2)],
+    )
+    dwin = SongEditorWindow(duet)
+    try:
+        dwin.set_usdx_preview_mode(True)
+        assert dwin.usdx_preview.canvas.active_voices_to_render() == [1, 2]
+        dwin._set_active_voice(1)
+        assert dwin.usdx_preview.canvas.active_voices_to_render() == [1]
+    finally:
+        dwin.project.modified = False
+        dwin.close()
