@@ -1783,15 +1783,21 @@ class TransportBar(QFrame):
         self.sl_speed.valueChanged.connect(self._on_speed_slider_changed)
         h.addWidget(self.sl_speed)
 
-        self.btn_speed_val = QPushButton("1×")
-        self.btn_speed_val.setProperty("role", "pill")
-        self.btn_speed_val.setFixedWidth(44)
-        self.btn_speed_val.setStyleSheet(
-            "font-family: 'JetBrains Mono', 'Cascadia Mono', monospace; padding: 3px 4px;"
+        self.ed_speed = QLineEdit("1×")
+        self.ed_speed.setFixedWidth(52)
+        self.ed_speed.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.ed_speed.setStyleSheet(
+            f"QLineEdit {{ font-family: 'JetBrains Mono', 'Cascadia Mono', monospace; "
+            f"font-size: 11px; border-radius: 10px; padding: 2px 4px; "
+            f"background-color: {COLORS['bg_surface']}; }}"
         )
-        self.btn_speed_val.setToolTip("Current playback speed – click to reset to 1×")
-        self.btn_speed_val.clicked.connect(lambda: self.sl_speed.set_rate(1.0))
-        h.addWidget(self.btn_speed_val)
+        self.ed_speed.setToolTip(
+            "Playback speed (0.25× – 2×) – type a value (e.g. 0.8, 0.85x, 120%) and press Enter\n"
+            "Double-click the slider to reset to 1×"
+        )
+        self.ed_speed.editingFinished.connect(self._on_speed_text_committed)
+        self.ed_speed.installEventFilter(self)
+        h.addWidget(self.ed_speed)
 
         h.addWidget(self._vsep())
 
@@ -1918,16 +1924,67 @@ class TransportBar(QFrame):
     def _reset_metronome_icon(self) -> None:
         self.btn_metronome.setIcon(self._metro_icon_idle)
 
+    @staticmethod
+    def _format_speed(rate: float) -> str:
+        return f"{rate:.2f}".rstrip("0").rstrip(".") + "×"
+
+    @staticmethod
+    def parse_speed_text(text: str) -> Optional[float]:
+        """Parse typed playback speed ('0.8', '0,85x', '1.25×', '80%') clamped to [0.25, 2.0]."""
+        import math
+
+        raw = text.strip().replace(",", ".")
+        if not raw:
+            return None
+        is_pct = raw.endswith("%")
+        if is_pct:
+            raw = raw[:-1].strip()
+        else:
+            raw = raw.rstrip("xX×").strip()
+        try:
+            val = float(raw)
+        except ValueError:
+            return None
+        if not math.isfinite(val) or val <= 0.0:
+            return None
+        rate = val / 100.0 if is_pct else val
+        lo = SpeedSlider.MIN_PCT / 100.0
+        hi = SpeedSlider.MAX_PCT / 100.0
+        return max(lo, min(hi, rate))
+
     def _on_speed_slider_changed(self, pct: int) -> None:
         rate = pct / 100.0
-        self.btn_speed_val.setText(f"{rate:.2f}".rstrip("0").rstrip(".") + "×")
+        self.ed_speed.blockSignals(True)
+        self.ed_speed.setText(self._format_speed(rate))
+        self.ed_speed.blockSignals(False)
         self.speed_changed.emit(rate)
+
+    def _on_speed_text_committed(self) -> None:
+        parsed = self.parse_speed_text(self.ed_speed.text())
+        if parsed is None:
+            self.ed_speed.setText(self._format_speed(self.sl_speed.rate()))
+        else:
+            old_pct = self.sl_speed.value()
+            self.sl_speed.set_rate(parsed)
+            if self.sl_speed.value() == old_pct:
+                self.ed_speed.setText(self._format_speed(self.sl_speed.rate()))
+        self.ed_speed.clearFocus()
+
+    def eventFilter(self, obj, event) -> bool:  # noqa: N802
+        if obj is self.ed_speed:
+            if event.type() == event.Type.FocusIn:
+                QTimer.singleShot(0, self.ed_speed.selectAll)
+            elif event.type() == event.Type.KeyPress and event.key() == Qt.Key.Key_Escape:
+                self.ed_speed.setText(self._format_speed(self.sl_speed.rate()))
+                self.ed_speed.clearFocus()
+                return True
+        return super().eventFilter(obj, event)
 
     def set_speed(self, rate: float) -> None:
         self.sl_speed.blockSignals(True)
         self.sl_speed.set_rate(rate)
         actual = self.sl_speed.rate()
-        self.btn_speed_val.setText(f"{actual:.2f}".rstrip("0").rstrip(".") + "×")
+        self.ed_speed.setText(self._format_speed(actual))
         self.sl_speed.blockSignals(False)
 
     def set_clock(self, ms: float, total_ms: float, beat: float) -> None:

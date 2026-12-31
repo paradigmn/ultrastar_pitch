@@ -1978,24 +1978,37 @@ def test_speed_slider_magnetic_snaps_free_values_and_reset(qapp):
     win = SongEditorWindow()
     try:
         sl = win.transport.sl_speed
+        ed = win.transport.ed_speed
         assert sl.rate() == pytest.approx(1.0)
-        assert win.transport.btn_speed_val.text() == "1×"
+        assert ed.text() == "1×"
 
-        # Setting an extended speed updates button label, window state, and audio engine
+        # Setting an extended speed updates editable readout, window state, and audio engine
         sl.set_rate(1.60)
-        assert win.transport.btn_speed_val.text() == "1.6×"
+        assert ed.text() == "1.6×"
         assert win._playback_speed == pytest.approx(1.6)
         assert win.audio._fb_speed == pytest.approx(1.6)
 
-        # Clicking the speed readout pill resets to 1.0x
-        win.transport.btn_speed_val.click()
-        assert sl.rate() == pytest.approx(1.0)
-        assert win.transport.btn_speed_val.text() == "1×"
-        assert win._playback_speed == pytest.approx(1.0)
+        # Typing exact speeds (decimal comma, x/× suffix, percentage, clamping) works cleanly
+        for raw_txt, exp_rate, exp_label in (
+            ("0,85", 0.85, "0.85×"),
+            ("1.13x", 1.13, "1.13×"),
+            ("65%", 0.65, "0.65×"),
+            ("5.0", 2.0, "2×"),
+            ("0.1", 0.25, "0.25×"),
+        ):
+            ed.setText(raw_txt)
+            ed.editingFinished.emit()
+            assert sl.rate() == pytest.approx(exp_rate)
+            assert ed.text() == exp_label
+            assert win._playback_speed == pytest.approx(exp_rate)
 
-        # Dragging to ~0.75x snaps cleanly; double-clicking resets to 1.0x
-        sl.set_rate(0.35)
-        assert win._playback_speed == pytest.approx(0.35)
+        # Invalid text reverts to the current valid speed
+        ed.setText("abc")
+        ed.editingFinished.emit()
+        assert sl.rate() == pytest.approx(0.25)
+        assert ed.text() == "0.25×"
+
+        # Double-clicking the slider resets cleanly to 1.0x
         dbl = QMouseEvent(
             QMouseEvent.Type.MouseButtonDblClick,
             QPointF(20.0, 12.0),
@@ -2006,6 +2019,7 @@ def test_speed_slider_magnetic_snaps_free_values_and_reset(qapp):
         )
         QApplication.sendEvent(sl, dbl)
         assert sl.rate() == pytest.approx(1.0)
+        assert ed.text() == "1×"
     finally:
         win.close()
 
