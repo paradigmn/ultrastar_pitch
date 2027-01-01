@@ -1,6 +1,7 @@
 # Changelog
 
 ## 3.0.0dev (next)
+* **Python 3.11 or newer:** raises the minimum supported Python version from 3.10 (EOL) to 3.11, aligning with ONNX Runtime `>= 1.24.4` and WebGPU support
 * **new Qt Song Editor (`ultrastar_pitch/editor/`, optional `[gui]` extra):** replaces the legacy Tkinter window with a full Yass-inspired interactive Song Editor built on `PySide6-Essentials` and `miniaudio`, while keeping the CLI and Python API lean and usable without Qt (`pip install ultrastar-pitch` vs `pip install "ultrastar-pitch[gui]"` / `ultrastar-pitch-gui`):
   * **Piano-Roll & visual analysis:** static song-range / overtones vertical axis, switchable Waveform / Log-Frequency STFT Spectrogram (Mix & Vocals, 60 dB Magma, optional 64 ms short window), clickable 2–5× overtone note multiples, RMVPE F0 contour, clickable Top-3 pitch candidates, CueNet onsets, Original Pitch & Timing Diff ghosts, draggable ruler line breaks (`-`), double-click note splitting, double-click playhead repositioning, duet voice focus (`P1`/`P2`), full `QUndoStack` undo/redo (including headers, `#BPM`, `#GAP`, and `#VERSION` v1↔v2 scaling), and persistent `File → Open Recent`
   * **Real-time audio playback:** sample-accurate `Mix / Vocals / Mute` XOR switching, polyphonic MIDI note synthesizer (`I` / `Shift` / `Ctrl`), beat metronome (`K`), and pitch-preserving WSOLA playback speed slider (`0.25×`–`2.00×` with magnetic detents and directly editable speed readout)

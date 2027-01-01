@@ -24,7 +24,7 @@ jobs:
       fail-fast: false
       matrix:
         os: ["ubuntu-24.04", "windows-2025"]
-        python: ["3.10", "3.14"]
+        python: ["3.11", "3.14"]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     defaults:
@@ -38,11 +38,11 @@ jobs:
         with:
           persist-credentials: false
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
-      - name: Install ffmpeg and a virtual display
+      - name: Install ffmpeg and Qt headless runtime libraries
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends ffmpeg xvfb
+          sudo apt-get install -y --no-install-recommends ffmpeg xvfb libegl1 libgl1 libxkbcommon0
       - name: Install the locked dependencies
         run: uv sync --locked --no-default-groups --extra gui --group test
       - name: Run the tests
@@ -55,7 +55,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python: ["3.10", "3.14"]
+        python: ["3.11", "3.14"]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     defaults:
@@ -83,7 +83,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python: ["3.10", "3.14"]
+        python: ["3.11", "3.14"]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     defaults:
