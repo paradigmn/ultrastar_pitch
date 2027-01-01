@@ -75,7 +75,7 @@ class CueNet:
         self.n_out = len(meta.get("outputs", "activity, onset, offset").split(","))
 
     def probs(self, vocals: np.ndarray, mix: np.ndarray, round_float16: bool = True,
-              chunk_s: Optional[float] = None) -> np.ndarray:
+              chunk_s: Optional[float] = None, progress=None) -> np.ndarray:
         """ probabilities [n_out, N // 160 + 1] of a song from its vocals and mix (16 kHz mono, int16 or float in
             -1 .. 1, cut to the shorter of both). round_float16 rounds them to float16 (and back), as the caches
             of the development pipeline stored them """
@@ -87,6 +87,8 @@ class CueNet:
         chunk, margin = int((CHUNK_S if chunk_s is None else chunk_s) * SR), int(MARGIN_S * SR)
         pos = 0
         while pos < n:
+            if progress is not None:
+                progress.check()
             s, e = max(0, pos - margin), min(n, pos + chunk + margin)
             feeds = {}
             for name, sig in (("vocals", x[0, s:e]), ("mix", x[1, s:e])):

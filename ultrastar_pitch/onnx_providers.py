@@ -28,6 +28,30 @@ LOW_MEMORY_ENV_VAR = "ULTRASTAR_PITCH_LOW_MEMORY"
 # laptops with <= 8 GB RAM often report ~7.6–7.8 GiB in /proc/meminfo
 LOW_MEMORY_GIB = 8.5
 _model_on_gpu = None  # type: Optional[bool]        # where the model that was loaded last runs, see log_device
+_background_throttling = False                      # enabled by the Qt Editor; CLI keeps full CPU performance (M1)
+
+
+def set_background_throttling(enabled: bool) -> None:
+    """Enable/disable desktop-friendly CPU throttling for ONNX Runtime & SciPy FFT (used by the Qt Editor)."""
+    global _background_throttling
+    _background_throttling = bool(enabled)
+
+
+def background_throttling_enabled() -> bool:
+    """True when desktop-friendly CPU throttling is active (Qt Editor), False for max-performance CLI runs."""
+    return _background_throttling
+
+
+def _env_thread_override() -> Optional[int]:
+    raw = os.environ.get(THREADS_ENV_VAR, "").strip()
+    if raw:
+        try:
+            val = int(raw)
+            if val > 0:
+                return val
+        except ValueError:
+            pass
+    return None
 
 
 def total_memory_gib() -> Optional[float]:
@@ -83,44 +107,63 @@ def low_memory_machine() -> bool:
 
 
 def default_cpu_threads() -> int:
-    """ responsive CPU thread budget for ONNX Runtime and SciPy FFT: uses half the logical cores
-        (capped at 8, at least 1) so the OS desktop, audio playback and Qt GUI never freeze """
-    raw = os.environ.get(THREADS_ENV_VAR, "").strip()
-    if raw:
-        try:
-            val = int(raw)
-            if val > 0:
-                return val
-        except ValueError:
-            pass
+    """ responsive CPU thread budget for ONNX Runtime and SciPy FFT when desktop throttling is active:
+        uses half the logical cores (capped at 8, at least 1) so the OS desktop, audio playback and
+        Qt GUI never freeze """
+    env_val = _env_thread_override()
+    if env_val is not None:
+        return env_val
     n_cpus = os.cpu_count() or 2
     return min(8, max(1, n_cpus // 2))
 
 
-def configure_session_options(options, *, num_threads: int = 0, low_memory: bool = True) -> None:
-    """ configure an onnxruntime.SessionOptions for low peak RAM and a responsive desktop:
-        bounded CPU threads, sequential graph execution, no busy-spin waiting, and (by default)
-        no persistent CPU memory arena or memory pattern planner """
+def fft_cpu_workers() -> int:
+    """ SciPy FFT worker count: throttled in the Qt Editor, full CPU cores in the CLI (M1) """
+    env_val = _env_thread_override()
+    if env_val is not None:
+        return env_val
+    if _background_throttling:
+        return default_cpu_threads()
+    return os.cpu_count() or 1
+
+
+def configure_session_options(options, *, num_threads: int = 0, low_memory: Optional[bool] = None) -> None:
+    """ configure an onnxruntime.SessionOptions:
+        - CLI (background_throttling=False): full ONNX Runtime CPU speed (unless ULTRASTAR_PITCH_THREADS
+          or low_memory_machine() requests memory-arena trimming).
+        - Qt Editor (background_throttling=True): bounded CPU threads, sequential execution, no busy-spin
+          waiting, and no persistent CPU memory arena so the desktop and audio stay responsive. """
     options.log_severity_level = 3
-    options.intra_op_num_threads = num_threads if num_threads > 0 else default_cpu_threads()
-    if hasattr(options, "inter_op_num_threads"):
-        options.inter_op_num_threads = 1
-    if hasattr(options, "execution_mode"):
-        try:
-            import onnxruntime as ort
-            options.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
-        except Exception:
-            pass
-    if low_memory:
+    throttled = _background_throttling
+    env_threads = _env_thread_override()
+    if num_threads > 0:
+        options.intra_op_num_threads = num_threads
+    elif env_threads is not None:
+        options.intra_op_num_threads = env_threads
+    elif throttled:
+        options.intra_op_num_threads = default_cpu_threads()
+
+    if throttled:
+        if hasattr(options, "inter_op_num_threads"):
+            options.inter_op_num_threads = 1
+        if hasattr(options, "execution_mode"):
+            try:
+                import onnxruntime as ort
+                options.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+            except Exception:
+                pass
+        if hasattr(options, "add_session_config_entry"):
+            try:
+                options.add_session_config_entry("session.intra_op.allow_spinning", "0")
+                options.add_session_config_entry("session.inter_op.allow_spinning", "0")
+            except Exception:
+                pass
+
+    trim_arena = (throttled or low_memory_machine()) if low_memory is None else bool(low_memory)
+    if trim_arena:
         options.enable_mem_pattern = False
         if hasattr(options, "enable_cpu_mem_arena"):
             options.enable_cpu_mem_arena = False
-    if hasattr(options, "add_session_config_entry"):
-        try:
-            options.add_session_config_entry("session.intra_op.allow_spinning", "0")
-            options.add_session_config_entry("session.inter_op.allow_spinning", "0")
-        except Exception:
-            pass
 
 
 def release_memory() -> None:

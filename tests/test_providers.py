@@ -126,14 +126,50 @@ def test_low_memory_machine_threshold_and_env(monkeypatch):
     assert onnx_providers.low_memory_machine() is False
 
 
-def test_configure_session_options_disables_spinning_and_arena(monkeypatch):
+def test_configure_session_options_cli_max_perf_vs_gui_throttled(monkeypatch):
     monkeypatch.delenv(onnx_providers.THREADS_ENV_VAR, raising=False)
-    monkeypatch.setattr(onnx_providers.os, "cpu_count", lambda: 4)
-    opts = onnxruntime.SessionOptions()
-    onnx_providers.configure_session_options(opts)
-    assert opts.intra_op_num_threads == 2
-    assert opts.inter_op_num_threads == 1
-    assert opts.execution_mode == onnxruntime.ExecutionMode.ORT_SEQUENTIAL
-    assert opts.enable_mem_pattern is False
-    assert opts.enable_cpu_mem_arena is False
-    onnx_providers.release_memory()
+    monkeypatch.delenv(onnx_providers.LOW_MEMORY_ENV_VAR, raising=False)
+    monkeypatch.setattr(onnx_providers.os, "cpu_count", lambda: 8)
+    monkeypatch.setattr(onnx_providers, "total_memory_gib", lambda: 16.0)
+
+    # M1: CLI mode (throttling OFF) preserves full ONNX Runtime CPU defaults and FFT workers
+    prev = onnx_providers.background_throttling_enabled()
+    try:
+        onnx_providers.set_background_throttling(False)
+        cli_opts = onnxruntime.SessionOptions()
+        onnx_providers.configure_session_options(cli_opts)
+        assert cli_opts.intra_op_num_threads == 0
+        assert cli_opts.enable_mem_pattern is True
+        assert cli_opts.enable_cpu_mem_arena is True
+        assert onnx_providers.fft_cpu_workers() == 8
+
+        # GUI mode (throttling ON) bounds threads, disables spinning & CPU arena for responsiveness
+        onnx_providers.set_background_throttling(True)
+        gui_opts = onnxruntime.SessionOptions()
+        onnx_providers.configure_session_options(gui_opts)
+        assert gui_opts.intra_op_num_threads == 4
+        assert gui_opts.inter_op_num_threads == 1
+        assert gui_opts.execution_mode == onnxruntime.ExecutionMode.ORT_SEQUENTIAL
+        assert gui_opts.enable_mem_pattern is False
+        assert gui_opts.enable_cpu_mem_arena is False
+        assert onnx_providers.fft_cpu_workers() == 4
+        onnx_providers.release_memory()
+    finally:
+        onnx_providers.set_background_throttling(prev)
+
+
+def test_m2_low_memory_chunks_disabled_on_gpu_and_reflected_in_cache_key(monkeypatch, tmp_path):
+    from ultrastar_pitch import analysis_cache
+
+    monkeypatch.setenv(onnx_providers.LOW_MEMORY_ENV_VAR, "1")
+    tp_gpu = timing_pipeline.TimingPipeline(gpu=True)
+    tp_cpu = timing_pipeline.TimingPipeline(gpu=False)
+    assert tp_gpu._use_low_memory_chunks() is False
+    assert tp_cpu._use_low_memory_chunks() is True
+
+    # Cache keys differ between normal and low-memory chunking modes so caches never collide
+    f = tmp_path / "a.wav"
+    f.write_bytes(b"abc")
+    k_std = analysis_cache.song_key(str(f), [], "c", "k", "3.0")
+    k_low = analysis_cache.song_key(str(f), [], "c", "k", "3.0", "lowmem")
+    assert k_std != k_low

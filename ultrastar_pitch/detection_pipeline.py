@@ -398,7 +398,11 @@ class DetectionPipeline:
         """ RMVPE salience [frames, 360] of 16 bit samples """
         audio = samples.astype(np.float32) / 32768.0
         cb = progress.part if progress else None
-        if low_memory_machine() and "chunk_s" in inspect.signature(rmvpe.salience).parameters:
+        if (
+            low_memory_machine()
+            and not getattr(rmvpe, "gpu", False)
+            and "chunk_s" in inspect.signature(rmvpe.salience).parameters
+        ):
             return rmvpe.salience(audio, chunk_s=10, progress=cb)
         return rmvpe.salience(audio, progress=cb)
 

@@ -268,14 +268,22 @@ class TimingPipeline:
             self.cpu_fallbacks.append(name)
             return fn(self._model(name, gpu=False))
 
+    def _use_low_memory_chunks(self) -> bool:
+        """Use smaller CPU chunk sizes on <= 8.5 GiB machines only when NOT running on a GPU (M2)."""
+        return low_memory_machine() and not self.gpu
+
     def _run_networks(self, audio_path: str, mix: np.ndarray, progress: Progress) -> Analysis:
         """ all networks on one song """
-        low_mem = low_memory_machine()
+        low_mem = self._use_low_memory_chunks()
 
         def _cuenet_probs(net, voc_arr, mix_arr):
-            if low_mem and "chunk_s" in inspect.signature(net.probs).parameters:
-                return net.probs(voc_arr, mix_arr, chunk_s=30.0)
-            return net.probs(voc_arr, mix_arr)
+            params = inspect.signature(net.probs).parameters
+            kwargs = {}
+            if low_mem and "chunk_s" in params:
+                kwargs["chunk_s"] = 30.0
+            if "progress" in params:
+                kwargs["progress"] = progress
+            return net.probs(voc_arr, mix_arr, **kwargs)
 
         def _rmvpe_sal(model, samples):
             audio = samples.astype(np.float32) / 32768.0
@@ -322,8 +330,9 @@ class TimingPipeline:
         """ the analysis kept by an earlier run, else that of the networks """
         if not self.cache:
             return self._run_networks(audio_path, mix, progress)
+        extra_key = ("lowmem",) if self._use_low_memory_chunks() else ()
         key = analysis_cache.song_key(audio_path, (self.vocal_model, self.rmvpe_model, self.ctc_model), COMBO_MODEL_NAME,
-                                      KINDS_MODEL_NAME, __version__)
+                                      KINDS_MODEL_NAME, __version__, *extra_key)
         kept = analysis_cache.load(key)
         if kept is not None and set(kept) == set(Analysis._fields):
             progress.step(KEPT_ANALYSIS)

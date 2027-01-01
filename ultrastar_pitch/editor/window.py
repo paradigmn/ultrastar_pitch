@@ -41,7 +41,7 @@ from PySide6.QtWidgets import (
 
 from .. import model_download
 from .. import rmvpe as rmvpe_mod
-from ..onnx_providers import release_memory
+from ..onnx_providers import release_memory, set_background_throttling
 from ..timing_pipeline import TimingPipeline
 from ..version import __version__
 from ..vocal_separator import default_model_path as default_vocal_path
@@ -129,6 +129,8 @@ class SongEditorWindow(QMainWindow):
 
     def __init__(self, project: Optional[SongProject] = None, detection_pipeline=None):
         super().__init__()
+        # Throttle ONNX Runtime & SciPy FFT threads inside the GUI so audio and desktop stay responsive (M1)
+        set_background_throttling(True)
         self.detection_pipeline = detection_pipeline
         self.project: SongProject = project if project is not None else create_empty_project()
         self.undo_stack = QUndoStack(self)

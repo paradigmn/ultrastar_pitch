@@ -26,7 +26,7 @@ import numpy as np
 import onnxruntime as rt
 import scipy.fft
 
-from .onnx_providers import configure_session_options, default_cpu_threads, default_providers, log_device
+from .onnx_providers import configure_session_options, default_providers, fft_cpu_workers, log_device
 
 MODEL_NAME = "pitchnet_2026_12_29.onnx"
 LOGGER = logging.getLogger(__name__)
@@ -96,7 +96,7 @@ def multiscale_spectrogram(audio: np.ndarray, tuning_cents: float = 0.0, chunk: 
         else:
             n_bins = n_used
         power = np.empty((n, n_bins), dtype=np.float32)
-        fft_workers = default_cpu_threads()
+        fft_workers = fft_cpu_workers()
         for s in range(0, n, chunk):
             sp = scipy.fft.rfft(frames[s:s + chunk] * win, axis=1, workers=fft_workers)[:, :n_bins]
             power[s:s + chunk] = sp.real ** 2 + sp.imag ** 2
