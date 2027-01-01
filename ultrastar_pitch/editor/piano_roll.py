@@ -321,7 +321,7 @@ class PianoRollWidget(QWidget):
         self.show_pitch_candidates: bool = False  # Top-3 clickable pitch candidates on canvas
 
         self._spectrum_cache = SpectrumCache(project)
-        self._spectrum_cache.ensure_real_waveforms()
+        # Waveforms & spectrograms are populated asynchronously via set_decoded_audio_16k() (H7)
 
         # Compact floating spectrum HUD in top-right canvas corner (shown only in spectrum modes)
         self._build_spectrum_overlay_bar()
@@ -563,7 +563,8 @@ class PianoRollWidget(QWidget):
         self._close_inline_editor(commit=False)
         self.project = project
         self._spectrum_cache = SpectrumCache(project)
-        self._spectrum_cache.ensure_real_waveforms()
+        # Never block the UI thread decoding ffmpeg here; _begin_audio_load() populates
+        # SpectrumCache & real waveforms asynchronously via set_decoded_audio_16k() (H7).
         self._vertical_user_adjusted = False
         first_id = project.notes[0].id if project.notes else None
         self.selected_note_id = first_id

@@ -84,37 +84,16 @@ def spectrogram_to_qimage(spec_u8: np.ndarray) -> QImage:
 # --------------------------------------------------------------------------- #
 
 def decode_audio_mono_16k(path: str) -> Optional[np.ndarray]:
-    """Decode any audio file to 16 kHz mono float32 via ffmpeg (with WAV fallback)."""
+    """Decode any audio file to 16 kHz mono float32 via ProjectParser's exact ffmpeg pipeline (with WAV fallback)."""
     if not path or not os.path.isfile(path):
         return None
 
-    ffmpeg = ProjectParser().ffmpeg
-    if ffmpeg and (os.path.isfile(ffmpeg) or shutil.which(ffmpeg)):
-        try:
-            proc = subprocess.run(
-                [
-                    ffmpeg,
-                    "-nostdin",
-                    "-v", "error",
-                    "-i", path,
-                    "-vn",
-                    "-ac", "1",
-                    "-ar", str(SR),
-                    "-f", "f32le",
-                    "pipe:1",
-                ],
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                check=True,
-                shell=False,
-                timeout=30,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
-            if proc.stdout:
-                return np.frombuffer(proc.stdout, dtype="<f4").copy()
-        except Exception:
-            pass
+    try:
+        samples_i16 = ProjectParser()._convert_audio(path, SR)  # noqa: SLF001
+        if samples_i16 is not None and samples_i16.size > 0:
+            return np.ascontiguousarray(samples_i16.astype(np.float32) / 32768.0, dtype=np.float32)
+    except Exception:
+        pass
 
     # Pure-Python fallback for uncompressed PCM WAV files
     if path.lower().endswith(".wav"):

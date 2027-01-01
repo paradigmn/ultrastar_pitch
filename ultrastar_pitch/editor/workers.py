@@ -744,7 +744,8 @@ def run_pitch_detection_job(
             rmvpe_curve = rmvpe_midi_to_editor_curve(pipe.last_rmvpe_midi)
             rmvpe_medians = compute_note_rmvpe_medians(rendered_notes, project_snapshot, rmvpe_curve)
 
-        vocals_wav = pipe.project_parser.find_vocals_file()
+        exp_sep = os.path.basename(pipe.vocal_model) if getattr(pipe, "vocal_model", None) else None
+        vocals_wav = pipe.project_parser.find_vocals_file(expected_separator=exp_sep)
         warnings = list(pipe.last_timing.warnings) if pipe.last_timing is not None else []
         return PitchDetectionOutcome(
             note_updates=updates,

@@ -28,6 +28,7 @@ from scipy.signal import resample_poly
 from ..project_parser import ProjectParser
 from .models import Note, SongProject
 from .spectrum import SR as SPEC_SR
+from .spectrum import decode_audio_mono_16k
 
 logger = logging.getLogger(__name__)
 
@@ -424,6 +425,9 @@ class AudioMixer:
     def seek(self, ms: float) -> None:
         with self._lock:
             self._pos_samples = max(0.0, ms * self.sample_rate / 1000.0)
+            if self._stop_samples is not None and self._pos_samples >= self._stop_samples:
+                self._stop_samples = None
+            self._finished = False
             self._active_phases.clear()
             self._last_metro_idx = None
             self._wsola_mix.reset()
@@ -685,6 +689,7 @@ class AudioEngine:
         self.mixer = AudioMixer(sample_rate=PLAYBACK_SR)
         self._device = None
         self._device_running = False
+        self._last_callback_ts = 0.0
         self._hardware_available = not headless
         self._load_gen = 0
         self._load_lock = threading.Lock()
@@ -699,48 +704,98 @@ class AudioEngine:
 
     @property
     def hardware_active(self) -> bool:
-        return self._device_running
+        return self._is_device_alive()
+
+    def _is_device_alive(self) -> bool:
+        if not self._device_running or self._device is None:
+            return False
+        if not bool(getattr(self._device, "running", True)):
+            return False
+        if (
+            self.mixer.is_playing
+            and self._last_callback_ts > 0.0
+            and (time.monotonic() - self._last_callback_ts) > 0.75
+        ):
+            return False
+        return True
+
+    def _close_device(self) -> None:
+        dev = self._device
+        self._device = None
+        self._device_running = False
+        self._last_callback_ts = 0.0
+        if dev is not None:
+            try:
+                dev.stop_callback = None
+            except Exception:
+                pass
+            try:
+                if getattr(dev, "running", False):
+                    dev.stop()
+            except Exception:
+                pass
+            try:
+                dev.close()
+            except Exception:
+                pass
+
+    def _on_device_stopped(self) -> None:
+        """Called by miniaudio if the output device disconnects or stops unexpectedly."""
+        self._device_running = False
+        if self.mixer.is_playing and not self._fb_playing:
+            self._fb_start_ms = self.mixer.position_ms
+            self._fb_start_wall = time.monotonic()
+            self._fb_playing = True
+            self._fb_finished = False
 
     def _ensure_device(self) -> bool:
-        if self._headless or not self._hardware_available:
+        if self._headless:
             return False
-        if self._device_running and self._device is not None:
+        if self._is_device_alive():
             return True
+        if self._device is not None:
+            # Previously open device died/unplugged: tear down cleanly and try opening a fresh one
+            self._close_device()
         try:
             import miniaudio
 
-            if self._device is None:
-                self._device = miniaudio.PlaybackDevice(
-                    output_format=miniaudio.SampleFormat.FLOAT32,
-                    nchannels=CHANNELS,
-                    sample_rate=PLAYBACK_SR,
-                    buffersize_msec=BUFFER_MS,
-                    app_name="ultrastar_pitch",
-                )
+            dev = miniaudio.PlaybackDevice(
+                output_format=miniaudio.SampleFormat.FLOAT32,
+                nchannels=CHANNELS,
+                sample_rate=PLAYBACK_SR,
+                buffersize_msec=BUFFER_MS,
+                app_name="ultrastar_pitch",
+            )
+            dev.stop_callback = self._on_device_stopped
 
             def _stream_gen():
                 req = yield b""
                 while True:
+                    self._last_callback_ts = time.monotonic()
                     n_frames = max(1, int(req))
                     block = self.mixer.render_block(n_frames)
                     req = yield block
 
             gen = _stream_gen()
             next(gen)
-            self._device.start(gen)
+            dev.start(gen)
+            self._device = dev
             self._device_running = True
+            self._last_callback_ts = time.monotonic()
+            self._hardware_available = True
             return True
         except Exception as err:
             logger.warning("Could not open audio output device (falling back to silent playhead): %s", err)
-            self._hardware_available = False
-            self._device_running = False
-            if self._device is not None:
-                try:
-                    self._device.close()
-                except Exception:
-                    pass
-                self._device = None
+            self._close_device()
             return False
+
+    def invalidate_loads(self) -> int:
+        """Bump load generation and clear loaded audio tracks so stale async decodes are ignored (H5)."""
+        with self._load_lock:
+            self._load_gen += 1
+            gen = self._load_gen
+        self.mixer.set_tracks(None, None)
+        return gen
 
     def load_project_audio_async(
         self,
@@ -755,11 +810,7 @@ class AudioEngine:
         TimingPipeline / analysis_cache), resamples it to 44.1 kHz stereo for immediate playback.
         Calls `on_done(gen_id, mix_44k, vocals_44k, mix_16k, vocals_16k)` when done.
         """
-        with self._load_lock:
-            self._load_gen += 1
-            gen = self._load_gen
-
-        self.mixer.set_tracks(None, None)
+        gen = self.invalidate_loads()
         mix_path = project.analysis.audio_mix_path
         voc_path = project.analysis.audio_vocals_path
         fb_voc = fallback_vocals_16k
@@ -768,9 +819,14 @@ class AudioEngine:
             ffmpeg = ProjectParser().ffmpeg
             mix_44k = decode_audio_stereo_44k(mix_path, ffmpeg) if mix_path else None
             voc_44k = decode_audio_stereo_44k(voc_path, ffmpeg) if voc_path else None
-            mix_16k = stereo_44k_to_mono_16k(mix_44k) if mix_44k is not None else None
-            if voc_44k is not None:
-                voc_16k = stereo_44k_to_mono_16k(voc_44k)
+            # Decode 16 kHz mono via ProjectParser's exact pipeline for CLI parity (M12)
+            mix_16k = decode_audio_mono_16k(mix_path) if mix_path else None
+            if mix_16k is None and mix_44k is not None:
+                mix_16k = stereo_44k_to_mono_16k(mix_44k)
+            if voc_path:
+                voc_16k = decode_audio_mono_16k(voc_path)
+                if voc_16k is None and voc_44k is not None:
+                    voc_16k = stereo_44k_to_mono_16k(voc_44k)
             elif fb_voc is not None and np.asarray(fb_voc).size > 0:
                 voc_44k = mono_16k_to_stereo_44k(fb_voc)
                 arr = np.asarray(fb_voc)
@@ -825,14 +881,15 @@ class AudioEngine:
 
     def start(self, start_ms: float, stop_ms: Optional[float] = None) -> None:
         self._fb_finished = False
+        self._fb_stop_ms = stop_ms
         self.mixer.start(start_ms, stop_ms)
         if self._ensure_device():
             self._fb_playing = False
+            self._last_callback_ts = time.monotonic()
         else:
             self._fb_playing = True
             self._fb_start_wall = time.monotonic()
             self._fb_start_ms = start_ms
-            self._fb_stop_ms = stop_ms
 
     def stop(self) -> None:
         self.mixer.stop()
@@ -842,6 +899,9 @@ class AudioEngine:
 
     def seek(self, ms: float) -> None:
         self.mixer.seek(ms)
+        if self._fb_stop_ms is not None and ms >= self._fb_stop_ms:
+            self._fb_stop_ms = None
+        self._fb_finished = False
         if self._fb_playing:
             self._fb_start_ms = ms
             self._fb_start_wall = time.monotonic()
@@ -850,21 +910,30 @@ class AudioEngine:
         self.mixer.preview_pitch(usdx_pitch, duration_ms=duration_ms)
         self._ensure_device()
 
+    def _check_hardware_handover(self) -> bool:
+        """Return True if hardware playback is healthy; hand over to silent wall-clock if unplugged."""
+        if self._is_device_alive():
+            return True
+        if self._device_running:
+            self._on_device_stopped()
+            self._close_device()
+        return False
+
     @property
     def is_playing(self) -> bool:
-        if self._device_running:
+        if self._check_hardware_handover():
             return self.mixer.is_playing
         return self._fb_playing
 
     @property
     def is_finished(self) -> bool:
-        if self._device_running:
+        if self._check_hardware_handover():
             return self.mixer.is_finished
         return self._fb_finished
 
     @property
     def position_ms(self) -> float:
-        if self._device_running:
+        if self._check_hardware_handover():
             return self.mixer.position_ms
         if not self._fb_playing:
             return self.mixer.position_ms
@@ -881,12 +950,4 @@ class AudioEngine:
         with self._load_lock:
             self._load_gen += 1
         self.stop()
-        if self._device is not None:
-            try:
-                if self._device_running:
-                    self._device.stop()
-                self._device.close()
-            except Exception:
-                pass
-            self._device = None
-            self._device_running = False
+        self._close_device()

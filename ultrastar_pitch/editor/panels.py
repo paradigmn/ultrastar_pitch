@@ -11,6 +11,7 @@ Modular dockable panels for the ultrastar_pitch Qt Song Editor mockup:
 from __future__ import annotations
 
 import math
+import os
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 from PySide6.QtCore import QPointF, QSize, Qt, QTimer, Signal
@@ -549,6 +550,8 @@ class InspectorPanel(QTabWidget):
         self._candidate_pitches: List[Optional[int]] = [None, None, None]
         self._current_line_idx: int = 0
         self._issues: List[HygieneIssue] = []
+        self._issues_sig: Optional[tuple] = None
+        self._media_preview_cache: Dict[str, Tuple[Optional[str], float, str]] = {}
         self._updating = False
         self._rmvpe_model_available: Optional[bool] = None
         self._vocals_model_available: Optional[bool] = None
@@ -1378,6 +1381,14 @@ class InspectorPanel(QTabWidget):
             else:
                 self.setTabText(hygiene_idx, f"DRC ({len(issues)})" if issues else "DRC ✓")
 
+        issues_sig = (
+            is_empty,
+            tuple((i.severity, i.kind, i.message, i.fixable, i.fix_category) for i in issues),
+        )
+        if issues_sig == self._issues_sig:
+            return
+        self._issues_sig = issues_sig
+
         self.issue_list.clear()
         if is_empty:
             hint = QListWidgetItem("Open a song to run DRC structure and style checks.")
@@ -1439,6 +1450,16 @@ class InspectorPanel(QTabWidget):
 
             if key in self._media_previews:
                 prev, pw, ph = self._media_previews[key]
+                mtime = 0.0
+                if resolved:
+                    try:
+                        mtime = os.path.getmtime(resolved)
+                    except OSError:
+                        mtime = 0.0
+                cache_key = (resolved, mtime, val)
+                if self._media_preview_cache.get(key) == cache_key:
+                    continue
+                self._media_preview_cache[key] = cache_key
                 pm = QPixmap(resolved) if resolved else QPixmap()
                 if not pm.isNull():
                     prev.setPixmap(

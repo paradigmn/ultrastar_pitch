@@ -1674,7 +1674,7 @@ def test_pipeline_worker_low_priority_and_job_releases_models(qapp, tmp_path):
             unpitched = []
 
             @staticmethod
-            def find_vocals_file():
+            def find_vocals_file(expected_separator=None):
                 return None
 
         project_parser = _Parser()
@@ -2770,3 +2770,132 @@ def test_b3_m10_dialog_esc_waits_for_worker_and_close_prompts_before_cancel(qapp
         win.project.modified = False
         win.close()
         dlg.close()
+
+
+def test_h5_h6_h7_h8_m9_audio_generation_disconnect_seek_vocals_and_dc(qapp, tmp_path, monkeypatch):
+    """Verify H5 (load gen), H6 (device unplug + mic timeout + DC), H7 (no sync decode), H8 (stale vocals), M9 (seek)."""
+    import json
+    import time
+    import wave
+    import numpy as np
+
+    from ultrastar_pitch.editor.audio_engine import AudioEngine, AudioMixer, PLAYBACK_SR
+    from ultrastar_pitch.editor.mic_pitch import MIC_SR, MicrophonePitchEngine, yin_detect_pitch
+    from ultrastar_pitch.editor.models import Note, SongLine, SongProject, load_ultrastar_file
+    from ultrastar_pitch.editor.window import SongEditorWindow
+
+    # 1. H5: Switching to an audio-less song bumps load_gen so stale decodes from Song A are dropped
+    win = SongEditorWindow()
+    try:
+        g0 = win.audio.current_load_gen
+        win.project = SongProject(
+            headers={"#TITLE": "Silent", "#ARTIST": "None", "#BPM": "120", "#GAP": "0"},
+            bpm=120.0,
+            gap_ms=0.0,
+            notes=[Note(id=1, kind=":", start=0, duration=4, pitch=0, text="Hi", line_index=0)],
+            lines=[SongLine(index=0)],
+        )
+        win._begin_audio_load()
+        assert win.audio.current_load_gen == g0 + 1
+        # Stale callback carrying g0 is ignored
+        win._on_audio_decoded(g0, np.ones((100, 2), dtype=np.float32), None, np.ones(100, dtype=np.float32), None)
+        assert win._mix_16k is None
+    finally:
+        win.close()
+
+    # 2. M9: Seeking past stop_ms clears _stop_samples / _fb_stop_ms instead of jumping back
+    mixer = AudioMixer(sample_rate=PLAYBACK_SR)
+    mixer.start(start_ms=1000.0, stop_ms=2000.0)
+    mixer.seek(3500.0)
+    assert mixer._stop_samples is None
+    assert abs(mixer.position_ms - 3500.0) < 1.0
+    mixer.render_block(512)
+    assert mixer.position_ms > 3500.0
+
+    # 3. H6 (Playback): Simulated device disconnect triggers smooth wall-clock handover without freezing
+    eng = AudioEngine(headless=False)
+
+    class _FakePlaybackDev:
+        def __init__(self):
+            self.running = True
+            self.stop_callback = None
+
+        def stop(self):
+            self.running = False
+
+        def close(self):
+            self.running = False
+
+    fake_dev = _FakePlaybackDev()
+    eng._device = fake_dev
+    eng._device_running = True
+    eng._last_callback_ts = time.monotonic()
+    eng.mixer.start(500.0, 5000.0)
+    # Simulate sudden unplug (running flips False and stop_callback fires)
+    fake_dev.running = False
+    eng._on_device_stopped()
+    assert not eng.hardware_active
+    assert eng.is_playing  # handed over seamlessly to wall-clock fallback
+    time.sleep(0.03)
+    assert eng.position_ms > 500.0
+    eng.stop()
+
+    # 4. H6 (Mic) + DC offset nitpick: DC-only bias is silent; stale hardware mic expires after 200 ms
+    dc_only = np.full(1024, 0.25, dtype=np.float32)
+    p_dc, rms_dc, _ = yin_detect_pitch(dc_only)
+    assert p_dc is None and rms_dc < 1e-6
+
+    mic = MicrophonePitchEngine(rms_gate=0.015)
+    t = np.arange(1024, dtype=np.float32) / MIC_SR
+    a4 = (0.4 * np.sin(2 * np.pi * 440.0 * t)).astype(np.float32)
+    mic.process_samples(a4)
+    assert mic.snapshot()[0] is not None and mic.snapshot()[1] is True
+
+    class _FakeCapDev:
+        running = True
+
+        def stop(self):
+            self.running = False
+
+        def close(self):
+            self.running = False
+
+    mic._device = _FakeCapDev()
+    mic._running = True
+    mic._last_sample_ts = time.monotonic() - 0.5  # older than 200 ms
+    p_stale, v_stale, _, _, _ = mic.snapshot(max_age_s=0.20)
+    assert p_stale is None and not v_stale
+    mic.stop()
+
+    # 5. H8: Outdated HTDemucs vocals.wav is NOT loaded when SC-Former separator is expected
+    song_dir = tmp_path / "stale_voc"
+    song_dir.mkdir()
+    audio_file = song_dir / "song.wav"
+    with wave.open(str(audio_file), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(16000)
+        wf.writeframes(np.zeros(1600, dtype="<i2").tobytes())
+    voc_file = song_dir / "vocals.wav"
+    voc_file.write_bytes(audio_file.read_bytes())
+    (song_dir / "vocals.wav.json").write_text(
+        json.dumps({"audio": "song.wav", "size": audio_file.stat().st_size, "separator": "htdemucs_vocals.onnx"}),
+        encoding="utf-8",
+    )
+    txt = song_dir / "notes.txt"
+    txt.write_text("#TITLE:OldVoc\n#ARTIST:T\n#MP3:song.wav\n#BPM:120\n#GAP:0\n: 0 4 0 Hi\nE\n", encoding="utf-8")
+    monkeypatch.setattr("ultrastar_pitch.editor.models.default_vocal_path", lambda: "/fake/scformer_small.onnx")
+    loaded = load_ultrastar_file(str(txt))
+    assert loaded.analysis.audio_vocals_path is None
+
+    # 6. H7: PianoRollWidget.set_project must not invoke synchronous ffmpeg decode
+    called_sync = []
+    monkeypatch.setattr(
+        "ultrastar_pitch.editor.spectrum.SpectrumCache.ensure_real_waveforms",
+        lambda self: called_sync.append(True),
+    )
+    win2 = SongEditorWindow(loaded)
+    try:
+        assert called_sync == []
+    finally:
+        win2.close()

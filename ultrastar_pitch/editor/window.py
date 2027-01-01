@@ -744,8 +744,9 @@ class SongEditorWindow(QMainWindow):
         self.act_usdx_preview.setEnabled(has_notes)
         if not has_notes and self.is_usdx_preview_active:
             self.set_usdx_preview_mode(False)
-        self.usdx_preview.set_project(self.project)
-        self.usdx_preview.set_playhead_ms(self.roll.playhead_ms)
+        if self.is_usdx_preview_active:
+            self.usdx_preview.set_project(self.project)
+            self.usdx_preview.set_playhead_ms(self.roll.playhead_ms)
         self.roll.update()
         self.roll_container.minimap.update()
 
@@ -837,7 +838,8 @@ class SongEditorWindow(QMainWindow):
     def _update_clock(self, ms: float) -> None:
         beat = self.project.ms_to_beat(ms)
         self.transport.set_clock(ms, self.project.total_ms, beat)
-        self.usdx_preview.set_playhead_ms(ms)
+        if self.is_usdx_preview_active:
+            self.usdx_preview.set_playhead_ms(ms)
         if not self._playing:
             self._last_play_line = None
             self.inspector.set_playhead_note(None)
@@ -1869,7 +1871,8 @@ class SongEditorWindow(QMainWindow):
         voc_path = self.project.analysis.audio_vocals_path
         has_paths = bool(mix_path or voc_path or (fallback_vocals_16k is not None))
         if not has_paths:
-            self.audio.mixer.set_tracks(None, None)
+            # Always bump load generation so in-flight decodes from a previous song are dropped (H5)
+            self.audio.invalidate_loads()
             return
         def _safe_audio_cb(g, m44, v44, m16, v16) -> None:
             try:

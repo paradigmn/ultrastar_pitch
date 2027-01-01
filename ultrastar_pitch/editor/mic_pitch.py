@@ -12,6 +12,7 @@ from __future__ import annotations
 import logging
 import math
 import threading
+import time
 from collections import deque
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Deque, Dict, List, Optional, Sequence, Set, Tuple
@@ -79,14 +80,14 @@ def yin_detect_pitch(
     """
     x = np.asarray(frame, dtype=np.float32)
     n = x.size
-    if n < 64:
+    if n < 64 or not np.all(np.isfinite(x)):
         return None, 0.0, 0.0
 
+    # Subtract DC offset BEFORE measuring RMS so hardware DC bias never falsely triggers voice/rap hits
+    x = x - float(np.mean(x, dtype=np.float64))
     rms = float(np.sqrt(np.mean(x * x, dtype=np.float64)))
     if not math.isfinite(rms) or rms < rms_gate:
         return None, 0.0 if not math.isfinite(rms) else rms, 0.0
-
-    x = x - float(np.mean(x, dtype=np.float64))
     w = n // 2
     tau_min = max(2, int(sr / max(1.0, fmax)))
     tau_max = min(w - 2, int(sr / max(1.0, fmin)))
@@ -204,6 +205,7 @@ class MicrophonePitchEngine:
         self._latest_pitch: Optional[float] = None
         self._latest_voiced: bool = False
         self._latest_confidence: float = 0.0
+        self._last_sample_ts: float = 0.0
 
     @property
     def rms_gate(self) -> float:
@@ -217,7 +219,11 @@ class MicrophonePitchEngine:
     @property
     def is_running(self) -> bool:
         with self._lock:
-            return self._running
+            if not self._running:
+                return False
+            if self._device is not None and not bool(getattr(self._device, "running", True)):
+                return False
+            return True
 
     @property
     def error_message(self) -> Optional[str]:
@@ -229,9 +235,33 @@ class MicrophonePitchEngine:
         with self._lock:
             return self._device_name
 
-    def snapshot(self) -> Tuple[Optional[float], bool, float, float, float]:
-        """Return ``(usdx_pitch, voiced, rms, vu_level, confidence)`` atomically."""
+    def _on_device_stopped(self) -> None:
         with self._lock:
+            self._running = False
+            self._latest_rms = 0.0
+            self._latest_level = 0.0
+            self._latest_pitch = None
+            self._latest_voiced = False
+            self._latest_confidence = 0.0
+
+    def snapshot(self, *, max_age_s: float = 0.20) -> Tuple[Optional[float], bool, float, float, float]:
+        """Return ``(usdx_pitch, voiced, rms, vu_level, confidence)`` atomically.
+
+        When a live capture device disconnects or stops delivering samples for > ``max_age_s``
+        (default 200 ms), stale pitch/voiced readings are automatically expired (H6).
+        """
+        with self._lock:
+            if self._device is not None:
+                dev_alive = bool(getattr(self._device, "running", True))
+                stale = self._last_sample_ts > 0.0 and (time.monotonic() - self._last_sample_ts) > max_age_s
+                if not dev_alive or stale:
+                    if not dev_alive:
+                        self._running = False
+                    self._latest_rms = 0.0
+                    self._latest_level = 0.0
+                    self._latest_pitch = None
+                    self._latest_voiced = False
+                    self._latest_confidence = 0.0
             return (
                 self._latest_pitch,
                 self._latest_voiced,
@@ -253,6 +283,7 @@ class MicrophonePitchEngine:
                 buffersize_msec=MIC_BUFFER_MS,
                 device_id=device_id,
             )
+            dev.stop_callback = self._on_device_stopped
 
             def _capture_gen():
                 while True:
@@ -269,6 +300,7 @@ class MicrophonePitchEngine:
                 self._running = True
                 self._error = None
                 self._device_name = device_name
+                self._last_sample_ts = time.monotonic()
             return True
         except Exception as err:
             logger.warning("Failed to start microphone capture (%s): %s", device_name, err)
@@ -279,20 +311,16 @@ class MicrophonePitchEngine:
             return False
 
     def stop(self) -> None:
-        dev = None
         with self._lock:
             dev = self._device
             self._device = None
             self._running = False
-            self._latest_rms = 0.0
-            self._latest_level = 0.0
-            self._latest_pitch = None
-            self._latest_voiced = False
-            self._latest_confidence = 0.0
-        self._ring.fill(0.0)
-        self._hop_accum = 0
-        self._pitch_hist.clear()
+        # Stop & close hardware device BEFORE clearing state so late callbacks cannot repopulate it
         if dev is not None:
+            try:
+                dev.stop_callback = None
+            except Exception:
+                pass
             try:
                 dev.stop()
             except Exception:
@@ -301,6 +329,16 @@ class MicrophonePitchEngine:
                 dev.close()
             except Exception:
                 pass
+        with self._lock:
+            self._latest_rms = 0.0
+            self._latest_level = 0.0
+            self._latest_pitch = None
+            self._latest_voiced = False
+            self._latest_confidence = 0.0
+            self._last_sample_ts = 0.0
+            self._ring.fill(0.0)
+            self._hop_accum = 0
+            self._pitch_hist.clear()
 
     def process_samples(self, samples: np.ndarray) -> None:
         """Feed mono float32 samples into the rolling ring buffer and update YIN pitch state."""
@@ -342,6 +380,7 @@ class MicrophonePitchEngine:
             self._latest_voiced = voiced
             self._latest_pitch = smoothed_pitch
             self._latest_confidence = conf
+            self._last_sample_ts = time.monotonic()
 
 
 # --------------------------------------------------------------------------- #

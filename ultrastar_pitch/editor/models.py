@@ -19,6 +19,7 @@ from .. import note_hygiene
 from ..detection_pipeline import collect_warnings
 from ..line_confidence import RISK_LIMIT
 from ..project_parser import ProjectParser, ProjectParserError, set_output_mode
+from ..vocal_separator import default_model_path as default_vocal_path
 
 
 NOTE_NAMES = ("C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B")
@@ -717,7 +718,9 @@ def load_ultrastar_file(path: str) -> SongProject:
         except ProjectParserError:
             audio_vocals_path = None
     if audio_vocals_path is None:
-        audio_vocals_path = parser.find_vocals_file()
+        vocal_model = default_vocal_path()
+        exp_sep = os.path.basename(vocal_model) if vocal_model else None
+        audio_vocals_path = parser.find_vocals_file(expected_separator=exp_sep)
     if audio_vocals_path is None:
         # Fallback for manual vocals.ogg / vocals.mp3 next to notes.txt
         folder_files = parser._folder_files()
