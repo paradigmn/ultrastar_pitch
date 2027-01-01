@@ -18,17 +18,20 @@ Install [uv](https://docs.astral.sh/uv/) first. It also downloads Python if it i
 
 Install the newest build of [ffmpeg](https://ffmpeg.org/download.html) ([instructions in German](https://de.wikihow.com/FFmpeg-unter-Windows-installieren))  
 Open CMD/PowerShell and type:  
-`uv tool install ultrastar-pitch`
+* with the Qt Song Editor: `uv tool install "ultrastar-pitch[gui]"` (or `pip install "ultrastar-pitch[gui]"`)  
+* command line / Python API only (without Qt or miniaudio): `uv tool install ultrastar-pitch`
+
+Start the Song Editor with `ultrastar-pitch-gui` or `ultrastar-pitch -g`.
 
 ### Linux (Debian, Ubuntu)
 
 Open a terminal and type:  
 `sudo apt-get install ffmpeg`  
-`uv tool install ultrastar-pitch`
+* with the Qt Song Editor: `uv tool install "ultrastar-pitch[gui]"`  
+* command line / Python API only: `uv tool install ultrastar-pitch`
 
-The command-line mode does not require Tkinter. For the optional graphical interface,
-install Tkinter on Ubuntu with:  
-`sudo apt install python3-tk`
+The Song Editor uses Qt 6 (`PySide6-Essentials`) and `miniaudio` (no Tkinter required). On minimal Linux desktops where Qt X11 reports a missing cursor or OpenGL library, install:  
+`sudo apt-get install libxcb-cursor0 libegl1`
 
 ## Graphics card
 

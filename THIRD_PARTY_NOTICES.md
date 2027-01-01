@@ -185,3 +185,34 @@ Neither the Python package nor the binaries contain this plugin. The test of the
 it from pypi.org into the user data folder (checked by SHA-256), together with its license files `LICENSE` and
 `ThirdPartyNotices.txt`. License: MIT, Copyright (c) Microsoft Corporation. The package for Windows also contains files of
 Microsoft's DirectX Shader Compiler and of the DirectX 12 Agility SDK.
+
+## Qt and PySide6 (optional `gui` extra and binaries)
+
+Source: https://code.qt.io/cgit/pyside/pyside-setup.git, https://code.qt.io/, https://pypi.org/project/PySide6-Essentials/
+
+The graphical Song Editor (`ultrastar_pitch/editor/`) uses `PySide6-Essentials` (Qt for Python, `shiboken6`, and the
+Qt 6 C++ shared libraries `QtCore`, `QtGui`, `QtWidgets`, `QtSvg`, and platform plugins). The core Python package
+(`ultrastar-pitch`) does not depend on Qt; installing the optional extra (`pip install "ultrastar-pitch[gui]"`) installs
+unmodified `PySide6-Essentials` wheels from PyPI, and the standalone binaries (`ultrastar_pitch.exe`,
+`ultrastar_pitch-x86_64.AppImage`) bundle those unmodified dynamic libraries.
+
+- License: GNU Lesser General Public License v3 (GNU LGPL v3, https://www.gnu.org/licenses/lgpl-3.0.html), Copyright (c)
+  The Qt Company Ltd. and contributors. Some Qt plugins/components are also available under BSD/MIT licenses as documented
+  in the Qt source repository.
+- Dynamic linking & relinking (LGPL v3): `ultrastar_pitch` uses Qt strictly through its public Python/dynamic library
+  interfaces without modifying Qt. Users who wish to replace the Qt libraries with a modified compatible version can run
+  `ultrastar_pitch` from the Python package (`pip install "ultrastar-pitch[gui]"`) against their own `PySide6-Essentials`
+  installation, or extract and replace the dynamic `.so` libraries inside the Linux AppImage (`--appimage-extract`).
+
+## miniaudio and pyminiaudio (optional `gui` extra and binaries)
+
+Source: https://github.com/irmen/pyminiaudio, https://github.com/mackron/miniaudio
+
+Real-time stereo audio playback, MIDI/metronome synthesis output, and live microphone pitch capture in the Song Editor
+use the Python package `miniaudio` (`pyminiaudio`), which wraps the C library `miniaudio`. The core CLI package does not
+depend on `miniaudio`.
+
+- `pyminiaudio`: MIT License, Copyright (c) Irmen de Jong. The permission notice and disclaimer match the MIT License
+  printed under `ultrastar-scripts` above.
+- `miniaudio` (C library): dual-licensed under Public Domain (Unlicense) or MIT-0 (MIT No Attribution), Copyright (c)
+  David Reid.

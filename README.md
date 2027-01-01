@@ -3,14 +3,15 @@ This python application helps to make songs for UltraStar Deluxe:
 
 * it finds the **pitches** of an existing note file, for one song or for a whole folder
 * it writes a **complete new note file** (timing, syllables and pitches) from an audio file and its lyrics
-* it **checks** note files and fixes overlapping notes, line breaks and spaces
+* it includes an interactive **Qt Song Editor** (piano-roll, waveform & log-frequency spectrogram, audio/MIDI/metronome playback, editable lyrics, and a **USDX Preview & Live Test-Sing** mode with microphone scoring)
+* it **checks** note files and fixes overlapping notes, line breaks, spaces, and missing headers/media
 
-It has a window and a command line and runs on Windows and Linux.
+It has a graphical Song Editor and a lean command line (usable without Qt) and runs on Windows and Linux.
 
-> **AI assistance from version 2.0.0 on:** the 2.x versions are developed with the help of an AI system
-> (Anthropic's Claude, used through Claude Code). The new pitch model, the pipeline, the evaluation scripts and
-> parts of the documentation were designed, implemented and measured with its help; the maintainer set the goals
-> and decided which changes went into the software. If you run into problems with 2.x, version 1.0.1, the last
+> **AI assistance from version 2.0.0 on:** versions 2.x and 3.x are developed with the help of AI systems
+> (Anthropic's Claude and Google's Gemini). The pitch models, pipelines, evaluation scripts, the v3.0 Qt Song Editor,
+> and parts of the documentation were designed, implemented and measured with their help; the maintainer set the goals
+> and decided which changes went into the software. If you run into problems with newer versions, version 1.0.1, the last
 > version without AI assistance, is still available: `uv tool install --python 3.8 "ultrastar-pitch==1.0.1"`
 > (or `pip install ultrastar-pitch==1.0.1` with Python 3.7 or 3.8), and the windows binary of version 1.0.0 is on
 > the [releases page](https://github.com/paradigmn/ultrastar_pitch/releases/tag/v1.0.0). Please report problems
@@ -22,8 +23,8 @@ It has a window and a command line and runs on Windows and Linux.
 `chmod +x ultrastar_pitch-x86_64.AppImage`.
 
 **Python package:** install [uv](https://docs.astral.sh/uv/) and ffmpeg, then:  
-`uv tool install ultrastar-pitch`  
-`ultrastar-pitch -g` opens the window.
+* with the graphical Song Editor: `uv tool install "ultrastar-pitch[gui]"` (start with `ultrastar-pitch-gui` or `ultrastar-pitch -g`)  
+* command line / Python API only (no Qt or audio dependencies): `uv tool install ultrastar-pitch`
 
 More details and help with problems: [installation](https://github.com/paradigmn/ultrastar_pitch/blob/master/docs/installation.md)
 
@@ -34,15 +35,17 @@ A graphics card can be much faster than the CPU, above all for the automatic tim
 can use NVIDIA cards with CUDA instead: [instructions](https://github.com/paradigmn/ultrastar_pitch/blob/master/docs/installation.md#nvidia-graphics-card).
 
 ## usage
-| what you want | window | command line |
+| what you want | Song Editor (GUI) | command line |
 |---|---|---|
-| pitches for one song | "Load", then "Run" | `ultrastar-pitch name.txt` |
-| pitches for all songs of a folder | "Load folder", then "Run" | `ultrastar-pitch songs/` |
-| replace the old files by the new ones (the old ones stay as a backup) | "Accept new files..." | `ultrastar-pitch --accept-new songs/` |
-| a new note file from audio and lyrics | "Create from lyrics..." | `ultrastar-pitch "Artist - Title.mp3" --lyrics lyrics.txt --language en` |
-| only check note files | "Check" (one file) | `ultrastar-pitch --check-only songs/` |
-| download the optional models | "Download models" | `ultrastar-pitch --download-models` |
-| see whether the graphics card is faster than the CPU | "Test graphics card..." | `ultrastar-pitch --graphics-card` |
+| edit notes, lyrics, timing & play back | `File → Open…` (or drag & drop) | `ultrastar-pitch -g name.txt` / `ultrastar-pitch-gui` |
+| test-sing like UltraStar Deluxe (with optional mic scoring) | `USDX Preview` (`F5`) | — |
+| pitches for one song | `AI Timing + Pitch` → **Detect Pitches** | `ultrastar-pitch name.txt` |
+| pitches for all songs of a folder | `AI` tab → **Batch Process Folder…** | `ultrastar-pitch songs/` |
+| replace the old files by the new ones (backups stay) | `AI` tab → **Accept New Files…** | `ultrastar-pitch --accept-new songs/` |
+| a new note file from audio and lyrics | `File → Create from Audio File…` | `ultrastar-pitch "Artist - Title.mp3" --lyrics lyrics.txt --language en` |
+| check & auto-fix note files (DRC) | `DRC` tab → **Fix all fixable issues** | `ultrastar-pitch --check-only songs/` |
+| download the optional models | `AI` tab → **Manage Models…** | `ultrastar-pitch --download-models` |
+| see whether the graphics card is faster than the CPU | `AI` tab → **Graphics Card (GPU)…** | `ultrastar-pitch --graphics-card` |
 
 The pitch detection does not change the old note file. The new one, `notes_new.txt` or in a folder `<name>_new.txt`, is
 written next to it and has "(new)" behind the title, so you can tell the two apart in the game.
