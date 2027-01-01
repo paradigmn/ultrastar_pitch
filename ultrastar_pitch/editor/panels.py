@@ -10,6 +10,7 @@ Modular dockable panels for the ultrastar_pitch Qt Song Editor mockup:
 
 from __future__ import annotations
 
+import math
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 from PySide6.QtCore import QPointF, QSize, Qt, QTimer, Signal
@@ -500,6 +501,14 @@ class LyricsStripPanel(QFrame):
 # Right Sidebar: Inspector (Note & Line | Hygiene | Song & Pipeline)
 # --------------------------------------------------------------------------- #
 
+class _CleanDoubleSpinBox(QDoubleSpinBox):
+    """QDoubleSpinBox that displays high-precision floats cleanly without trailing zeros."""
+
+    def textFromValue(self, value: float) -> str:  # noqa: N802
+        s = f"{value:.{self.decimals()}f}".rstrip("0").rstrip(".")
+        return "0" if s in ("", "-0") else s
+
+
 class InspectorPanel(QTabWidget):
     """Right-hand tabbed inspector mirroring Yass Lyrics & ultrastar_pitch's analysis/hygiene capabilities."""
 
@@ -515,6 +524,8 @@ class InspectorPanel(QTabWidget):
     autofix_requested = Signal()
     header_changed = Signal(str, str)                       # key, value
     browse_media_requested = Signal(str)                    # header key: '#COVER' | '#BACKGROUND' | '#VIDEO'
+    bpm_changed = Signal(float)
+    gap_changed = Signal(float)
     bpm_gap_changed = Signal(float, float)
     detect_pitches_requested = Signal()
     create_from_lyrics_requested = Signal()
@@ -953,17 +964,25 @@ class InspectorPanel(QTabWidget):
         hform.addRow("Vocals:", ed_voc)
         self._header_edits["#VOCALS"] = ed_voc
 
-        self.sp_bpm = QDoubleSpinBox()
-        self.sp_bpm.setRange(20.0, 600.0)
-        self.sp_bpm.setDecimals(2)
-        self.sp_bpm.editingFinished.connect(self._on_bpm_gap_edited)
+        self.sp_bpm = _CleanDoubleSpinBox()
+        self.sp_bpm.setRange(1.0, 10000.0)
+        self.sp_bpm.setDecimals(6)
+        self.sp_bpm.setSingleStep(1.0)
+        self._bpm_displayed: float = 120.0
+        self._bpm_dirty: bool = False
+        self.sp_bpm.valueChanged.connect(self._on_bpm_value_changed)
+        self.sp_bpm.editingFinished.connect(self._on_bpm_edited)
         hform.addRow("#BPM:", self.sp_bpm)
 
-        self.sp_gap = QDoubleSpinBox()
-        self.sp_gap.setRange(0.0, 600000.0)
-        self.sp_gap.setDecimals(0)
+        self.sp_gap = _CleanDoubleSpinBox()
+        self.sp_gap.setRange(-600000.0, 3600000.0)
+        self.sp_gap.setDecimals(3)
+        self.sp_gap.setSingleStep(10.0)
         self.sp_gap.setSuffix(" ms")
-        self.sp_gap.editingFinished.connect(self._on_bpm_gap_edited)
+        self._gap_displayed: float = 0.0
+        self._gap_dirty: bool = False
+        self.sp_gap.valueChanged.connect(self._on_gap_value_changed)
+        self.sp_gap.editingFinished.connect(self._on_gap_edited)
         hform.addRow("#GAP:", self.sp_gap)
         v.addWidget(hdr_grp)
 
@@ -1393,7 +1412,11 @@ class InspectorPanel(QTabWidget):
         self._ed_audio.setText(project.headers.get(self._audio_header_key, ""))
         self._ed_audio.setCursorPosition(0)
         self.sp_bpm.setValue(project.bpm)
+        self._bpm_displayed = self.sp_bpm.value()
+        self._bpm_dirty = False
         self.sp_gap.setValue(project.gap_ms)
+        self._gap_displayed = self.sp_gap.value()
+        self._gap_dirty = False
 
         has_song = not project.is_empty
         for key in ("#COVER", "#BACKGROUND", "#VIDEO"):
@@ -1491,7 +1514,37 @@ class InspectorPanel(QTabWidget):
     def _on_header_edited(self, key: str, value: str) -> None:
         if self._updating:
             return
+        if self._project is not None and value.strip() == self._project.headers.get(key, "").strip():
+            return
         self.header_changed.emit(key, value)
+
+    def _on_bpm_value_changed(self, _val: float) -> None:
+        if not self._updating:
+            self._bpm_dirty = True
+
+    def _on_gap_value_changed(self, _val: float) -> None:
+        if not self._updating:
+            self._gap_dirty = True
+
+    def _on_bpm_edited(self) -> None:
+        if self._updating or not self._bpm_dirty:
+            return
+        val = self.sp_bpm.value()
+        self._bpm_dirty = False
+        if math.isclose(val, self._bpm_displayed, rel_tol=0.0, abs_tol=1e-9):
+            return
+        self._bpm_displayed = val
+        self.bpm_changed.emit(val)
+
+    def _on_gap_edited(self) -> None:
+        if self._updating or not self._gap_dirty:
+            return
+        val = self.sp_gap.value()
+        self._gap_dirty = False
+        if math.isclose(val, self._gap_displayed, rel_tol=0.0, abs_tol=1e-9):
+            return
+        self._gap_displayed = val
+        self.gap_changed.emit(val)
 
     def _on_bpm_gap_edited(self) -> None:
         if self._updating:

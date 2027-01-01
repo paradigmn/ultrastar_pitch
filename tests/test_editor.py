@@ -2561,3 +2561,103 @@ def test_usdx_live_sing_widget_pipeline_latency_and_prefs(qapp):
     finally:
         win.project.modified = False
         win.close()
+
+
+def test_b1_h2_h3_header_bpm_gap_version_and_undo_fidelity(qapp, monkeypatch):
+    """Tabbing through BPM/GAP/headers never mutates timing; #VERSION scales BPM; headers undo cleanly."""
+    from PySide6.QtWidgets import QMessageBox
+
+    from ultrastar_pitch.editor.models import Note, SongLine, SongProject
+    from ultrastar_pitch.editor.window import SongEditorWindow
+
+    proj = SongProject(
+        headers={
+            "#VERSION": "1.1.0",
+            "#TITLE": "Precision",
+            "#ARTIST": "Tester",
+            "#BPM": "812.5",
+            "#GAP": "-350",
+        },
+        header_order=["#VERSION", "#TITLE", "#ARTIST", "#BPM", "#GAP"],
+        bpm=812.5,
+        gap_ms=-350.0,
+        version=(1, 1, 0),
+        notes=[Note(id=1, kind=":", start=16, duration=4, pitch=0, text="Go", line_index=0)],
+        lines=[SongLine(index=0)],
+    )
+    orig_txt = proj.export_ultrastar_text()
+    win = SongEditorWindow(proj)
+    try:
+        # B1: Firing editingFinished without real edits (Tab-through) must NOT clamp, round, or dirty
+        win.inspector.sp_bpm.editingFinished.emit()
+        win.inspector.sp_gap.editingFinished.emit()
+        for ed in win.inspector._header_edits.values():
+            ed.editingFinished.emit()
+        assert win.project.bpm == 812.5
+        assert win.project.gap_ms == -350.0
+        assert win.project.headers["#BPM"] == "812.5"
+        assert win.project.headers["#GAP"] == "-350"
+        assert not win.project.modified
+        assert not win.undo_stack.canUndo()
+
+        # High-precision decimal BPM/GAP preserved cleanly (271.8281255 & 12345.67)
+        proj2 = SongProject(
+            headers={"#VERSION": "1.1.0", "#TITLE": "Dec", "#ARTIST": "T", "#BPM": "271.8281255", "#GAP": "12345.67"},
+            header_order=["#VERSION", "#TITLE", "#ARTIST", "#BPM", "#GAP"],
+            bpm=271.8281255,
+            gap_ms=12345.67,
+            version=(1, 1, 0),
+            notes=[Note(id=1, kind=":", start=16, duration=4, pitch=0, text="Hi", line_index=0)],
+            lines=[SongLine(index=0)],
+        )
+        win2 = SongEditorWindow(proj2)
+        try:
+            win2.inspector.sp_bpm.editingFinished.emit()
+            win2.inspector.sp_gap.editingFinished.emit()
+            assert win2.project.bpm == 271.8281255
+            assert win2.project.gap_ms == 12345.67
+            assert not win2.project.modified
+
+            # H3: Editing BPM alone leaves GAP untouched and is fully undoable back to clean state
+            win2.inspector.sp_bpm.setValue(300.0)
+            win2.inspector.sp_bpm.editingFinished.emit()
+            assert win2.project.bpm == 300.0
+            assert win2.project.headers["#GAP"] == "12345.67"
+            assert win2.project.modified
+            win2.undo_stack.undo()
+            assert win2.project.bpm == 271.8281255
+            assert win2.project.headers["#BPM"] == "271.8281255"
+            assert not win2.project.modified
+        finally:
+            win2.project.modified = False
+            win2.close()
+
+        # H2: Changing #VERSION from 1.1.0 -> 2.0.0 scales BPM x4 to preserve millisecond timing
+        win.inspector.sp_bpm.setValue(300.0)
+        win.inspector.sp_bpm.editingFinished.emit()
+        beat16_ms_v1 = win.project.beat_to_ms(16)
+        win._on_header_changed("#VERSION", "2.0.0")
+        assert win.project.version == (2, 0, 0)
+        assert win.project.bpm == 1200.0
+        assert abs(win.project.beat_to_ms(16) - beat16_ms_v1) < 1e-6
+
+        # Invalid #VERSION like "2.0" is rejected cleanly without silently downgrading to legacy
+        warned = []
+        monkeypatch.setattr(QMessageBox, "warning", lambda *_a, **_kw: warned.append(True))
+        win._on_header_changed("#VERSION", "2.0")
+        assert warned == [True]
+        assert win.project.version == (2, 0, 0)
+
+        # Undo #VERSION and #BPM restores byte-identical original text & clean flag
+        win.undo_stack.undo()  # undo #VERSION 2.0.0
+        assert win.project.version == (1, 1, 0) and win.project.bpm == 300.0
+        win.undo_stack.undo()  # undo BPM 300.0
+        assert win.project.export_ultrastar_text() == orig_txt
+        assert not win.project.modified
+
+        # Anchor pin is session-only and must not mark project modified
+        win._set_anchor_at_playhead()
+        assert not win.project.modified
+    finally:
+        win.project.modified = False
+        win.close()

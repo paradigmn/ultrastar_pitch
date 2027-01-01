@@ -82,7 +82,13 @@ from .models import (
     save_ultrastar_file,
 )
 from .panels import InspectorPanel, LyricsStripPanel, TransportBar
-from .piano_roll import ModifyNoteCommand, PianoRollContainer, SnapshotProjectCommand
+from .piano_roll import (
+    HeaderChangeCommand,
+    ModifyNoteCommand,
+    PianoRollContainer,
+    SnapshotProjectCommand,
+    capture_header_state,
+)
 from .theme import apply_dark_theme
 from .usdx_preview import UsdxPreviewWidget
 from .workers import (
@@ -123,7 +129,7 @@ class SongEditorWindow(QMainWindow):
         self.detection_pipeline = detection_pipeline
         self.project: SongProject = project if project is not None else create_empty_project()
         self.undo_stack = QUndoStack(self)
-        self._header_dirty = False
+        self._unsaved_new_project = False
         self._issues = check_hygiene(self.project)
         self._syncing_from_lyrics = False
 
@@ -638,6 +644,8 @@ class SongEditorWindow(QMainWindow):
         self.inspector.autofix_requested.connect(self._run_autofix)
         self.inspector.header_changed.connect(self._on_header_changed)
         self.inspector.browse_media_requested.connect(self._browse_header_media)
+        self.inspector.bpm_changed.connect(self._on_bpm_changed)
+        self.inspector.gap_changed.connect(self._on_gap_changed)
         self.inspector.bpm_gap_changed.connect(self._on_bpm_gap_changed)
         self.inspector.detect_pitches_requested.connect(self._run_pitch_detection)
         self.inspector.create_from_lyrics_requested.connect(self._open_lyrics_dialog)
@@ -1247,7 +1255,6 @@ class SongEditorWindow(QMainWindow):
         if not (0 <= li < len(self.project.lines)):
             return
         self.project.lines[li].anchor_ms = self.roll.playhead_ms
-        self.project.modified = True
         self._refresh_all(select_note_id=self.roll.selected_note_id)
         self.transport.hide_job(
             f"Anchor @{format_clock(self.roll.playhead_ms)} set for line {li + 1} – ready to retime"
@@ -1259,25 +1266,74 @@ class SongEditorWindow(QMainWindow):
             self._refresh_all(select_note_id=self.roll.selected_note_id)
 
     def _on_undo_clean_changed(self, clean: bool) -> None:
-        if clean and not self._header_dirty and self.project.modified:
+        if clean and not self._unsaved_new_project and self.project.modified:
             self.project.modified = False
-            mod = ""
-            self.setWindowTitle(f"{self.project.title_display}{mod} – ultrastar_pitch {__version__}")
-            self.song_title_lbl.setText(f"{self.project.title_display}{mod}")
+            self.setWindowTitle(f"{self.project.title_display} – ultrastar_pitch {__version__}")
+            self.song_title_lbl.setText(self.project.title_display)
+
+    @staticmethod
+    def _format_timing_value(value: float, max_decimals: int = 6) -> str:
+        s = f"{value:.{max_decimals}f}".rstrip("0").rstrip(".")
+        return "0" if s in ("", "-0") else s
+
+    def _push_header_command(self, old_state, new_state, description: str) -> None:
+        if old_state == new_state:
+            return
+        self.undo_stack.push(
+            HeaderChangeCommand(
+                self.project,
+                old_state,
+                new_state,
+                on_applied=lambda: self._refresh_all(select_note_id=self.roll.selected_note_id),
+                description=description,
+            )
+        )
 
     def _on_header_changed(self, key: str, value: str) -> None:
         clean = value.strip()
-        if clean:
-            if key not in self.project.headers and key not in self.project.header_order:
-                self.project.header_order.append(key)
-            self.project.headers[key] = clean
-        else:
-            self.project.headers.pop(key, None)
+        cur_val = self.project.headers.get(key, "").strip()
+        if clean == cur_val:
+            return
+
+        old_state = capture_header_state(self.project)
+        new_headers = dict(old_state[0])
+        new_order = list(old_state[1])
+        new_bpm = old_state[2]
+        new_gap = old_state[3]
+        new_version = old_state[4]
+
         if key == "#VERSION":
-            self.project.version = parse_version_tuple(clean)
-        self._header_dirty = True
-        self.project.modified = True
-        self._refresh_all(select_note_id=self.roll.selected_note_id)
+            parsed_ver = parse_version_tuple(clean) if clean else None
+            if clean and parsed_ver is None:
+                QMessageBox.warning(
+                    self,
+                    "Invalid #VERSION Format",
+                    f"'{clean}' is not a valid UltraStar version (expected MAJOR.MINOR.PATCH, e.g. 1.1.0 or 2.0.0, or empty for legacy).",
+                )
+                self._refresh_all(select_note_id=self.roll.selected_note_id)
+                return
+            old_major = self.project.version_major
+            new_major = parsed_ver[0] if parsed_ver is not None else 1
+            new_version = parsed_ver
+            if (old_major < 2) != (new_major < 2):
+                # Keep note millisecond timing intact when switching between v1 (4x BPM) and v2 (1x BPM)
+                new_bpm = new_bpm * 4.0 if new_major >= 2 else new_bpm / 4.0
+                new_headers["#BPM"] = self._format_timing_value(new_bpm, 6)
+                if "#BPM" not in new_order:
+                    new_order.append("#BPM")
+
+        if clean:
+            if key not in new_headers and key not in new_order:
+                new_order.append(key)
+            new_headers[key] = clean
+        else:
+            new_headers.pop(key, None)
+
+        self._push_header_command(
+            old_state,
+            (new_headers, new_order, new_bpm, new_gap, new_version),
+            f"Edit {key}",
+        )
 
     def _browse_header_media(self, key: str) -> None:
         """Pick an image/video file for #COVER, #BACKGROUND, or #VIDEO and store a relative UltraStar path."""
@@ -1349,6 +1405,8 @@ class SongEditorWindow(QMainWindow):
             copied = True
 
         self._on_header_changed(key, rel_name)
+        if copied:
+            self._refresh_all(select_note_id=self.roll.selected_note_id)
         verb = "Copied to song folder and set" if copied else "Set"
         self.transport.hide_job(f"{verb} {key} to '{rel_name}'")
         return True
@@ -1403,14 +1461,61 @@ class SongEditorWindow(QMainWindow):
         label = "All voices" if voice is None else self.project.voice_label(voice)
         self.transport.hide_job(f"Duet focus: {label}")
 
+    def _on_bpm_changed(self, bpm: float) -> None:
+        if math.isclose(bpm, self.project.bpm, rel_tol=0.0, abs_tol=1e-9):
+            return
+        old_state = capture_header_state(self.project)
+        new_headers = dict(old_state[0])
+        new_order = list(old_state[1])
+        if "#BPM" not in new_order:
+            new_order.append("#BPM")
+        new_headers["#BPM"] = self._format_timing_value(bpm, 6)
+        self._push_header_command(
+            old_state,
+            (new_headers, new_order, float(bpm), old_state[3], old_state[4]),
+            "Edit #BPM",
+        )
+
+    def _on_gap_changed(self, gap: float) -> None:
+        if math.isclose(gap, self.project.gap_ms, rel_tol=0.0, abs_tol=1e-9):
+            return
+        old_state = capture_header_state(self.project)
+        new_headers = dict(old_state[0])
+        new_order = list(old_state[1])
+        if "#GAP" not in new_order:
+            new_order.append("#GAP")
+        new_headers["#GAP"] = self._format_timing_value(gap, 3)
+        self._push_header_command(
+            old_state,
+            (new_headers, new_order, old_state[2], float(gap), old_state[4]),
+            "Edit #GAP",
+        )
+
     def _on_bpm_gap_changed(self, bpm: float, gap: float) -> None:
-        self.project.bpm = bpm
-        self.project.gap_ms = gap
-        self.project.headers["#BPM"] = f"{bpm:g}"
-        self.project.headers["#GAP"] = f"{gap:g}"
-        self._header_dirty = True
-        self.project.modified = True
-        self._refresh_all(select_note_id=self.roll.selected_note_id)
+        old_state = capture_header_state(self.project)
+        new_headers = dict(old_state[0])
+        new_order = list(old_state[1])
+        changed = False
+        new_bpm = old_state[2]
+        new_gap = old_state[3]
+        if not math.isclose(bpm, self.project.bpm, rel_tol=0.0, abs_tol=1e-9):
+            new_bpm = float(bpm)
+            new_headers["#BPM"] = self._format_timing_value(bpm, 6)
+            if "#BPM" not in new_order:
+                new_order.append("#BPM")
+            changed = True
+        if not math.isclose(gap, self.project.gap_ms, rel_tol=0.0, abs_tol=1e-9):
+            new_gap = float(gap)
+            new_headers["#GAP"] = self._format_timing_value(gap, 3)
+            if "#GAP" not in new_order:
+                new_order.append("#GAP")
+            changed = True
+        if changed:
+            self._push_header_command(
+                old_state,
+                (new_headers, new_order, new_bpm, new_gap, old_state[4]),
+                "Edit #BPM / #GAP",
+            )
 
     # ----------------------------------------------------------------------- #
     # USDX Preview Mode (Stage 1)
@@ -2385,10 +2490,19 @@ class SongEditorWindow(QMainWindow):
 
         old_notes = copy.deepcopy(self.project.notes)
         old_lines = copy.deepcopy(self.project.lines)
-        old_timing = (self.project.bpm, self.project.gap_ms)
+        old_header_state = capture_header_state(self.project)
         old_analysis = (list(self.project.analysis.rmvpe_pitch), list(self.project.analysis.onsets))
 
-        new_timing = (new_proj.bpm, new_proj.gap_ms)
+        new_headers = dict(old_header_state[0])
+        new_order = list(old_header_state[1])
+        new_headers["#BPM"] = new_proj.headers.get("#BPM", self._format_timing_value(new_proj.bpm, 6))
+        if "#BPM" not in new_order:
+            new_order.append("#BPM")
+        if "#GAP" in new_proj.headers or new_proj.gap_ms != 0.0 or "#GAP" in new_headers:
+            new_headers["#GAP"] = new_proj.headers.get("#GAP", self._format_timing_value(new_proj.gap_ms, 3))
+            if "#GAP" not in new_order:
+                new_order.append("#GAP")
+        new_header_state = (new_headers, new_order, float(new_proj.bpm), float(new_proj.gap_ms), old_header_state[4])
         new_analysis = (list(new_proj.analysis.rmvpe_pitch), list(new_proj.analysis.onsets))
 
         def _after_apply() -> None:
@@ -2407,8 +2521,8 @@ class SongEditorWindow(QMainWindow):
                 new_proj.lines,
                 on_applied=_after_apply,
                 description=f"Retime with anchor @{format_clock(anchor_ms)}",
-                old_timing=old_timing,
-                new_timing=new_timing,
+                old_header_state=old_header_state,
+                new_header_state=new_header_state,
                 old_analysis=old_analysis,
                 new_analysis=new_analysis,
             )
@@ -2443,7 +2557,7 @@ class SongEditorWindow(QMainWindow):
 
         self._stop_playback()
         self.undo_stack.clear()
-        self._header_dirty = True
+        self._unsaved_new_project = True
         self.project = proj
         self.roll.set_project(proj)
 
@@ -2581,7 +2695,7 @@ class SongEditorWindow(QMainWindow):
             return False
         self._stop_playback()
         self.undo_stack.clear()
-        self._header_dirty = False
+        self._unsaved_new_project = False
         self.project = proj
         self.roll.set_project(proj)
         self._refresh_all(select_note_id=proj.notes[0].id if proj.notes else None, ensure_visible=True)
@@ -2647,7 +2761,7 @@ class SongEditorWindow(QMainWindow):
             return
         self._stop_playback()
         self.undo_stack.clear()
-        self._header_dirty = False
+        self._unsaved_new_project = False
         self.project = create_demo_song()
         self.roll.set_project(self.project)
         target_id = next((n.id for n in self.project.notes if n.text.strip() == "time"), None)
@@ -2671,7 +2785,7 @@ class SongEditorWindow(QMainWindow):
             self.undo_stack.clear()
         else:
             self.undo_stack.setClean()
-        self._header_dirty = False
+        self._unsaved_new_project = False
         self._refresh_all(select_note_id=self.roll.selected_note_id)
         self._record_recent_file(self.project.file_path or path)
         fix_note = f" ({fixed_count} DRC fix(es) applied)" if fixed_count else ""

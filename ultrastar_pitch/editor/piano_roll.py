@@ -83,6 +83,68 @@ class ModifyNoteCommand(QUndoCommand):
         self._apply(self._old)
 
 
+HeaderState = Tuple[
+    Dict[str, str],
+    List[str],
+    float,
+    float,
+    Optional[Tuple[int, int, int]],
+]
+
+
+def capture_header_state(project: SongProject) -> HeaderState:
+    """Capture an exact lossless snapshot of headers, header order, BPM, GAP, and version."""
+    return (
+        dict(project.headers),
+        list(project.header_order),
+        float(project.bpm),
+        float(project.gap_ms),
+        project.version,
+    )
+
+
+def restore_header_state(project: SongProject, state: HeaderState) -> None:
+    """Restore an exact lossless snapshot of headers, header order, BPM, GAP, and version."""
+    headers, header_order, bpm, gap_ms, version = state
+    project.headers = dict(headers)
+    project.header_order = list(header_order)
+    project.bpm = float(bpm)
+    project.gap_ms = float(gap_ms)
+    project.version = version
+
+
+class HeaderChangeCommand(QUndoCommand):
+    """Undoable header / #BPM / #GAP / #VERSION mutation preserving exact header strings."""
+
+    def __init__(
+        self,
+        project: SongProject,
+        old_state: HeaderState,
+        new_state: HeaderState,
+        on_applied,
+        description: str,
+    ):
+        super().__init__(description)
+        self._project = project
+        self._old_state = (
+            dict(old_state[0]), list(old_state[1]), float(old_state[2]), float(old_state[3]), old_state[4]
+        )
+        self._new_state = (
+            dict(new_state[0]), list(new_state[1]), float(new_state[2]), float(new_state[3]), new_state[4]
+        )
+        self._on_applied = on_applied
+
+    def redo(self) -> None:
+        restore_header_state(self._project, self._new_state)
+        self._project.modified = True
+        self._on_applied()
+
+    def undo(self) -> None:
+        restore_header_state(self._project, self._old_state)
+        self._project.modified = True
+        self._on_applied()
+
+
 class SnapshotProjectCommand(QUndoCommand):
     """Undoable bulk edit (e.g., DRC Auto-Fix, Split/Join, Pitch Detection, Cached Retime)."""
 
@@ -101,6 +163,8 @@ class SnapshotProjectCommand(QUndoCommand):
         new_timing: Optional[Tuple[float, float]] = None,
         old_analysis: Optional[Tuple[List[Optional[float]], List[Tuple[float, float]]]] = None,
         new_analysis: Optional[Tuple[List[Optional[float]], List[Tuple[float, float]]]] = None,
+        old_header_state: Optional[HeaderState] = None,
+        new_header_state: Optional[HeaderState] = None,
     ):
         super().__init__(description)
         self._project = project
@@ -114,6 +178,28 @@ class SnapshotProjectCommand(QUndoCommand):
         self._new_timing = new_timing
         self._old_analysis = (list(old_analysis[0]), list(old_analysis[1])) if old_analysis is not None else None
         self._new_analysis = (list(new_analysis[0]), list(new_analysis[1])) if new_analysis is not None else None
+        self._old_header_state = (
+            (
+                dict(old_header_state[0]),
+                list(old_header_state[1]),
+                float(old_header_state[2]),
+                float(old_header_state[3]),
+                old_header_state[4],
+            )
+            if old_header_state is not None
+            else None
+        )
+        self._new_header_state = (
+            (
+                dict(new_header_state[0]),
+                list(new_header_state[1]),
+                float(new_header_state[2]),
+                float(new_header_state[3]),
+                new_header_state[4],
+            )
+            if new_header_state is not None
+            else None
+        )
         self._on_applied = on_applied
 
     def _apply_extra(self, extra: Optional[Tuple[bool, List[str], List[int]]]) -> None:
@@ -144,7 +230,10 @@ class SnapshotProjectCommand(QUndoCommand):
         self._project.notes = copy.deepcopy(self._new_notes)
         self._project.lines = copy.deepcopy(self._new_lines)
         self._apply_extra(self._new_extra)
-        self._apply_timing(self._new_timing)
+        if self._new_header_state is not None:
+            restore_header_state(self._project, self._new_header_state)
+        else:
+            self._apply_timing(self._new_timing)
         self._apply_analysis(self._new_analysis)
         self._project.modified = True
         self._on_applied()
@@ -153,7 +242,10 @@ class SnapshotProjectCommand(QUndoCommand):
         self._project.notes = copy.deepcopy(self._old_notes)
         self._project.lines = copy.deepcopy(self._old_lines)
         self._apply_extra(self._old_extra)
-        self._apply_timing(self._old_timing)
+        if self._old_header_state is not None:
+            restore_header_state(self._project, self._old_header_state)
+        else:
+            self._apply_timing(self._old_timing)
         self._apply_analysis(self._old_analysis)
         self._project.modified = True
         self._on_applied()
