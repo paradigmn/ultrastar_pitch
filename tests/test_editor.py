@@ -1096,7 +1096,14 @@ def test_timing_retime_and_analysis_cache_hydration(qapp, tmp_path, monkeypatch)
         # 2. Cached retime with @Anchor preserves BOTH timing & pitch Original Diff, updates GAP/anchor, and reverts via Ctrl+Z
         orig_start_ms_0 = win.project.beat_to_ms(win.project.notes[0].start)
         old_gap = win.project.gap_ms
+        retime_warned = []
+        monkeypatch.setattr(
+            QMessageBox,
+            "question",
+            lambda *_a, **_kw: (retime_warned.append(True) or QMessageBox.StandardButton.Yes),
+        )
         win._run_cached_retime(1, 2500.0)
+        assert retime_warned == [True]
         deadline = time.monotonic() + 10.0
         while win._is_pipeline_running() and time.monotonic() < deadline:
             qapp.processEvents()
@@ -2899,3 +2906,195 @@ def test_h5_h6_h7_h8_m9_audio_generation_disconnect_seek_vocals_and_dc(qapp, tmp
         assert called_sync == []
     finally:
         win2.close()
+
+
+def test_h4_m3_m4_m5_m6_m7_m8_lyrics_roundtrip_save_pitch_and_usdx_edges(qapp, tmp_path, monkeypatch):
+    """Verify H4 (lyrics internal spaces, line count lock, pending edit), M3-M8, zero-note save, and speed latency."""
+    from PySide6.QtCore import Qt
+    from PySide6.QtGui import QKeyEvent
+    from PySide6.QtWidgets import QApplication, QMessageBox
+
+    from ultrastar_pitch.editor.lyrics_panel import (
+        format_line_for_lyrics_edit,
+        map_edited_lyrics_to_note_updates,
+        parse_edited_lyrics_line,
+    )
+    from ultrastar_pitch.editor.mic_pitch import UsdxScoringSession
+    from ultrastar_pitch.editor.models import (
+        Note,
+        SongLine,
+        SongProject,
+        load_ultrastar_file,
+        save_ultrastar_file,
+    )
+    from ultrastar_pitch.editor.usdx_preview import compute_usdx_line_windows, resolve_usdx_line_at_beat
+    from ultrastar_pitch.editor.window import SongEditorWindow
+
+    # 1. H4: Internal spaces inside a syllable ('elle le ') survive lossless round-trip & line-count mismatch locks Apply
+    proj_h4 = SongProject(
+        headers={"#TITLE": "French", "#ARTIST": "T", "#BPM": "200", "#GAP": "0"},
+        bpm=200.0,
+        gap_ms=0.0,
+        notes=[
+            Note(id=1, kind=":", start=0, duration=4, pitch=0, text="elle le ", line_index=0),
+            Note(id=2, kind=":", start=4, duration=4, pitch=2, text="sait", line_index=0),
+            Note(id=3, kind=":", start=12, duration=4, pitch=4, text="fin", line_index=1),
+        ],
+        lines=[SongLine(index=0), SongLine(index=1, break_beat=10)],
+    )
+    fmt0 = format_line_for_lyrics_edit(proj_h4.notes_in_line(0))
+    assert "␣" in fmt0
+    assert parse_edited_lyrics_line(fmt0) == ["elle le", " sait"]
+    # Changing ONLY the last syllable on line 0 keeps 'elle le' on note 1 and updates only note 2 to 'voit'
+    upd_ok, warns_ok = map_edited_lyrics_to_note_updates(proj_h4, fmt0.replace("sait", "voit") + "\nfin")
+    assert warns_ok == []
+    assert upd_ok.get(1, proj_h4.notes[0].text).strip() == "elle le"
+    assert upd_ok[2].strip() == "voit"
+    # Deleting a newline blocks apply cleanly
+    upd_bad, warns_bad = map_edited_lyrics_to_note_updates(proj_h4, fmt0 + " fin")
+    assert upd_bad == {} and any("Line count changed" in w for w in warns_bad)
+
+    win = SongEditorWindow(proj_h4)
+    try:
+        lp = win.inspector.lyrics_panel
+        lp.enter_edit_mode()
+        lp.editor.setPlainText("merged single line")
+        assert not lp.btn_apply.isEnabled()
+        assert lp.apply_edit_mode() is False
+        assert lp.is_editing
+
+        # Structural note change while editing cancels Lyrics edit mode so stale Apply cannot corrupt notes
+        lp.editor.setPlainText("elle␣le voit\nfin")
+        win._delete_selected_notes()
+        assert not lp.is_editing
+
+        # Pending unsaved lyrics edit prompts on Save (Apply commits before writing)
+        lp.enter_edit_mode()
+        lp.editor.setPlainText("voit\nfin2")
+        assert lp.has_unsaved_edits()
+        monkeypatch.setattr(QMessageBox, "exec", lambda self: QMessageBox.StandardButton.Apply)
+        out_txt = tmp_path / "saved_lyrics.txt"
+        assert win._save_to_path(str(out_txt))
+        assert not lp.is_editing
+        assert win.project.note_by_id(3).text == "fin2"
+
+        # Zero-note save is refused cleanly
+        win.project.notes.clear()
+        warned_empty = []
+        monkeypatch.setattr(QMessageBox, "warning", lambda *_a, **_kw: warned_empty.append(True))
+        assert win._save_to_path(str(out_txt)) is False
+        assert warned_empty == [True]
+    finally:
+        win.project.modified = False
+        win.close()
+
+    # 2. M3: Failed save with apply_drc_fixes=True must NOT mutate in-memory project
+    bad_proj = SongProject(
+        headers={"#TITLE": "M3", "#ARTIST": "T", "#BPM": "200", "#GAP": "0"},
+        bpm=200.0,
+        gap_ms=0.0,
+        notes=[
+            Note(id=1, kind=":", start=0, duration=6, pitch=0, text="A", line_index=0),
+            Note(id=2, kind=":", start=4, duration=4, pitch=2, text=" B", line_index=0),  # overlaps note 1
+        ],
+        lines=[SongLine(index=0)],
+    )
+    orig_dur = bad_proj.notes[0].duration
+    try:
+        save_ultrastar_file(bad_proj, str(tmp_path / "no_such_dir" / "notes.txt"), apply_drc_fixes=True)
+        assert False, "Expected OSError"
+    except OSError:
+        pass
+    assert bad_proj.notes[0].duration == orig_dur
+
+    # 3. M4: Round-trip preserves empty/duplicate headers, body comments, P2-only marker, and break before P2
+    tricky = tmp_path / "tricky.txt"
+    tricky_text = (
+        "#TITLE:Tricky\n"
+        "#ARTIST:Author\n"
+        "#EDITION:\n"
+        "#COMMENT:First\n"
+        "#COMMENT:Second\n"
+        "#BPM:200\n"
+        "#GAP:0\n"
+        "P2\n"
+        "; custom body comment\n"
+        ": 0 4 0 One\n"
+        "- 8\n"
+        "P1\n"
+        ": 12 4 2 Two\n"
+        "E\n"
+    )
+    tricky.write_text(tricky_text, encoding="utf-8")
+    loaded_tricky = load_ultrastar_file(str(tricky))
+    exported = loaded_tricky.export_ultrastar_text()
+    assert "#EDITION:\n" in exported
+    assert "#COMMENT:First\n" in exported and "#COMMENT:Second\n" in exported
+    assert "; custom body comment\n" in exported
+    assert exported.index("- 8\n") < exported.index("P1\n")
+
+    p2_only = tmp_path / "p2_only.txt"
+    p2_only.write_text("#TITLE:P2\n#ARTIST:A\n#BPM:200\n#GAP:0\nP2\n: 0 4 0 SoloP2\nE\n", encoding="utf-8")
+    loaded_p2 = load_ultrastar_file(str(p2_only))
+    assert "P2\n" in loaded_p2.export_ultrastar_text()
+
+    # 4. M5: Pitch shift arrows and Inspector allow pitches outside -24..36
+    high_proj = SongProject(
+        headers={"#TITLE": "High", "#ARTIST": "A", "#BPM": "200", "#GAP": "0"},
+        bpm=200.0,
+        gap_ms=0.0,
+        notes=[Note(id=1, kind=":", start=0, duration=4, pitch=44, text="Hi", line_index=0)],
+        lines=[SongLine(index=0)],
+    )
+    hwin = SongEditorWindow(high_proj)
+    try:
+        hwin.roll.select_note(1)
+        up_ev = QKeyEvent(QKeyEvent.Type.KeyPress, Qt.Key.Key_Up, Qt.KeyboardModifier.NoModifier)
+        QApplication.sendEvent(hwin.roll, up_ev)
+        assert hwin.project.note_by_id(1).pitch == 45
+        assert hwin.inspector.sp_pitch.value() == 45
+    finally:
+        hwin.project.modified = False
+        hwin.close()
+
+    # 5. M6 & M7: Coarse UI ticks at fast BPM + zero-length/overlapping notes still reach 10,000 pts
+    fast_proj = SongProject(
+        bpm=400.0,
+        gap_ms=0.0,
+        notes=[
+            Note(id=1, kind=":", start=0, duration=0, pitch=0, text="Zero", line_index=0),  # 0-len ignored
+            Note(id=2, kind=":", start=0, duration=6, pitch=0, text="A", line_index=0),
+            Note(id=3, kind=":", start=4, duration=4, pitch=0, text="B", line_index=0),     # overlaps beats 4..5
+            Note(id=4, kind="*", start=12, duration=6, pitch=0, text="C", line_index=1),
+        ],
+        lines=[SongLine(index=0), SongLine(index=1, break_beat=10)],
+    )
+    sess = UsdxScoringSession(fast_proj, difficulty="medium")
+    # Simulate coarse 50 ms UI ticks (jumping 2+ beats per tick at BPM 400!)
+    for b in (0.2, 2.5, 5.1, 7.6):
+        sess.record_sample(b, 0.0, True, is_playing=True)
+    for b in (12.2, 14.8, 17.5):
+        sess.record_sample(b, 0.0, True, is_playing=True)
+    assert sess.snapshot().total_score == 10_000
+
+    # 6. M8: Malformed line breaks never make a non-empty line invisible
+    broken_proj = SongProject(
+        bpm=200.0,
+        gap_ms=0.0,
+        notes=[
+            Note(id=1, kind=":", start=0, duration=4, pitch=0, text="L1", line_index=0),
+            Note(id=2, kind=":", start=10, duration=4, pitch=2, text="L2", line_index=1),
+            Note(id=3, kind=":", start=20, duration=4, pitch=4, text="L3", line_index=2),
+        ],
+        lines=[
+            SongLine(index=0),
+            SongLine(index=1, break_beat=12),
+            SongLine(index=2, break_beat=8),  # broken: earlier than line 1's break!
+        ],
+    )
+    bwins = compute_usdx_line_windows(broken_proj)
+    assert len(bwins) == 3
+    for w in bwins:
+        assert w.hide_beat > w.show_beat
+    cur_l2, _, _ = resolve_usdx_line_at_beat(bwins, 13.0)
+    assert cur_l2 is bwins[1]

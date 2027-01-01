@@ -627,7 +627,7 @@ class InspectorPanel(QTabWidget):
 
         pitch_row = QHBoxLayout()
         self.sp_pitch = QSpinBox()
-        self.sp_pitch.setRange(-24, 48)
+        self.sp_pitch.setRange(-60, 84)
         self.sp_pitch.valueChanged.connect(self._commit_note_fields)
         self.lbl_pitch_name = QLabel("C4")
         self.lbl_pitch_name.setProperty("role", "badge-info")

@@ -143,14 +143,18 @@ def compute_usdx_line_windows(
 
     windows: List[UsdxLineWindow] = []
     for idx, (line_index, line_voice, _brk1, _brk2, notes) in enumerate(raw_entries):
+        eff_show = show_beats[idx]
+        if idx > 0 and windows:
+            # Ensure malformed out-of-order breaks never hide an entire line (M8)
+            eff_show = max(eff_show, windows[-1].hide_beat)
         if idx + 1 < len(raw_entries):
             next_brk1 = raw_entries[idx + 1][2]
             hide_beat = float(next_brk1) if next_brk1 is not None else show_beats[idx + 1]
-            # Guard against malformed breaks where hide precedes show
-            if hide_beat < show_beats[idx] and idx > 0:
-                hide_beat = max(last_ends[idx], show_beats[idx])
+            # Guarantee every non-empty line gets a positive visible window covering its notes (M8)
+            if hide_beat <= eff_show or hide_beat <= first_beats[idx]:
+                hide_beat = max(last_ends[idx], eff_show + 1.0)
         else:
-            hide_beat = last_ends[idx] + tail_pad_beats
+            hide_beat = max(last_ends[idx] + tail_pad_beats, eff_show + 1.0)
 
         pitched = [n.pitch for n in notes if n.kind not in ("R", "G")]
         ref_pitches = pitched if pitched else [n.pitch for n in notes]
@@ -170,7 +174,7 @@ def compute_usdx_line_windows(
                 line_index=line_index,
                 order_index=idx,
                 voice=line_voice,
-                show_beat=show_beats[idx],
+                show_beat=eff_show,
                 hide_beat=hide_beat,
                 first_beat=first_beats[idx],
                 last_end_beat=last_ends[idx],
@@ -373,6 +377,7 @@ class _UsdxStageCanvas(QWidget):
 
         self._project: Optional[SongProject] = None
         self._playhead_ms: float = 0.0
+        self._playback_speed: float = 1.0
         self._playing: bool = False
         self._flagged_lines: Set[int] = set()
 
@@ -1291,6 +1296,7 @@ class UsdxPreviewWidget(QWidget):
         super().__init__(parent)
         self._project: Optional[SongProject] = None
         self._playhead_ms: float = 0.0
+        self._playback_speed: float = 1.0
         self._playing: bool = False
         self._flagged_lines: Set[int] = set()
         self._cover_path: Optional[str] = None
@@ -1646,7 +1652,8 @@ class UsdxPreviewWidget(QWidget):
         raw_pitch, voiced, _rms, vu_level, _conf = self.mic_engine.snapshot()
         self.mic_meter.set_state(vu_level, rms_to_meter_level(self.mic_engine.rms_gate), True)
 
-        effective_ms = max(0.0, self._playhead_ms - float(self.latency_ms))
+        # Scale hardware wall-clock latency by playback speed to get exact song-time offset
+        effective_ms = max(0.0, self._playhead_ms - float(self.latency_ms) * self._playback_speed)
         effective_beat = self._project.ms_to_beat(effective_ms)
         snap = self.scorer.record_sample(
             effective_beat,
@@ -1697,6 +1704,9 @@ class UsdxPreviewWidget(QWidget):
     def set_playing(self, playing: bool) -> None:
         self._playing = playing
         self.canvas.set_playing(playing)
+
+    def set_playback_speed(self, rate: float) -> None:
+        self._playback_speed = max(0.25, min(2.0, float(rate)))
 
     def current_line_index(self) -> Optional[int]:
         cur, nxt, _ = self.canvas.current_primary_window()

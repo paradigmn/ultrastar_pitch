@@ -541,7 +541,7 @@ class PianoRollWidget(QWidget):
         canvas_h = max(160.0, self.height() - self.RULER_HEIGHT)
 
         if self.vertical_mode == "harmonics":
-            low = max(-24.0, p_min - 2.0)
+            low = min(-24.0, p_min - 2.0) if p_min < -22.0 else max(-24.0, p_min - 2.0)
             high = min(36.0, max(p_max + 20.5, low + 34.0))
             span = max(28.0, high - low)
             self.px_per_semi = max(8.5, min(20.0, canvas_h / span))
@@ -2046,7 +2046,7 @@ class PianoRollWidget(QWidget):
                 if n.id in self._drag_group_origin_map:
                     orig_start, orig_pitch = self._drag_group_origin_map[n.id]
                     n.start = max(0, orig_start + d_beats)
-                    n.pitch = max(-24, min(36, orig_pitch + d_semi))
+                    n.pitch = max(-60, min(84, orig_pitch + d_semi))
             self._drag_hud_text = (
                 f"{len(self._drag_group_origin_map)} notes  •  Δ {d_semi:+d} st  •  Δ {d_beats:+d} beats"
             )
@@ -2064,7 +2064,7 @@ class PianoRollWidget(QWidget):
 
             if self._drag_mode == "move":
                 note.start = max(0, orig_start + d_beats)
-                note.pitch = max(-24, min(36, orig_pitch + d_semi))
+                note.pitch = max(-60, min(84, orig_pitch + d_semi))
                 prefix = f"{self._drag_harmonic}× → " if self._drag_harmonic >= 2 else ""
                 self._drag_hud_text = (
                     f"{prefix}{pitch_to_name(note.pitch)} ({note.pitch}) • Beat {note.start} ({format_time(self.project.beat_to_ms(note.start))})"

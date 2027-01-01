@@ -722,9 +722,28 @@ def run_pitch_detection_job(
     old_correct_timing = pipe.correct_timing
     old_fixes = pipe.fixes
     try:
-        fd, tmp_path = tempfile.mkstemp(prefix=".ultrastar_pitch_edit_", suffix=".txt", dir=work_dir)
+        write_lines = list(lines)
+        try:
+            fd, tmp_path = tempfile.mkstemp(prefix=".ultrastar_pitch_edit_", suffix=".txt", dir=work_dir)
+        except OSError:
+            # Read-only song folder fallback (M11): use system temp dir and embed absolute audio paths
+            mix_abs = project_snapshot.analysis.audio_mix_path
+            voc_abs = project_snapshot.analysis.audio_vocals_path
+            rewritten: List[str] = []
+            for ln in write_lines:
+                up = ln.lstrip().upper()
+                if mix_abs and (up.startswith("#MP3:") or up.startswith("#AUDIO:")):
+                    key = ln.split(":", 1)[0]
+                    rewritten.append(f"{key}:{os.path.abspath(mix_abs)}\n")
+                elif voc_abs and up.startswith("#VOCALS:"):
+                    key = ln.split(":", 1)[0]
+                    rewritten.append(f"{key}:{os.path.abspath(voc_abs)}\n")
+                else:
+                    rewritten.append(ln)
+            write_lines = rewritten
+            fd, tmp_path = tempfile.mkstemp(prefix=".ultrastar_pitch_edit_", suffix=".txt")
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
-            handle.writelines(lines)
+            handle.writelines(write_lines)
 
         pipe.correct_timing = bool(correct_timing)
         pipe.fixes = ()  # DRC fixes remain explicit & undoable in the editor

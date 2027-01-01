@@ -1978,6 +1978,7 @@ class SongEditorWindow(QMainWindow):
     def _on_speed_changed(self, rate: float) -> None:
         self._playback_speed = rate
         self.audio.set_speed(rate)
+        self.usdx_preview.set_playback_speed(rate)
         self.transport.hide_job(f"Playback speed: {rate:g}×")
 
     def _jump_to_line(self, line_index: int) -> None:
@@ -2457,6 +2458,20 @@ class SongEditorWindow(QMainWindow):
                 )
                 return
 
+        ans = QMessageBox.question(
+            self,
+            "Retime Entire Song with Anchor?",
+            f"Retiming with anchor @{format_clock(anchor_ms)} on Line {line_index + 1} regenerates "
+            "timing, notes, and line breaks for the entire song from the alignment pipeline.\n\n"
+            "Manual pitch, Golden/Rap/Freestyle, or break edits on other lines will be replaced "
+            "(you can revert the entire retime with Ctrl+Z).\n\n"
+            "Continue?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Yes,
+        )
+        if ans != QMessageBox.StandardButton.Yes:
+            return
+
         snapshot = self._lightweight_project_snapshot()
         self.roll._spectrum_cache.clear_images()
         postproc = self.inspector.chk_postproc.isChecked()
@@ -2553,7 +2568,7 @@ class SongEditorWindow(QMainWindow):
         if 0 <= line_index < len(self.project.lines) and self.project.lines[line_index].risk is not None:
             risk_str = f" (Risk: {int(round(self.project.lines[line_index].risk * 100))}%)"
         self.transport.hide_job(
-            f"Line {line_index + 1} retimed with @{format_clock(anchor_ms)}{risk_str} • Ctrl+Z to undo"
+            f"Song retimed using Line {line_index + 1} anchor @{format_clock(anchor_ms)}{risk_str} • Ctrl+Z to undo"
         )
 
     def _apply_timing_outcome(self, payload: Tuple[object, TimingJobOutcome]) -> None:
@@ -2604,8 +2619,47 @@ class SongEditorWindow(QMainWindow):
     # File I/O & Dialogs
     # ----------------------------------------------------------------------- #
 
+    def _resolve_pending_lyrics_edit(self) -> bool:
+        """If the Lyrics tab has an open Edit session, prompt to Apply/Discard/Cancel before Save or Close (H4)."""
+        lp = self.inspector.lyrics_panel
+        if not lp.is_editing:
+            return True
+        if not lp.has_unsaved_edits():
+            lp.cancel_edit_mode()
+            return True
+
+        can_apply = lp.can_apply_edit()
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setWindowTitle("Unapplied Lyrics Edits")
+        if can_apply:
+            box.setText("The Lyrics tab has unapplied text edits.")
+            box.setInformativeText("Apply them to the song notes before continuing?")
+            box.setStandardButtons(
+                QMessageBox.StandardButton.Apply
+                | QMessageBox.StandardButton.Discard
+                | QMessageBox.StandardButton.Cancel
+            )
+            box.setDefaultButton(QMessageBox.StandardButton.Apply)
+        else:
+            box.setText("The Lyrics tab has unapplied edits with a changed line count.")
+            box.setInformativeText("Discard the Lyrics tab edits to continue, or Cancel to fix the line count.")
+            box.setStandardButtons(
+                QMessageBox.StandardButton.Discard | QMessageBox.StandardButton.Cancel
+            )
+            box.setDefaultButton(QMessageBox.StandardButton.Cancel)
+        reply = box.exec()
+        if reply == QMessageBox.StandardButton.Apply:
+            return lp.apply_edit_mode()
+        if reply == QMessageBox.StandardButton.Discard:
+            lp.cancel_edit_mode()
+            return True
+        return False
+
     def _confirm_unsaved_changes(self) -> bool:
         """Ask before discarding unsaved edits. Returns True if caller may proceed."""
+        if not self._resolve_pending_lyrics_edit():
+            return False
         if not self.project.modified:
             return True
         box = QMessageBox(self)
@@ -2784,6 +2838,16 @@ class SongEditorWindow(QMainWindow):
         self.transport.hide_job("Demo song loaded")
 
     def _save_to_path(self, path: str) -> bool:
+        if not self._resolve_pending_lyrics_edit():
+            return False
+        if not self.project.notes:
+            QMessageBox.warning(
+                self,
+                "Cannot Save Empty Song",
+                "An UltraStar note file must contain at least one note.\n"
+                "Add a note (or undo note deletion with Ctrl+Z) before saving.",
+            )
+            return False
         apply_fixes = self.inspector.chk_fix_all.isChecked()
         try:
             fixed_count = save_ultrastar_file(self.project, path, apply_drc_fixes=apply_fixes)
@@ -3147,10 +3211,10 @@ class SongEditorWindow(QMainWindow):
                 new_notes = copy.deepcopy(self.project.notes)
                 for n in new_notes:
                     if n.id in sel_set:
-                        n.pitch = max(-24, min(36, n.pitch + dp))
+                        n.pitch = max(-60, min(84, n.pitch + dp))
                 self._commit_notes_batch_edit(old_notes, new_notes, "Change pitch (selection)")
             else:
-                new_pitch = max(-24, min(36, note.pitch + dp))
+                new_pitch = max(-60, min(84, note.pitch + dp))
                 new = (note.start, note.duration, new_pitch, note.kind, note.text)
                 self._commit_note_edit(note.id, old, new, "Change pitch")
                 if self._midi_enabled:

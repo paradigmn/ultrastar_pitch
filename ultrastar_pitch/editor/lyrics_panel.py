@@ -51,28 +51,31 @@ from .theme import COLORS
 
 
 SYLLABLE_SEP = "·"
+INTERNAL_SPACE_CHAR = "␣"
 
 
 def format_line_for_lyrics_edit(line_notes: Sequence[Note]) -> str:
-    """Format a line's UltraStar notes as editable text (space = word, '·' = syllable)."""
+    """Format a line's UltraStar notes as editable text (space = word, '·' = syllable, '␣' = internal space)."""
     ordered = sorted(line_notes, key=lambda n: (n.start, n.id))
     parts: List[str] = []
     for i, note in enumerate(ordered):
         raw = note.text
         stripped = raw.strip()
+        # Preserve spaces INSIDE a single syllable (e.g. 'elle le ') without splitting it into two notes (H4)
+        token = stripped.replace(" ", INTERNAL_SPACE_CHAR)
         is_melisma = stripped == "~"
         prev_raw = ordered[i - 1].text if i > 0 else ""
         if i == 0:
-            parts.append(stripped)
+            parts.append(token)
         elif not is_melisma and (raw.startswith(" ") or prev_raw.endswith(" ")):
-            parts.append(" " + stripped)
+            parts.append(" " + token)
         else:
-            parts.append(SYLLABLE_SEP + stripped)
+            parts.append(SYLLABLE_SEP + token)
     return "".join(parts)
 
 
 def parse_edited_lyrics_line(text: str) -> List[str]:
-    """Parse an edited lyrics line (space = word boundary, '·' = syllable boundary) into note texts."""
+    """Parse an edited lyrics line (space = word boundary, '·' = syllable boundary, '␣' = literal space)."""
     result: List[str] = []
     words = text.strip().split()
     for w_idx, word in enumerate(words):
@@ -80,12 +83,13 @@ def parse_edited_lyrics_line(text: str) -> List[str]:
         if not parts:
             continue
         for s_idx, syl in enumerate(parts):
+            decoded = syl.replace(INTERNAL_SPACE_CHAR, " ")
             if w_idx == 0 and s_idx == 0:
-                result.append(syl)
-            elif s_idx == 0 and syl != "~":
-                result.append(" " + syl)
+                result.append(decoded)
+            elif s_idx == 0 and decoded != "~":
+                result.append(" " + decoded)
             else:
-                result.append(syl)
+                result.append(decoded)
     return result
 
 
@@ -98,16 +102,25 @@ def map_edited_lyrics_to_note_updates(
     Returns ``(updates, warnings)`` where ``updates`` maps ``note_id -> new_text``
     for modified notes only. Unchanged lines are skipped verbatim so existing
     spacing conventions (leading vs trailing spaces) are preserved.
+    If the number of lines differs from ``len(project.lines)``, returns an empty
+    update dict and a blocking warning so lines are never silently shifted (H4).
     """
-    edited_lines = edited_text.splitlines()
+    edited_lines = edited_text.split("\n")
     updates: Dict[int, str] = {}
     warnings: List[str] = []
+
+    if len(edited_lines) != len(project.lines):
+        warnings.append(
+            f"Line count changed ({len(edited_lines)} lines vs {len(project.lines)} song lines) — "
+            "restore original line count to Apply"
+        )
+        return {}, warnings
 
     for idx, line in enumerate(project.lines):
         line_notes = sorted(project.notes_in_line(line.index), key=lambda n: (n.start, n.id))
         if not line_notes:
             continue
-        raw_line = edited_lines[idx] if idx < len(edited_lines) else ""
+        raw_line = edited_lines[idx]
         orig_formatted = format_line_for_lyrics_edit(line_notes)
         if raw_line.strip() == orig_formatted.strip():
             continue
@@ -134,12 +147,6 @@ def map_edited_lyrics_to_note_updates(
         for note, new_txt in zip(line_notes, mapped):
             if new_txt != note.text:
                 updates[note.id] = new_txt
-
-    extra_non_empty = [ln for ln in edited_lines[len(project.lines) :] if ln.strip()]
-    if extra_non_empty:
-        warnings.append(
-            f"{len(extra_non_empty)} extra line(s) beyond {len(project.lines)} song lines will be ignored"
-        )
 
     return updates, warnings
 
@@ -1046,6 +1053,8 @@ class YassLyricsPanel(QWidget):
         self._project: Optional[SongProject] = None
         self._issues: List[HygieneIssue] = []
         self._last_selected_note_ids: List[int] = []
+        self._edit_structure_sig: Optional[tuple] = None
+        self._edit_initial_text: str = ""
 
         v = QVBoxLayout(self)
         v.setContentsMargins(10, 8, 10, 8)
@@ -1133,9 +1142,25 @@ class YassLyricsPanel(QWidget):
         self._lbl_hint.setProperty("role", "muted")
         v.addWidget(self._lbl_hint)
 
+    @staticmethod
+    def _compute_structure_sig(project: SongProject) -> tuple:
+        return (
+            id(project),
+            len(project.lines),
+            tuple((n.id, n.line_index) for n in project.notes),
+        )
+
     @property
     def is_editing(self) -> bool:
         return self.editor.is_edit_mode
+
+    def has_unsaved_edits(self) -> bool:
+        return self.is_editing and self.editor.toPlainText() != self._edit_initial_text
+
+    def can_apply_edit(self) -> bool:
+        if not self.is_editing or self._project is None:
+            return False
+        return len(self.editor.toPlainText().split("\n")) == len(self._project.lines)
 
     def _set_badge_role(self, role: str) -> None:
         if self.lbl_selection.property("role") != role:
@@ -1150,6 +1175,7 @@ class YassLyricsPanel(QWidget):
             btn.setVisible(editing)
         self._lbl_hint.setText(self._EDIT_HINT if editing else self._VIEW_HINT)
         if not editing:
+            self.btn_apply.setEnabled(True)
             self._set_badge_role("badge-info")
             self.lbl_selection.setToolTip("")
             self.lbl_selection.setText(self.editor.describe_selection(self._last_selected_note_ids))
@@ -1157,28 +1183,38 @@ class YassLyricsPanel(QWidget):
     def enter_edit_mode(self) -> None:
         if self.is_editing or self._project is None or not self._project.notes:
             return
+        self._edit_structure_sig = self._compute_structure_sig(self._project)
         self.editor.set_edit_mode(True)
+        self._edit_initial_text = self.editor.toPlainText()
         self._sync_mode_ui(True)
         self._update_edit_status()
 
     def cancel_edit_mode(self) -> None:
         if not self.is_editing:
             return
+        self._edit_structure_sig = None
+        self._edit_initial_text = ""
         self.editor.set_edit_mode(False)
         self._sync_mode_ui(False)
 
-    def apply_edit_mode(self) -> None:
+    def apply_edit_mode(self) -> bool:
         if not self.is_editing:
-            return
+            return True
+        if not self.can_apply_edit():
+            self._update_edit_status()
+            return False
         updates: Dict[int, str] = {}
         if self._project is not None:
             updates, _warnings = map_edited_lyrics_to_note_updates(
                 self._project, self.editor.toPlainText()
             )
+        self._edit_structure_sig = None
+        self._edit_initial_text = ""
         self.editor.set_edit_mode(False)
         self._sync_mode_ui(False)
         if updates:
             self.lyrics_edited.emit(updates)
+        return True
 
     def _insert_syllable_sep(self) -> None:
         if not self.is_editing:
@@ -1193,10 +1229,16 @@ class YassLyricsPanel(QWidget):
     def _update_edit_status(self) -> None:
         if not self.is_editing or self._project is None:
             return
+        line_count_ok = self.can_apply_edit()
+        self.btn_apply.setEnabled(line_count_ok)
         updates, warnings = map_edited_lyrics_to_note_updates(
             self._project, self.editor.toPlainText()
         )
-        if warnings:
+        if not line_count_ok:
+            self._set_badge_role("badge-err")
+            self.lbl_selection.setText(f"⚠ {warnings[0]}" if warnings else "⚠ Line count mismatch")
+            self.lbl_selection.setToolTip("\n".join(warnings))
+        elif warnings:
             self._set_badge_role("badge-warn")
             extra = f" (+{len(warnings) - 1} more)" if len(warnings) > 1 else ""
             self.lbl_selection.setText(f"⚠ {warnings[0]}{extra}")
@@ -1219,11 +1261,16 @@ class YassLyricsPanel(QWidget):
         scroll_to_selection: bool = False,
     ) -> None:
         project_changed = self._project is not None and project is not self._project
+        structure_changed = (
+            self.is_editing
+            and self._edit_structure_sig is not None
+            and self._compute_structure_sig(project) != self._edit_structure_sig
+        )
         self._project = project
         self._issues = issues
         self._last_selected_note_ids = list(selected_note_ids)
 
-        if self.is_editing and project_changed:
+        if self.is_editing and (project_changed or structure_changed):
             self.cancel_edit_mode()
 
         self.editor.refresh(

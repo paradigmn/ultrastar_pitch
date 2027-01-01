@@ -8,6 +8,7 @@ and note_hygiene (DRC checks and auto-fixes).
 
 from __future__ import annotations
 
+import copy
 import math
 import os
 import re
@@ -158,6 +159,9 @@ class SongLine:
     status_note: str = ""  # e.g., 'added repeat', 'uncertain timing'
     # Structural anomalies preserved for faithful DRC reporting & roundtrip (double/leading '-' lines)
     extra_breaks: List[Tuple[Optional[int], Optional[int]]] = field(default_factory=list)
+    # Round-trip preservation of '-' breaks appearing immediately before a P1/P2 marker and body comments
+    pre_voice_breaks: List[Tuple[Optional[int], Optional[int]]] = field(default_factory=list)
+    prefix_raw_lines: List[str] = field(default_factory=list)
 
     @property
     def is_uncertain(self) -> bool:
@@ -205,6 +209,8 @@ class SongProject:
     file_path: Optional[str] = None
     headers: Dict[str, str] = field(default_factory=dict)
     header_order: List[str] = field(default_factory=list)
+    empty_headers: List[str] = field(default_factory=list)
+    duplicate_headers: List[Tuple[str, str]] = field(default_factory=list)
     bpm: float = 120.0
     gap_ms: float = 1500.0
     version: Optional[Tuple[int, int, int]] = (1, 1, 0)
@@ -212,8 +218,10 @@ class SongProject:
     notes: List[Note] = field(default_factory=list)
     lines: List[SongLine] = field(default_factory=list)
     voices: List[int] = field(default_factory=lambda: [1])
+    explicit_voice_markers: bool = False
     active_voice: Optional[int] = None  # None = all voices; 1/2 = focus duet singer P1/P2
     has_end_marker: bool = True
+    trailing_body_lines: List[str] = field(default_factory=list)
     trailing_lines_after_end: List[str] = field(default_factory=list)
     parser_warnings: List[str] = field(default_factory=list)
     analysis: AnalysisData = field(default_factory=AnalysisData)
@@ -327,6 +335,11 @@ class SongProject:
                 seen.add(k)
                 ordered_keys.append(k)
 
+        empty_hdr_set = set(self.empty_headers)
+        dup_by_key: Dict[str, List[str]] = {}
+        for dk, dv in self.duplicate_headers:
+            dup_by_key.setdefault(dk, []).append(dv)
+
         for k in ordered_keys:
             if k == "#BPM":
                 raw_bpm = self.headers.get("#BPM", "")
@@ -337,6 +350,8 @@ class SongProject:
                     raw_gap = self.headers.get("#GAP", "")
                     val = raw_gap if raw_gap and _matches_float(raw_gap, self.gap_ms) else _format_number(self.gap_ms)
                     out.append(f"#GAP:{val}\n")
+                elif k in empty_hdr_set:
+                    out.append("#GAP:\n")
             elif k == "#ENCODING" and force_utf8_header and self.encoding.lower() not in ("utf-8", "utf8"):
                 if k in self.headers:
                     out.append("#ENCODING:UTF-8\n")
@@ -344,6 +359,13 @@ class SongProject:
                 v = self.headers.get(k, "")
                 if v != "":
                     out.append(f"{k}:{v}\n")
+                elif k in empty_hdr_set:
+                    out.append(f"{k}:\n")
+            for dup_v in dup_by_key.pop(k, ()):
+                out.append(f"{k}:{dup_v}\n")
+        for dk, dvals in dup_by_key.items():
+            for dup_v in dvals:
+                out.append(f"{dk}:{dup_v}\n")
 
         body_start = len(out)
 
@@ -360,11 +382,19 @@ class SongProject:
             return f"- {b1}\n"
 
         current_voice: Optional[int] = None
+        emit_voices = self.is_duet or self.explicit_voice_markers
         for line in self.lines:
             line_notes = by_line.get(line.index, [])
             first_nid = line_notes[0].id if line_notes else None
 
-            if self.is_duet and line.voice != current_voice:
+            for raw_ln in line.prefix_raw_lines:
+                out.append(raw_ln if raw_ln.endswith("\n") else raw_ln + "\n")
+
+            for pb1, pb2 in line.pre_voice_breaks:
+                out.append(_format_break(pb1, pb2))
+                line_map[len(out)] = (line.index, first_nid)
+
+            if emit_voices and line.voice != current_voice:
                 out.append(f"P{line.voice}\n")
                 line_map[len(out)] = (line.index, first_nid)
                 current_voice = line.voice
@@ -382,6 +412,9 @@ class SongProject:
                 out.append(f"{n.kind} {n.start} {n.duration} {n.pitch}{suffix}\n")
                 line_map[len(out)] = (line.index, n.id)
                 rendered_notes.append(n)
+
+        for raw_ln in self.trailing_body_lines:
+            out.append(raw_ln if raw_ln.endswith("\n") else raw_ln + "\n")
 
         if self.has_end_marker:
             out.append("E\n")
@@ -519,7 +552,15 @@ def apply_hygiene_fixes(
         return 0
 
     old_lines_by_idx = {ln.index: ln for ln in project.lines}
-    new_notes, new_lines, new_voices, has_end, trailing = _parse_body_lines(
+    (
+        new_notes,
+        new_lines,
+        new_voices,
+        has_end,
+        trailing,
+        explicit_voices,
+        trailing_body,
+    ) = _parse_body_lines(
         fixed_lines[body_start:],
         existing_notes=rendered_notes,
         old_lines_by_idx=old_lines_by_idx,
@@ -527,7 +568,9 @@ def apply_hygiene_fixes(
     project.notes = new_notes
     project.lines = new_lines
     project.voices = new_voices
+    project.explicit_voice_markers = explicit_voices
     project.has_end_marker = has_end
+    project.trailing_body_lines = trailing_body
     project.trailing_lines_after_end = trailing
     project.modified = True
     return total_changes
@@ -542,9 +585,10 @@ def _parse_body_lines(
     *,
     existing_notes: Optional[Sequence[Note]] = None,
     old_lines_by_idx: Optional[Dict[int, SongLine]] = None,
-) -> Tuple[List[Note], List[SongLine], List[int], bool, List[str]]:
+) -> Tuple[List[Note], List[SongLine], List[int], bool, List[str], bool, List[str]]:
     """
-    Parse UltraStar body lines into (notes, lines, voices, has_end_marker, trailing_lines_after_end).
+    Parse UltraStar body lines into
+    (notes, lines, voices, has_end_marker, trailing_lines_after_end, explicit_voice_markers, trailing_body_lines).
     When `existing_notes` is provided (after note_hygiene.fix_lines), preserves each note's ID and
     AI analysis fields (original_pitch, rmvpe_pitch, pitch_candidates, confidence) and each line's
     risk / anchor_ms / status_note.
@@ -552,20 +596,27 @@ def _parse_body_lines(
     notes: List[Note] = []
     song_lines: List[SongLine] = []
     voices_seen: set[int] = set()
+    explicit_voice_markers = False
     current_voice = 1
     current_line: Optional[SongLine] = None
     pending_breaks: List[Tuple[Optional[int], Optional[int]]] = []
+    pending_pre_voice_breaks: List[Tuple[Optional[int], Optional[int]]] = []
+    pending_raw_lines: List[str] = []
     has_end = False
     trailing: List[str] = []
     note_cursor = 0
     next_id = 1
 
     def _start_line(voice: int) -> SongLine:
-        nonlocal pending_breaks
+        nonlocal pending_breaks, pending_pre_voice_breaks, pending_raw_lines
         idx = len(song_lines)
         b1: Optional[int] = None
         b2: Optional[int] = None
         extra: List[Tuple[Optional[int], Optional[int]]] = []
+        pre_v = list(pending_pre_voice_breaks)
+        pending_pre_voice_breaks = []
+        raw_pref = list(pending_raw_lines)
+        pending_raw_lines = []
         if pending_breaks:
             if len(song_lines) == 0 or (song_lines and song_lines[-1].voice != voice):
                 # Leading break(s) before first note of song/voice -> keep as extra_breaks for DRC
@@ -574,7 +625,15 @@ def _parse_body_lines(
                 b1, b2 = pending_breaks[0]
                 extra = list(pending_breaks[1:])
             pending_breaks = []
-        ln = SongLine(index=idx, break_beat=b1, break_beat2=b2, voice=voice, extra_breaks=extra)
+        ln = SongLine(
+            index=idx,
+            break_beat=b1,
+            break_beat2=b2,
+            voice=voice,
+            extra_breaks=extra,
+            pre_voice_breaks=pre_v,
+            prefix_raw_lines=raw_pref,
+        )
         song_lines.append(ln)
         return ln
 
@@ -594,6 +653,11 @@ def _parse_body_lines(
         if kind == "P":
             vm = _VOICE_LINE_RE.match(stripped_nl)
             if vm is not None:
+                explicit_voice_markers = True
+                if pending_breaks:
+                    # Keep breaks that appeared BEFORE P<n> ahead of the voice marker (M4)
+                    pending_pre_voice_breaks.extend(pending_breaks)
+                    pending_breaks = []
                 current_voice = int(vm.group("voice"))
                 current_line = None
                 continue
@@ -607,72 +671,76 @@ def _parse_body_lines(
                 continue
         if kind in ":*FRG":
             nm = _NOTE_LINE_RE.match(stripped_nl)
-            if nm is None:
-                continue
-            if current_line is None or current_line.voice != current_voice:
-                current_line = _start_line(current_voice)
-            start = int(nm.group("start"))
-            length = int(nm.group("length"))
-            pitch = int(nm.group("pitch"))
-            rest = stripped_nl[nm.end("pitch"):]
-            text = rest[1:] if rest else ""
-            voices_seen.add(current_voice)
+            if nm is not None:
+                if current_line is None or current_line.voice != current_voice:
+                    current_line = _start_line(current_voice)
+                start = int(nm.group("start"))
+                length = int(nm.group("length"))
+                pitch = int(nm.group("pitch"))
+                rest = stripped_nl[nm.end("pitch"):]
+                text = rest[1:] if rest else ""
+                voices_seen.add(current_voice)
 
-            if existing_notes is not None and note_cursor < len(existing_notes):
-                prev = existing_notes[note_cursor]
-                note_cursor += 1
-                note = Note(
-                    id=prev.id,
-                    kind=nm.group("type"),
-                    start=start,
-                    duration=length,
-                    pitch=pitch,
-                    text=text,
-                    line_index=current_line.index,
-                    voice=current_voice,
-                    original_pitch=prev.original_pitch,
-                    original_start_ms=prev.original_start_ms,
-                    original_end_ms=prev.original_end_ms,
-                    rmvpe_pitch=prev.rmvpe_pitch,
-                    confidence=prev.confidence,
-                    pitch_candidates=list(prev.pitch_candidates),
-                )
-                # Carry over line metadata from the previous SongLine of this note
-                if old_lines_by_idx is not None and prev.line_index in old_lines_by_idx:
-                    old_ln = old_lines_by_idx[prev.line_index]
-                    if current_line.risk is None:
-                        current_line.risk = old_ln.risk
-                    if current_line.anchor_ms is None:
-                        current_line.anchor_ms = old_ln.anchor_ms
-                    if not current_line.status_note:
-                        current_line.status_note = old_ln.status_note
-            else:
-                note = Note(
-                    id=next_id,
-                    kind=nm.group("type"),
-                    start=start,
-                    duration=length,
-                    pitch=pitch,
-                    text=text,
-                    line_index=current_line.index,
-                    voice=current_voice,
-                    original_pitch=pitch,
-                    rmvpe_pitch=None,
-                )
-                next_id += 1
-            notes.append(note)
+                if existing_notes is not None and note_cursor < len(existing_notes):
+                    prev = existing_notes[note_cursor]
+                    note_cursor += 1
+                    note = Note(
+                        id=prev.id,
+                        kind=nm.group("type"),
+                        start=start,
+                        duration=length,
+                        pitch=pitch,
+                        text=text,
+                        line_index=current_line.index,
+                        voice=current_voice,
+                        original_pitch=prev.original_pitch,
+                        original_start_ms=prev.original_start_ms,
+                        original_end_ms=prev.original_end_ms,
+                        rmvpe_pitch=prev.rmvpe_pitch,
+                        confidence=prev.confidence,
+                        pitch_candidates=list(prev.pitch_candidates),
+                    )
+                    # Carry over line metadata from the previous SongLine of this note
+                    if old_lines_by_idx is not None and prev.line_index in old_lines_by_idx:
+                        old_ln = old_lines_by_idx[prev.line_index]
+                        if current_line.risk is None:
+                            current_line.risk = old_ln.risk
+                        if current_line.anchor_ms is None:
+                            current_line.anchor_ms = old_ln.anchor_ms
+                        if not current_line.status_note:
+                            current_line.status_note = old_ln.status_note
+                else:
+                    note = Note(
+                        id=next_id,
+                        kind=nm.group("type"),
+                        start=start,
+                        duration=length,
+                        pitch=pitch,
+                        text=text,
+                        line_index=current_line.index,
+                        voice=current_voice,
+                        original_pitch=pitch,
+                        rmvpe_pitch=None,
+                    )
+                    next_id += 1
+                notes.append(note)
+                continue
+
+        # Preserve unknown / comment lines inside the body for lossless round-trip (M4)
+        pending_raw_lines.append(stripped_nl)
 
     # If trailing dangling '-' breaks exist at the end of the body, attach to last line so DRC sees them
-    if pending_breaks:
+    dangling = list(pending_pre_voice_breaks) + list(pending_breaks)
+    if dangling:
         if not song_lines:
-            song_lines.append(SongLine(index=0, voice=current_voice, extra_breaks=list(pending_breaks)))
+            song_lines.append(SongLine(index=0, voice=current_voice, extra_breaks=dangling))
         else:
-            song_lines[-1].extra_breaks.extend(pending_breaks)
+            song_lines[-1].extra_breaks.extend(dangling)
 
     if not song_lines:
-        song_lines.append(SongLine(index=0, voice=1))
-    voices = sorted(voices_seen) if voices_seen else [1]
-    return notes, song_lines, voices, has_end, trailing
+        song_lines.append(SongLine(index=0, voice=current_voice if explicit_voice_markers else 1))
+    voices = sorted(voices_seen) if voices_seen else [current_voice if explicit_voice_markers else 1]
+    return notes, song_lines, voices, has_end, trailing, explicit_voice_markers, pending_raw_lines
 
 
 def load_ultrastar_file(path: str) -> SongProject:
@@ -685,24 +753,46 @@ def load_ultrastar_file(path: str) -> SongProject:
     with collect_warnings(ProjectParser.__module__) as parser_warnings:
         parser.load_note_file(abs_path)
 
-    # Extract raw headers & preserve exact original header order
+    # Extract raw headers & preserve exact original header order, empty headers, and duplicates (M4)
     headers: Dict[str, str] = {}
     header_order: List[str] = []
+    empty_headers: List[str] = []
+    duplicate_headers: List[Tuple[str, str]] = []
+    seen_header_keys: set[str] = set()
     for raw_line in parser.file_buffer[:parser.body_start]:
         m = _HEADER_LINE_RE.match(raw_line.rstrip("\r\n"))
         if m is None or not m.group("key"):
             continue
         key = "#" + m.group("key").strip().upper()
         val = m.group("value").strip()
-        if val:
-            if key not in headers:
-                header_order.append(key)
-            headers[key] = val
+        if key not in seen_header_keys:
+            seen_header_keys.add(key)
+            header_order.append(key)
+            if val:
+                headers[key] = val
+            else:
+                empty_headers.append(key)
+        else:
+            # Duplicate header key: keep primary value aligned with ProjectParser while preserving duplicates
+            if val and key not in headers:
+                headers[key] = val
+                if key in empty_headers:
+                    empty_headers.remove(key)
+            else:
+                duplicate_headers.append((key, val))
 
     bpm = float(parser.meta["#BPM"])
     gap = float(parser.meta.get("#GAP", 0.0))
 
-    notes, lines, voices, has_end, trailing = _parse_body_lines(parser.file_buffer[parser.body_start:])
+    (
+        notes,
+        lines,
+        voices,
+        has_end,
+        trailing,
+        explicit_voices,
+        trailing_body,
+    ) = _parse_body_lines(parser.file_buffer[parser.body_start:])
 
     # Resolve audio files via real ProjectParser rules (missing audio is allowed in editor)
     audio_mix_path: Optional[str] = None
@@ -735,6 +825,8 @@ def load_ultrastar_file(path: str) -> SongProject:
         file_path=abs_path,
         headers=headers,
         header_order=header_order,
+        empty_headers=empty_headers,
+        duplicate_headers=duplicate_headers,
         bpm=bpm,
         gap_ms=gap,
         version=parser.version,
@@ -742,8 +834,10 @@ def load_ultrastar_file(path: str) -> SongProject:
         notes=notes,
         lines=lines,
         voices=voices,
+        explicit_voice_markers=explicit_voices,
         active_voice=None,
         has_end_marker=has_end,
+        trailing_body_lines=trailing_body,
         trailing_lines_after_end=trailing,
         parser_warnings=list(parser_warnings),
     )
@@ -761,11 +855,13 @@ def save_ultrastar_file(
 ) -> int:
     """
     Atomically save `project` to `path` (UTF-8, LF line endings, preserving POSIX mode).
-    If `apply_drc_fixes` is True, applies real note_hygiene fixes to the project before saving.
+    If `apply_drc_fixes` is True, applies real note_hygiene fixes on a copy first so a
+    failed write never mutates the in-memory project (M3).
     Returns the number of DRC fixes applied (0 if none).
     """
-    fixes_applied = apply_hygiene_fixes(project) if apply_drc_fixes else 0
-    lines, _, _, _ = project.export_ultrastar_lines_with_map(force_utf8_header=True)
+    working = copy.deepcopy(project) if apply_drc_fixes else project
+    fixes_applied = apply_hygiene_fixes(working) if apply_drc_fixes else 0
+    lines, _, _, _ = working.export_ultrastar_lines_with_map(force_utf8_header=True)
     target = os.path.abspath(os.fspath(path))
     tmp_path: Optional[str] = None
     try:
@@ -779,6 +875,14 @@ def save_ultrastar_file(
         if tmp_path is not None and os.path.exists(tmp_path):
             os.remove(tmp_path)
 
+    if apply_drc_fixes and fixes_applied > 0:
+        project.notes = working.notes
+        project.lines = working.lines
+        project.voices = working.voices
+        project.explicit_voice_markers = working.explicit_voice_markers
+        project.has_end_marker = working.has_end_marker
+        project.trailing_body_lines = working.trailing_body_lines
+        project.trailing_lines_after_end = working.trailing_lines_after_end
     project.file_path = target
     project.encoding = "utf-8"
     if "#ENCODING" in project.headers:

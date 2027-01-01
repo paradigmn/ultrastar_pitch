@@ -489,6 +489,7 @@ class UsdxScoringSession:
         self._windows: List[UsdxLineWindow] = []
         self._window_by_line: Dict[int, UsdxLineWindow] = {}
         self._scoreable_notes_by_line: Dict[int, List[Note]] = {}
+        self._reachable_beats_by_note: Dict[int, Set[int]] = {}
         self._note_by_id: Dict[int, Note] = {}
         self._total_weighted_beats: int = 0
         self._total_normal_beats: int = 0
@@ -499,6 +500,7 @@ class UsdxScoringSession:
         self._hit_beats_by_note: Dict[int, Set[int]] = {}
         self._attempted_beats_by_note: Dict[int, Set[int]] = {}
         self._trace_by_line: Dict[int, List[SungTracePoint]] = {}
+        self._last_play_beat: Optional[float] = None
         self._last_snapshot = UsdxScoreSnapshot(0, 0, 0, 0, None, 0, 0, None, None, False, None)
 
         self._rebuild_pools()
@@ -517,25 +519,35 @@ class UsdxScoringSession:
         self._windows = compute_usdx_line_windows(self._project, voice=self._voice)
         self._window_by_line = {w.line_index: w for w in self._windows}
         self._scoreable_notes_by_line.clear()
+        self._reachable_beats_by_note.clear()
         self._note_by_id.clear()
         self._line_total_beats.clear()
 
         normal_beats = 0
         golden_beats = 0
+        claimed_beats: Set[int] = set()
         for win in self._windows:
             scoreable: List[Note] = []
             line_beats = 0
             for note in win.notes:
                 self._note_by_id[note.id] = note
-                if note.kind == "F":
+                if note.kind == "F" or note.duration <= 0:
                     continue
-                dur = max(1, int(note.duration))
+                # Only count integer beats reachable within the line's visible window and not shadowed by an overlap (M7)
+                b_lo = max(int(note.start), int(math.ceil(win.show_beat)) if win.show_beat > -1e8 else int(note.start))
+                b_hi = min(int(note.end), int(math.ceil(win.hide_beat)))
+                reachable = {b for b in range(b_lo, b_hi) if b not in claimed_beats}
+                if not reachable:
+                    continue
+                claimed_beats.update(reachable)
+                self._reachable_beats_by_note[note.id] = reachable
                 scoreable.append(note)
-                line_beats += dur
+                cnt = len(reachable)
+                line_beats += cnt
                 if note.kind in ("*", "G"):
-                    golden_beats += dur
+                    golden_beats += cnt
                 else:
-                    normal_beats += dur
+                    normal_beats += cnt
             if scoreable:
                 self._scoreable_notes_by_line[win.line_index] = scoreable
                 self._line_total_beats[win.line_index] = line_beats
@@ -548,6 +560,7 @@ class UsdxScoringSession:
         self._hit_beats_by_note.clear()
         self._attempted_beats_by_note.clear()
         self._trace_by_line.clear()
+        self._last_play_beat = None
         self._last_snapshot = UsdxScoreSnapshot(0, 0, 0, 0, None, 0, 0, None, None, False, None)
 
     def reset_line(self, line_index: int) -> None:
@@ -558,6 +571,7 @@ class UsdxScoringSession:
                 self._hit_beats_by_note.pop(note.id, None)
                 self._attempted_beats_by_note.pop(note.id, None)
         self._trace_by_line.pop(line_index, None)
+        self._last_play_beat = None
         self._last_snapshot = self._compute_snapshot(None, None, False, None)
 
     def trace_for_line(self, line_index: int) -> Sequence[SungTracePoint]:
@@ -619,14 +633,34 @@ class UsdxScoringSession:
             mid = 0.5 * (active_win.min_pitch + active_win.max_pitch)
             folded_pitch = fold_pitch_to_reference(sung_pitch, mid)
 
-        if is_playing and active_win is not None:
-            if active_note is not None and active_note.kind != "F":
-                beat_idx = max(active_note.start, min(active_note.end - 1, int(math.floor(beat))))
-                self._attempted_beats_by_note.setdefault(active_note.id, set()).add(beat_idx)
-                if is_hit:
-                    self._hit_beats_by_note.setdefault(active_note.id, set()).add(beat_idx)
+        if is_playing:
+            # Score every elapsed integer beat since the previous tick (up to 8 beats) so fast BPMs
+            # or brief UI stalls never skip beats (M6).
+            prev_b = self._last_play_beat
+            if prev_b is not None and 0.0 < (beat - prev_b) <= 8.0:
+                beat_indices = range(int(math.floor(prev_b)), int(math.floor(beat)) + 1)
+            else:
+                beat_indices = (int(math.floor(beat)),)
+            self._last_play_beat = beat
 
-            if folded_pitch is not None and active_win.first_beat - 1.0 <= beat <= active_win.last_end_beat + 1.0:
+            for b_idx in beat_indices:
+                b_win, _bnxt, b_gap = resolve_usdx_line_at_beat(self._windows, float(b_idx) + 0.01)
+                if b_win is None or b_gap:
+                    continue
+                for n in b_win.notes:
+                    if n.kind == "F" or n.duration <= 0:
+                        continue
+                    if n.start <= b_idx < n.end:
+                        if b_idx in self._reachable_beats_by_note.get(n.id, ()):
+                            self._attempted_beats_by_note.setdefault(n.id, set()).add(b_idx)
+                            hit_b, _ = evaluate_note_hit(
+                                sung_pitch, n, self._difficulty, mic_voiced=mic_voiced
+                            )
+                            if hit_b:
+                                self._hit_beats_by_note.setdefault(n.id, set()).add(b_idx)
+                        break
+
+            if active_win is not None and folded_pitch is not None and active_win.first_beat - 1.0 <= beat <= active_win.last_end_beat + 1.0:
                 pts = self._trace_by_line.setdefault(active_win.line_index, [])
                 if not pts or abs(beat - pts[-1].beat) >= 0.08:
                     pts.append(
@@ -639,6 +673,8 @@ class UsdxScoringSession:
                     )
                     if len(pts) > self.MAX_TRACE_POINTS_PER_LINE:
                         del pts[: len(pts) - self.MAX_TRACE_POINTS_PER_LINE]
+        else:
+            self._last_play_beat = None
 
         self._last_snapshot = self._compute_snapshot(
             folded_pitch,
