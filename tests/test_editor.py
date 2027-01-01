@@ -3098,3 +3098,54 @@ def test_h4_m3_m4_m5_m6_m7_m8_lyrics_roundtrip_save_pitch_and_usdx_edges(qapp, t
         assert w.hide_beat > w.show_beat
     cur_l2, _, _ = resolve_usdx_line_at_beat(bwins, 13.0)
     assert cur_l2 is bwins[1]
+
+
+def test_gui_smoke_test_mode_and_check_exe_qt_verification(qapp, monkeypatch):
+    """Verify ULTRASTAR_PITCH_GUI_SMOKE_TEST=1 exits 0 cleanly and check_exe.py validates Qt + miniaudio."""
+    import importlib.util
+    import os
+    from pathlib import Path
+
+    from ultrastar_pitch.editor.window import launch_editor
+
+    # 1. Real launch_editor smoke test path used by build.yml for .exe and .AppImage
+    monkeypatch.setenv("ULTRASTAR_PITCH_GUI_SMOKE_TEST", "1")
+    assert launch_editor() == 0
+
+    # 2. Validate .github/scripts/check_exe.py qt_gui_and_audio() helper against mock Linux/Windows builds
+    check_exe_path = Path(__file__).resolve().parent.parent / ".github" / "scripts" / "check_exe.py"
+    if check_exe_path.is_file():
+        spec = importlib.util.spec_from_file_location("check_exe_mod", str(check_exe_path))
+        mod = importlib.util.module_from_spec(spec)
+        try:
+            spec.loader.exec_module(mod)
+        except ImportError:
+            # PyInstaller not installed in minimal test env
+            return
+
+        class _FakeBuild:
+            def __init__(self, entries):
+                self.entries = {e: e for e in entries}
+
+        good_entries = (
+            [
+                "PySide6/QtWidgets.pyd",
+                "PySide6/plugins/platforms/qwindows.dll",
+                "_miniaudio.pyd",
+                "_cffi_backend.cp314-win_amd64.pyd",
+            ]
+            if mod.WINDOWS
+            else [
+                "PySide6/QtWidgets.abi3.so",
+                "PySide6/Qt/plugins/platforms/libqxcb.so",
+                "PySide6/Qt/plugins/platforms/libqoffscreen.so",
+                "_miniaudio.abi3.so",
+                "_cffi_backend.cpython-313-x86_64-linux-gnu.so",
+            ]
+        )
+        results = mod.qt_gui_and_audio(_FakeBuild(good_entries), {"ultrastar_pitch.editor.window"})
+        assert all(ok for ok, _desc in results), results
+
+        bad_entries = good_entries + ["_tcl_data/init.tcl"]
+        bad_results = mod.qt_gui_and_audio(_FakeBuild(bad_entries), set())
+        assert not all(ok for ok, _desc in bad_results)

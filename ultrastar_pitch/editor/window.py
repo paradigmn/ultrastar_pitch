@@ -3395,6 +3395,16 @@ def launch_editor(
             f"Could not read '{initial_file}':\n{load_error}\n\nOpened an empty workspace instead.",
         )
 
+    if os.environ.get("ULTRASTAR_PITCH_GUI_SMOKE_TEST", "").strip() == "1":
+        import miniaudio  # noqa: F401
+
+        QApplication.processEvents()
+        ok = win.isVisible() and not win.grab().isNull()
+        win.project.modified = False
+        win.close()
+        QApplication.processEvents()
+        return 0 if ok else 1
+
     if screenshot_dir:
         QTimer.singleShot(120, lambda: (_save_screenshots(win, screenshot_dir), app.quit()))
 

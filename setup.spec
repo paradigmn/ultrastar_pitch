@@ -33,21 +33,47 @@ TIMING_FILES = (
 # under the GPL
 HYPH_DIR = "pyphen/dictionaries/"
 HYPH_FILES = ("hyph_en_US.dic", "README_hyph_en_US.txt", "hyph_de_DE.dic", "README_hyph_de.txt")
-# the window icon (gui.py): icon.ico on Windows, icon.png on the other systems
+# the window icon (editor/window.py): icon.ico on Windows, icon.png on the other systems
 ICON_BIN = "icon.ico" if WINDOWS else "icon.png"
 BIN_DIR = os.path.join("ultrastar_pitch", "binaries")
 # Linux: runs before the program and lets graphics drivers find a C++ library that is new enough
 HOOKS = [] if WINDOWS else [os.path.join(".github", "scripts", "system_libraries.py")]
+
+# Editor window and miniaudio are imported lazily so CLI-only installs stay lean; list them explicitly for PyInstaller
+HIDDEN_IMPORTS = [
+    "ultrastar_pitch.editor.window",
+    "miniaudio",
+    "_miniaudio",
+    "_cffi_backend",
+    "PySide6.QtCore",
+    "PySide6.QtGui",
+    "PySide6.QtWidgets",
+]
+
+# Drop legacy Tkinter and heavy unused Qt modules (keep QtDBus/QtOpenGL/QtSvg which Linux XCB/Wayland plugins use)
+EXCLUDES = [
+    "tkinter",
+    "_tkinter",
+    "PySide6.QtQml",
+    "PySide6.QtQuick",
+    "PySide6.QtQuickWidgets",
+    "PySide6.QtSql",
+    "PySide6.QtTest",
+    "PySide6.QtXml",
+    "PySide6.QtNetwork",
+    "PySide6.QtPrintSupport",
+    "PySide6.QtConcurrent",
+]
 
 a = Analysis(
     [MODULE],
     pathex=[os.getcwd()],
     binaries=[],
     datas=collect_data_files("pyphen"),     # the hyphenation dictionaries of pyphen, reduced to HYPH_FILES below
-    hiddenimports=[],
+    hiddenimports=HIDDEN_IMPORTS,
     hookspath=[],
     runtime_hooks=HOOKS,
-    excludes=[],
+    excludes=EXCLUDES,
     noarchive=False,
 )
 
@@ -77,7 +103,7 @@ if WINDOWS:
         debug=False,
         bootloader_ignore_signals=False,
         strip=False,
-        upx=True,
+        upx=False,  # UPX corrupts Qt 6 / PySide6 DLLs on Windows and triggers false antivirus warnings
         runtime_tmpdir=None,
         console=False,
         icon=os.path.join(BIN_DIR, ICON_BIN),
