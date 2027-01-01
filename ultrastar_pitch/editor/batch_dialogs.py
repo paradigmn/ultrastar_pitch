@@ -36,7 +36,7 @@ from .. import accept_new, note_hygiene, song_folder
 from ..detection_pipeline import check_note_file, find_note_files
 from ..project_parser import ProjectParserError
 from ..vocal_separator import default_model_path as default_vocal_path
-from .workers import PipelineWorker, create_default_detection_pipeline
+from .workers import PipelineWorker, WorkerDialogController, create_default_detection_pipeline
 
 
 class BatchFolderDialog(QDialog):
@@ -58,7 +58,11 @@ class BatchFolderDialog(QDialog):
         self.setWindowTitle("Batch Process Folder")
         self.resize(780, 540)
         self._detection_pipeline = detection_pipeline
-        self._worker: Optional[PipelineWorker] = None
+        self._worker_ctrl = WorkerDialogController(
+            self,
+            on_busy=self._set_busy,
+            on_stopping=lambda msg: self.lbl_prog.setText(msg),
+        )
         self._partial_results: List[song_folder.SongResult] = []
         self._partial_total: int = 0
 
@@ -216,8 +220,12 @@ class BatchFolderDialog(QDialog):
             self.btn_run.setEnabled(len(files) > 0 and not self._is_running())
         self.btn_accept.setEnabled(not self._is_running())
 
+    @property
+    def _worker(self) -> Optional[PipelineWorker]:
+        return self._worker_ctrl.worker
+
     def _is_running(self) -> bool:
-        return self._worker is not None and self._worker.isRunning()
+        return self._worker_ctrl.is_running()
 
     def _set_busy(self, busy: bool) -> None:
         self.ed_folder.setEnabled(not busy)
@@ -357,16 +365,7 @@ class BatchFolderDialog(QDialog):
 
             initial_txt = "Checking note files…"
 
-        worker = PipelineWorker(work, initial_text=initial_txt, parent=self)
-
-        def _done() -> None:
-            if self._worker is worker:
-                self._worker = None
-            self._set_busy(False)
-            self.scan_folder()
-
         def _on_ok(payload) -> None:
-            _done()
             kind, data, total, pipe = payload
             if pipe is not None:
                 self._detection_pipeline = pipe
@@ -381,12 +380,10 @@ class BatchFolderDialog(QDialog):
                 self.lbl_summary.setText(", ".join(parts))
 
         def _on_fail(msg: str) -> None:
-            _done()
             self.lbl_summary.setText(f"Batch failed: {msg}")
             QMessageBox.warning(self, "Batch Processing Failed", msg)
 
         def _on_cancel() -> None:
-            _done()
             if self._partial_results and self._partial_total:
                 self.lbl_summary.setText(
                     "Stopped: " + song_folder.summary(self._partial_results, self._partial_total)
@@ -395,27 +392,28 @@ class BatchFolderDialog(QDialog):
             else:
                 self.lbl_summary.setText("Batch processing canceled.")
 
-        if mode == "detect":
-            worker.progress_changed.connect(self._on_progress)
-        worker.finished_ok.connect(_on_ok)
-        worker.failed.connect(_on_fail)
-        worker.cancelled.connect(_on_cancel)
-
-        self._worker = worker
-        self._set_busy(True)
+        started = self._worker_ctrl.start(
+            work,
+            initial_txt,
+            on_ok=_on_ok,
+            on_fail=_on_fail,
+            on_cancel=_on_cancel,
+            on_done=self.scan_folder,
+            on_progress=self._on_progress if mode == "detect" else None,
+        )
+        if not started:
+            QMessageBox.information(self, "Job Already Running", "Please stop or wait for the active background job first.")
+            return
         self._on_progress(initial_txt, 0)
-        worker.start()
 
     def _cancel_batch(self) -> None:
-        if self._is_running() and self._worker is not None:
-            self._worker.cancel()
-            self.lbl_prog.setText("Stopping after current step…")
+        self._worker_ctrl.cancel("Stopping after current step…")
+
+    def reject(self) -> None:  # noqa: N802
+        self._worker_ctrl.handle_reject(super().reject)
 
     def closeEvent(self, event) -> None:  # noqa: N802
-        if self._is_running() and self._worker is not None:
-            self._worker.cancel()
-            self._worker.wait(5000)
-        super().closeEvent(event)
+        self._worker_ctrl.handle_close_event(event, super().closeEvent)
 
 
 class AcceptNewDialog(QDialog):

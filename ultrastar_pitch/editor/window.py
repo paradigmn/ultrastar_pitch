@@ -96,6 +96,9 @@ from .workers import (
     PitchDetectionOutcome,
     TimingJobOutcome,
     apply_analysis_to_project,
+    cancel_all_workers,
+    has_active_workers,
+    wait_for_active_workers,
     compute_note_rmvpe_medians,
     create_default_detection_pipeline,
     run_cached_retime_job,
@@ -2173,7 +2176,7 @@ class SongEditorWindow(QMainWindow):
     # ----------------------------------------------------------------------- #
 
     def _is_pipeline_running(self) -> bool:
-        return self._worker is not None and self._worker.isRunning()
+        return (self._worker is not None and self._worker.isRunning()) or has_active_workers()
 
     def _refresh_model_status(self) -> None:
         pipe = self.detection_pipeline
@@ -2650,15 +2653,18 @@ class SongEditorWindow(QMainWindow):
                 return
 
     def closeEvent(self, event) -> None:  # noqa: N802
-        if self._is_pipeline_running() and self._worker is not None:
-            self._worker.cancel()
-            self._worker.wait(5000)
-        if self._job_dialog is not None:
-            self._job_dialog.finish_and_close()
-            self._job_dialog = None
+        # Ask about unsaved changes BEFORE cancelling any active background job (M10)
         if not self._confirm_unsaved_changes():
             event.ignore()
             return
+        if self._is_pipeline_running():
+            if self._job_dialog is not None:
+                self._job_dialog.mark_stopping()
+            cancel_all_workers()
+            wait_for_active_workers(timeout_ms=15000)
+        if self._job_dialog is not None:
+            self._job_dialog.finish_and_close()
+            self._job_dialog = None
         self._stop_playback()
         self.usdx_preview.stop_mic()
         self.audio.close()

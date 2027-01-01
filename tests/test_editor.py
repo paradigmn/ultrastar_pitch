@@ -2678,3 +2678,95 @@ def test_b1_h2_h3_header_bpm_gap_version_and_undo_fidelity(qapp, monkeypatch):
     finally:
         win.project.modified = False
         win.close()
+
+
+def test_b3_m10_dialog_esc_waits_for_worker_and_close_prompts_before_cancel(qapp, tmp_path, monkeypatch):
+    """Esc in worker dialogs cancels & waits before closing (B3); closeEvent confirms save before cancelling (M10)."""
+    import threading
+    import time
+    from PySide6.QtWidgets import QMessageBox
+
+    from ultrastar_pitch import model_download
+    from ultrastar_pitch.editor.dialogs import ModelsDialog
+    from ultrastar_pitch.editor.models import create_demo_song
+    from ultrastar_pitch.editor.window import SongEditorWindow
+    from ultrastar_pitch.editor.workers import has_active_workers
+
+    # 1. B3: Pressing Esc (reject) while ModelsDialog downloads must keep dialog open until worker finishes
+    started_ev = threading.Event()
+    release_ev = threading.Event()
+
+    def slow_download(_names, progress=None):
+        started_ev.set()
+        while not release_ev.is_set():
+            if progress is not None:
+                progress("rmvpe.onnx", 1, 10)
+            time.sleep(0.01)
+        return []
+
+    monkeypatch.setattr(model_download, "download_models", slow_download)
+    monkeypatch.setattr(model_download, "user_model_dir", lambda: str(tmp_path / "models"))
+    monkeypatch.setattr(model_download, "obsolete_files", lambda: [])
+
+    dlg = ModelsDialog()
+    win = SongEditorWindow(create_demo_song())
+    try:
+        from PySide6.QtCore import Qt
+
+        dlg.show()
+        dlg.table.item(0, 0).setCheckState(Qt.CheckState.Checked)
+        qapp.processEvents()
+        dlg._start_download()
+        assert started_ev.wait(timeout=3.0)
+        assert dlg._is_running() and has_active_workers()
+        assert win._is_pipeline_running()  # central guard blocks conflicting main-window jobs
+
+        # Esc -> reject() cancels worker, sets close_pending, and does NOT detach/hide prematurely
+        dlg.reject()
+        qapp.processEvents()
+        assert dlg._worker_ctrl.close_pending
+        assert dlg._worker is not None and dlg._worker.is_cancelled
+
+        # Worker finishes cooperatively -> dialog closes cleanly without QThread crash
+        deadline = time.monotonic() + 5.0
+        while has_active_workers() and time.monotonic() < deadline:
+            qapp.processEvents()
+            time.sleep(0.01)
+        qapp.processEvents()
+        assert not has_active_workers()
+        assert not dlg.isVisible()
+
+        # 2. M10: Closing main window with unsaved changes + running job must NOT cancel job on Save->Cancel
+        job_started = threading.Event()
+        job_release = threading.Event()
+
+        def long_job(progress):
+            job_started.set()
+            while not job_release.is_set():
+                progress.check()
+                time.sleep(0.01)
+            return "done"
+
+        win.project.modified = True
+        win._start_worker(long_job, "Working…", lambda _r: None, "Test Job")
+        assert job_started.wait(timeout=3.0)
+        monkeypatch.setattr(QMessageBox, "exec", lambda self: QMessageBox.StandardButton.Cancel)
+        win.close()
+        qapp.processEvents()
+        assert win._worker is not None and not win._worker.is_cancelled
+        assert win._is_pipeline_running()
+
+        # Now discard & close -> cleanly cancels and waits without QThread abort
+        job_release.set()
+        win.project.modified = False
+        win.close()
+        deadline = time.monotonic() + 5.0
+        while has_active_workers() and time.monotonic() < deadline:
+            qapp.processEvents()
+            time.sleep(0.01)
+        assert not has_active_workers()
+    finally:
+        release_ev.set()
+        win.project.modified = False
+        win.close()
+        dlg.close()

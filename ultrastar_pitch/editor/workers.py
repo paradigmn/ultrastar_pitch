@@ -16,9 +16,10 @@ import json
 import logging
 import os
 import tempfile
+import time
 import wave
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 import numpy as np
 from PySide6.QtCore import QThread, Signal
@@ -55,6 +56,47 @@ logger = logging.getLogger(__name__)
 # Generic cancellable QThread worker wrapping ultrastar_pitch.progress.Progress
 # --------------------------------------------------------------------------- #
 
+_ACTIVE_WORKERS: Set["PipelineWorker"] = set()
+
+
+def active_workers() -> List["PipelineWorker"]:
+    """Return all currently running PipelineWorker instances across windows and dialogs."""
+    stale = [w for w in list(_ACTIVE_WORKERS) if not w.isRunning()]
+    for w in stale:
+        _ACTIVE_WORKERS.discard(w)
+    return [w for w in list(_ACTIVE_WORKERS) if w.isRunning()]
+
+
+def has_active_workers() -> bool:
+    """True if any background AI/download/batch worker is still running anywhere in the editor."""
+    return bool(active_workers())
+
+
+def cancel_all_workers() -> None:
+    """Request cooperative cancellation on every active PipelineWorker."""
+    for w in list(_ACTIVE_WORKERS):
+        w.cancel()
+
+
+def wait_for_active_workers(timeout_ms: int = 15000) -> bool:
+    """Wait cooperatively for all active PipelineWorkers while keeping Qt events flowing."""
+    from PySide6.QtWidgets import QApplication
+
+    deadline = time.monotonic() + max(0.0, timeout_ms / 1000.0)
+    while True:
+        running = active_workers()
+        if not running:
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        app = QApplication.instance()
+        if app is not None:
+            app.processEvents()
+        for w in running:
+            if w.wait(25):
+                break
+
+
 class PipelineWorker(QThread):
     """Run any blocking `work(progress)` pipeline off the Qt UI thread with live progress & cancel."""
 
@@ -69,7 +111,11 @@ class PipelineWorker(QThread):
         initial_text: str = "Starting analysis…",
         parent=None,
     ):
-        super().__init__(parent)
+        # Intentionally pass parent=None to QThread so closing a dialog/window can never trigger
+        # Qt's fatal "QThread: Destroyed while thread is still running" abort; lifetime is pinned
+        # in _ACTIVE_WORKERS until finished fires on the main thread.
+        super().__init__(None)
+        self._owner = parent
         self._work = work
         self._initial_text = initial_text
         self._progress = Progress(show=self._on_progress)
@@ -84,6 +130,7 @@ class PipelineWorker(QThread):
 
     def start(self, priority: QThread.Priority = QThread.Priority.LowPriority) -> None:  # type: ignore[override]
         """Start background AI inference at LowPriority so the Qt UI & OS desktop stay responsive."""
+        _ACTIVE_WORKERS.add(self)
         super().start(priority)
 
     @property
@@ -113,15 +160,104 @@ class PipelineWorker(QThread):
             self._outcome_value = result
 
     def _dispatch_outcome(self) -> None:
+        _ACTIVE_WORKERS.discard(self)
         kind = self._outcome_kind
         val = self._outcome_value
         self._outcome_value = None
-        if kind == "ok":
-            self.finished_ok.emit(val)
-        elif kind == "cancelled":
-            self.cancelled.emit()
-        elif kind == "failed":
-            self.failed.emit(str(val))
+        try:
+            if kind == "ok":
+                self.finished_ok.emit(val)
+            elif kind == "cancelled":
+                self.cancelled.emit()
+            elif kind == "failed":
+                self.failed.emit(str(val))
+        finally:
+            self.deleteLater()
+
+
+class WorkerDialogController:
+    """
+    Shared worker/close controller for modal dialogs that run a PipelineWorker
+    (BatchFolderDialog, ModelsDialog, GraphicsCardDialog).
+
+    Guarantees that pressing Esc (`reject()`) or clicking the titlebar close button
+    (`closeEvent()`) cancels the running worker cleanly and keeps the dialog open until
+    the thread has actually finished, preventing detached workers and QThread aborts.
+    """
+
+    def __init__(self, dialog, *, on_busy: Callable[[bool], None], on_stopping: Optional[Callable[[str], None]] = None):
+        self._dialog = dialog
+        self._on_busy = on_busy
+        self._on_stopping = on_stopping
+        self.worker: Optional[PipelineWorker] = None
+        self.close_pending: bool = False
+
+    def is_running(self) -> bool:
+        return self.worker is not None and self.worker.isRunning()
+
+    def start(
+        self,
+        work: Callable[[Progress], Any],
+        initial_text: str,
+        *,
+        on_ok: Callable[[Any], None],
+        on_fail: Callable[[str], None],
+        on_cancel: Callable[[], None],
+        on_done: Optional[Callable[[], None]] = None,
+        on_progress: Optional[Callable[[str, int], None]] = None,
+    ) -> bool:
+        if self.is_running() or has_active_workers():
+            return False
+
+        self.close_pending = False
+        worker = PipelineWorker(work, initial_text=initial_text, parent=self._dialog)
+
+        def _finish(callback: Callable[[], None]) -> None:
+            if self.worker is worker:
+                self.worker = None
+            self._on_busy(False)
+            if on_done is not None:
+                on_done()
+            closing = self.close_pending
+            self.close_pending = False
+            if not closing:
+                callback()
+            else:
+                from PySide6.QtWidgets import QDialog
+
+                QDialog.reject(self._dialog)
+
+        if on_progress is not None:
+            worker.progress_changed.connect(on_progress)
+        worker.finished_ok.connect(lambda val: _finish(lambda: on_ok(val)))
+        worker.failed.connect(lambda msg: _finish(lambda: on_fail(msg)))
+        worker.cancelled.connect(lambda: _finish(on_cancel))
+
+        self.worker = worker
+        self._on_busy(True)
+        worker.start()
+        return True
+
+    def cancel(self, message: str = "Stopping after current step…") -> None:
+        if self.is_running() and self.worker is not None:
+            self.worker.cancel()
+            if self._on_stopping is not None:
+                self._on_stopping(message)
+
+    def handle_reject(self, super_reject: Callable[[], None]) -> None:
+        if self.is_running():
+            self.close_pending = True
+            self.cancel("Stopping after current step… (closing when stopped)")
+            return
+        super_reject()
+
+    def handle_close_event(self, event, super_close: Callable[[Any], None]) -> None:
+        if self.is_running():
+            self.close_pending = True
+            self.cancel("Stopping after current step… (closing when stopped)")
+            event.ignore()
+            return
+        super_close(event)
 
 
 # --------------------------------------------------------------------------- #

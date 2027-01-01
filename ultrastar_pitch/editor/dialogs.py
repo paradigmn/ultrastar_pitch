@@ -47,7 +47,7 @@ from .. import webgpu_check
 from ..model_files import user_model_dir
 from ..timing_pipeline import TimingPipeline, default_ctc_path
 from ..vocal_separator import default_model_path as default_vocal_path
-from .workers import PipelineWorker
+from .workers import PipelineWorker, WorkerDialogController
 
 
 def _ordered_languages() -> List[Tuple[str, str]]:
@@ -677,7 +677,11 @@ class ModelsDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle("Manage Models")
         self.resize(700, 420)
-        self._worker: Optional[PipelineWorker] = None
+        self._worker_ctrl = WorkerDialogController(
+            self,
+            on_busy=self._set_busy,
+            on_stopping=lambda msg: self.lbl_prog.setText(msg),
+        )
         self._dl_progress.connect(self._on_download_progress)
 
         v = QVBoxLayout(self)
@@ -829,8 +833,12 @@ class ModelsDialog(QDialog):
                     names.append(str(key))
         return names
 
+    @property
+    def _worker(self) -> Optional[PipelineWorker]:
+        return self._worker_ctrl.worker
+
     def _is_running(self) -> bool:
-        return self._worker is not None and self._worker.isRunning()
+        return self._worker_ctrl.is_running()
 
     def _set_busy(self, busy: bool) -> None:
         self.btn_dl.setEnabled(not busy)
@@ -871,42 +879,33 @@ class ModelsDialog(QDialog):
 
             return model_download.download_models(names, progress=on_chunk)
 
-        worker = PipelineWorker(work, initial_text="Connecting to GitHub releases…", parent=self)
-
-        def _done() -> None:
-            if self._worker is worker:
-                self._worker = None
-            self._set_busy(False)
-            self.refresh_status()
-
         def _on_ok(_paths) -> None:
-            _done()
             self.lbl_status.setText("✓ Selected models downloaded and verified (SHA-256).")
             self.models_changed.emit()
 
         def _on_fail(msg: str) -> None:
-            _done()
             self.lbl_status.setText(f"Download failed: {msg}")
             QMessageBox.warning(self, "Model Download Failed", msg)
 
         def _on_cancel() -> None:
-            _done()
             self.lbl_status.setText("Download canceled (incomplete files removed).")
 
-        worker.finished_ok.connect(_on_ok)
-        worker.failed.connect(_on_fail)
-        worker.cancelled.connect(_on_cancel)
-
-        self._worker = worker
-        self._set_busy(True)
+        started = self._worker_ctrl.start(
+            work,
+            "Connecting to GitHub releases…",
+            on_ok=_on_ok,
+            on_fail=_on_fail,
+            on_cancel=_on_cancel,
+            on_done=self.refresh_status,
+        )
+        if not started:
+            QMessageBox.information(self, "Job Already Running", "Please stop or wait for the active background job first.")
+            return
         self.lbl_status.setText("")
         self._on_download_progress("Starting download…", 0)
-        worker.start()
 
     def _cancel_download(self) -> None:
-        if self._is_running() and self._worker is not None:
-            self._worker.cancel()
-            self.lbl_prog.setText("Stopping download…")
+        self._worker_ctrl.cancel("Stopping download…")
 
     def _clean_obsolete(self) -> None:
         files = model_download.obsolete_files()
@@ -942,11 +941,11 @@ class ModelsDialog(QDialog):
         else:
             self.lbl_status.setText(f"✓ Deleted {deleted} obsolete file(s), {freed_mb:.0f} MB freed.")
 
+    def reject(self) -> None:  # noqa: N802
+        self._worker_ctrl.handle_reject(super().reject)
+
     def closeEvent(self, event) -> None:  # noqa: N802
-        if self._is_running() and self._worker is not None:
-            self._worker.cancel()
-            self._worker.wait(5000)
-        super().closeEvent(event)
+        self._worker_ctrl.handle_close_event(event, super().closeEvent)
 
 
 class GraphicsCardDialog(QDialog):
@@ -968,7 +967,11 @@ class GraphicsCardDialog(QDialog):
         self._vocal_model = vocal_model
         self._rmvpe_model = rmvpe_model
         self._ctc_model = ctc_model
-        self._worker: Optional[PipelineWorker] = None
+        self._worker_ctrl = WorkerDialogController(
+            self,
+            on_busy=self._set_busy,
+            on_stopping=lambda msg: self.lbl_prog.setText(msg),
+        )
 
         v = QVBoxLayout(self)
         v.setSpacing(10)
@@ -1079,8 +1082,12 @@ class GraphicsCardDialog(QDialog):
         self.lbl_status.style().unpolish(self.lbl_status)
         self.lbl_status.style().polish(self.lbl_status)
 
+    @property
+    def _worker(self) -> Optional[PipelineWorker]:
+        return self._worker_ctrl.worker
+
     def _is_running(self) -> bool:
-        return self._worker is not None and self._worker.isRunning()
+        return self._worker_ctrl.is_running()
 
     def _set_busy(self, busy: bool) -> None:
         self._prog_host.setVisible(busy)
@@ -1096,20 +1103,7 @@ class GraphicsCardDialog(QDialog):
             QMessageBox.information(self, "Graphics Card Test", problem)
             return
 
-        worker = PipelineWorker(
-            lambda prog: webgpu_check.run_test(models, prog),
-            initial_text="Starting graphics card test…",
-            parent=self,
-        )
-
-        def _done() -> None:
-            if self._worker is worker:
-                self._worker = None
-            self._set_busy(False)
-            self.refresh_status()
-
         def _on_ok(result: webgpu_check.Result) -> None:
-            _done()
             msg = webgpu_check.describe(result)
             self.txt_result.setPlainText(f"{msg.heading}\n\n{msg.text}")
             self.txt_result.setVisible(True)
@@ -1132,42 +1126,40 @@ class GraphicsCardDialog(QDialog):
                 self.gpu_changed.emit()
 
         def _on_fail(err: str) -> None:
-            _done()
             QMessageBox.warning(self, "Graphics Card Test Failed", err)
 
         def _on_cancel() -> None:
-            _done()
             self.txt_result.setPlainText("Graphics card test was canceled. Settings unchanged.")
             self.txt_result.setVisible(True)
 
-        worker.progress_changed.connect(
-            lambda t, p: (self.lbl_prog.setText(t), self.bar_prog.setValue(max(0, min(100, p))))
+        started = self._worker_ctrl.start(
+            lambda prog: webgpu_check.run_test(models, prog),
+            "Starting graphics card test…",
+            on_ok=_on_ok,
+            on_fail=_on_fail,
+            on_cancel=_on_cancel,
+            on_done=self.refresh_status,
+            on_progress=lambda t, p: (self.lbl_prog.setText(t), self.bar_prog.setValue(max(0, min(100, p)))),
         )
-        worker.finished_ok.connect(_on_ok)
-        worker.failed.connect(_on_fail)
-        worker.cancelled.connect(_on_cancel)
-
-        self._worker = worker
-        self._set_busy(True)
+        if not started:
+            QMessageBox.information(self, "Job Already Running", "Please stop or wait for the active background job first.")
+            return
         self.lbl_prog.setText("Starting graphics card test…")
         self.bar_prog.setValue(0)
-        worker.start()
 
     def _cancel_test(self) -> None:
-        if self._is_running() and self._worker is not None:
-            self._worker.cancel()
-            self.lbl_prog.setText("Stopping test…")
+        self._worker_ctrl.cancel("Stopping test…")
 
     def _switch_off(self) -> None:
         webgpu.switch_off()
         self.refresh_status()
         self.gpu_changed.emit()
 
+    def reject(self) -> None:  # noqa: N802
+        self._worker_ctrl.handle_reject(super().reject)
+
     def closeEvent(self, event) -> None:  # noqa: N802
-        if self._is_running() and self._worker is not None:
-            self._worker.cancel()
-            self._worker.wait(5000)
-        super().closeEvent(event)
+        self._worker_ctrl.handle_close_event(event, super().closeEvent)
 
 
 class ShortcutsDialog(QDialog):
