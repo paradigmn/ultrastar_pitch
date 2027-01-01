@@ -25,9 +25,15 @@ class GuiDependencyError(RuntimeError):
 def _import_window_module():
     try:
         from . import window
-    except ImportError as err:
+    except ModuleNotFoundError as err:
         if err.name and (err.name == "PySide6" or err.name.startswith("PySide6.")):
             raise GuiDependencyError(GUI_INSTALL_HINT) from err
+        raise
+    except ImportError as err:
+        if err.name and (err.name == "PySide6" or err.name.startswith("PySide6.")):
+            raise GuiDependencyError(
+                f"could not load PySide6 ({err}). If the optional GUI extra is not installed: {GUI_INSTALL_HINT}"
+            ) from err
         raise
     return window
 

@@ -40,10 +40,12 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-# Qt Song Editor and audio playback (PySide6-Essentials <6.10 keeps manylinux_2_28 wheels for the AlmaLinux 8 AppImage);
+# Qt Song Editor and audio playback (PySide6-Essentials <6.10 keeps manylinux_2_28 wheels for the AlmaLinux 8 AppImage
+# on Python <3.14, while Python >=3.14 requires PySide6-Essentials >=6.10.1);
 # the CLI and Python API work without this extra
 gui = [
-    "PySide6-Essentials>=6.7,<6.10",
+    "PySide6-Essentials>=6.7,<6.10; python_version<'3.14'",
+    "PySide6-Essentials>=6.10.1; python_version>='3.14'",
     "miniaudio>=1.61",
 ]
 

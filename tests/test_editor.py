@@ -33,11 +33,21 @@ def test_importing_editor_package_is_lazy(monkeypatch):
 
     def block_pyside6(name, *args, **kwargs):
         if name == "PySide6" or name.startswith("PySide6."):
-            raise ImportError("No module named 'PySide6'", name="PySide6")
+            raise ModuleNotFoundError("No module named 'PySide6'", name="PySide6")
         return real_import(name, *args, **kwargs)
 
     monkeypatch.setattr(builtins, "__import__", block_pyside6)
     with pytest.raises(editor.GuiDependencyError, match=r"ultrastar-pitch\[gui\]"):
+        editor.launch_editor()
+
+    # Non-ModuleNotFoundError ImportError (e.g. missing libEGL.so.1) preserves original OS error detail
+    def fail_libegl(name, *args, **kwargs):
+        if name == "PySide6" or name.startswith("PySide6."):
+            raise ImportError("libEGL.so.1: cannot open shared object file", name="PySide6.QtGui")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", fail_libegl)
+    with pytest.raises(editor.GuiDependencyError, match=r"libEGL\.so\.1"):
         editor.launch_editor()
 
 
@@ -460,6 +470,7 @@ def _dominant_freq_hz(samples_mono, sr: int) -> float:
 
 
 def test_audio_mixer_xor_mix_vocals_mute():
+    pytest.importorskip("PySide6")
     import numpy as np
     from ultrastar_pitch.editor.audio_engine import PLAYBACK_SR, AudioMixer
 
@@ -491,6 +502,7 @@ def test_audio_mixer_xor_mix_vocals_mute():
 
 
 def test_audio_mixer_midi_synth_and_piano_preview():
+    pytest.importorskip("PySide6")
     import numpy as np
     from ultrastar_pitch.editor.audio_engine import PLAYBACK_SR, AudioMixer
     from ultrastar_pitch.editor.models import Note, SongLine, SongProject
@@ -522,6 +534,7 @@ def test_audio_mixer_midi_synth_and_piano_preview():
 
 
 def test_audio_mixer_metronome_beats_and_downbeat_accent():
+    pytest.importorskip("PySide6")
     import numpy as np
     from ultrastar_pitch.editor.audio_engine import PLAYBACK_SR, AudioMixer, musical_beat_step
     from ultrastar_pitch.editor.models import SongLine, SongProject
@@ -551,6 +564,7 @@ def test_audio_mixer_metronome_beats_and_downbeat_accent():
 
 
 def test_audio_mixer_wsola_preserves_pitch_at_half_speed():
+    pytest.importorskip("PySide6")
     import numpy as np
     from ultrastar_pitch.editor.audio_engine import PLAYBACK_SR, AudioMixer
 
@@ -720,6 +734,7 @@ def test_detection_pipeline_exposes_probs_rmvpe_and_in_memory_mode(tmp_path):
 
 
 def test_worker_helpers_candidates_onsets_and_anchored_lyrics():
+    pytest.importorskip("PySide6")
     import numpy as np
     from ultrastar_pitch.editor.models import Note, SongLine, SongProject, format_prob_pct
     from ultrastar_pitch.editor.workers import (
@@ -2249,6 +2264,7 @@ def test_lyrics_tab_edit_mode_roundtrip_apply_undo_and_cancel(qapp):
 
 def test_usdx_preview_windows_lyrics_and_melisma():
     """USDX line-window timing honors '-' and '- <hide> <show>' breaks and suppresses '~' in lyrics."""
+    pytest.importorskip("PySide6")
     from ultrastar_pitch.editor.models import Note, SongLine, SongProject
     from ultrastar_pitch.editor.usdx_preview import (
         build_usdx_lyric_tokens,
@@ -2409,6 +2425,7 @@ def test_usdx_preview_mode_navigation_flagging_and_duet(qapp, tmp_path):
 
 def test_yin_pitch_detector_and_octave_invariant_usdx_scoring():
     """FFT-YIN tracks vocal frequencies accurately and UsdxScoringSession scores 0..10,000 authentically."""
+    pytest.importorskip("PySide6")
     import numpy as np
 
     from ultrastar_pitch.editor.mic_pitch import (
